@@ -10040,25 +10040,58 @@ NSArray<AVAssetTrack *> *AMHandleTracksWithMediaType(
     return ((NSArray<AVAssetTrack *> *(*)(id, SEL, AVMediaType))origImp)(self, _cmd, mediaType);
 }
 
-static NSArray<AVAssetTrack *> *AMHook_avAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
-    float s8Val = 1.0f;
-    uintptr_t x19Val = 0;
-#if defined(__aarch64__)
-    __asm__ volatile("fmov %s0, s8\nmov %1, x19" : "=w"(s8Val), "=r"(x19Val));
-#endif
-    uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
+extern "C" __attribute__((used, noinline))
+NSArray<AVAssetTrack *> *AMHandleAssetTracksImpl(
+    id self, SEL _cmd, AVMediaType mediaType, uintptr_t x19Val, uintptr_t retAddr, float s8Val)
+{
     return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVAssetTracksWithMediaType, retAddr, s8Val, x19Val);
 }
 
-static NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
-    float s8Val = 1.0f;
-    uintptr_t x19Val = 0;
-#if defined(__aarch64__)
-    __asm__ volatile("fmov %s0, s8\nmov %1, x19" : "=w"(s8Val), "=r"(x19Val));
-#endif
-    uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
+extern "C" __attribute__((used, noinline))
+NSArray<AVAssetTrack *> *AMHandleURLAssetTracksImpl(
+    id self, SEL _cmd, AVMediaType mediaType, uintptr_t x19Val, uintptr_t retAddr, float s8Val)
+{
     return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, retAddr, s8Val, x19Val);
 }
+
+#if defined(__aarch64__)
+// Naked trampolines preserve caller's untouched x19 (SceneComp frame) and s8 (element.speed)
+// before clang's prologue can clobber x19 with `mov x19, x0`.
+static __attribute__((naked))
+NSArray<AVAssetTrack *> *AMHook_avAssetTracksWithMediaType(
+    __attribute__((unused)) id self,
+    __attribute__((unused)) SEL _cmd,
+    __attribute__((unused)) AVMediaType mediaType)
+{
+    __asm__ volatile(
+        "mov x3, x19\n"
+        "mov x4, x30\n"
+        "fmov s0, s8\n"
+        "b _AMHandleAssetTracksImpl\n"
+    );
+}
+
+static __attribute__((naked))
+NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(
+    __attribute__((unused)) id self,
+    __attribute__((unused)) SEL _cmd,
+    __attribute__((unused)) AVMediaType mediaType)
+{
+    __asm__ volatile(
+        "mov x3, x19\n"
+        "mov x4, x30\n"
+        "fmov s0, s8\n"
+        "b _AMHandleURLAssetTracksImpl\n"
+    );
+}
+#else
+static NSArray<AVAssetTrack *> *AMHook_avAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
+    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVAssetTracksWithMediaType, 0, 1.0f, 0);
+}
+static NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
+    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, 0, 1.0f, 0);
+}
+#endif
 
 static BOOL AMInsertPiecewiseSpeedRampedTrack(
     id self, SEL insertSel, CMTimeRange srcRange, AVAssetTrack *track, CMTime startTime,
@@ -10069,7 +10102,12 @@ static BOOL AMInsertPiecewiseSpeedRampedTrack(
     }
     if (!isfinite(baseSpeed) || baseSpeed <= 0.01 || baseSpeed > 100.0) baseSpeed = 1.0;
 
-    CMTime totalOutDur = CMTimeMultiplyByFloat64(srcRange.duration, 1.0 / baseSpeed);
+    // Normalize to timescale 60000 (exact multiple of 24/25/30/50/60/120/1000 fps) so slow-mo micro-slices never round to 0
+    const CMTimeScale kRampTS = 60000;
+    CMTime srcStartHR = CMTimeConvertScale(srcRange.start, kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
+    CMTime srcDurHR   = CMTimeConvertScale(srcRange.duration, kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
+    CMTime outStartHR = CMTimeConvertScale(startTime, kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
+    CMTime totalOutDur = CMTimeConvertScale(CMTimeMultiplyByFloat64(srcDurHR, 1.0 / baseSpeed), kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
     if (!CMTIME_IS_VALID(totalOutDur) || CMTimeCompare(totalOutDur, kCMTimeZero) <= 0) {
         return NO;
     }
@@ -10086,17 +10124,17 @@ static BOOL AMInsertPiecewiseSpeedRampedTrack(
     ScaleFn origScale = (ScaleFn)gOrigCompTrackScaleTimeRange;
     SEL scaleSel = @selector(scaleTimeRange:toDuration:);
 
-    CMTime outCursor = startTime;
-    CMTime srcCursor = srcRange.start;
-    CMTime outEndAll = CMTimeAdd(startTime, totalOutDur);
-    CMTime srcEndAll = CMTimeAdd(srcRange.start, srcRange.duration);
+    CMTime outCursor = outStartHR;
+    CMTime srcCursor = srcStartHR;
+    CMTime outEndAll = CMTimeAdd(outStartHR, totalOutDur);
+    CMTime srcEndAll = CMTimeAdd(srcStartHR, srcDurHR);
     BOOL anyOk = NO;
 
     for (int i = 0; i < slices; ++i) {
         double t1 = (double)(i + 1) / (double)slices;
         double u1 = (i == slices - 1) ? 1.0 : AMSpeedRampEvalLUT(ramp, t1);
-        CMTime outNext = (i == slices - 1) ? outEndAll : CMTimeAdd(startTime, CMTimeMultiplyByFloat64(totalOutDur, t1));
-        CMTime srcNext = (i == slices - 1) ? srcEndAll : CMTimeAdd(srcRange.start, CMTimeMultiplyByFloat64(srcRange.duration, u1));
+        CMTime outNext = (i == slices - 1) ? outEndAll : CMTimeAdd(outStartHR, CMTimeMultiplyByFloat64(totalOutDur, t1));
+        CMTime srcNext = (i == slices - 1) ? srcEndAll : CMTimeAdd(srcStartHR, CMTimeMultiplyByFloat64(srcDurHR, u1));
 
         CMTime outSegDur = CMTimeSubtract(outNext, outCursor);
         CMTime srcSegDur = CMTimeSubtract(srcNext, srcCursor);
@@ -25080,7 +25118,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-9";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-10";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
