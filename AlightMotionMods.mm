@@ -20056,16 +20056,19 @@ static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
 
 - (void)attachToPanelVC:(UIViewController *)vc {
     self.panelVC = vc;
+    intptr_t slide = AMMainBinarySlide();
+    // EditSpeedControlPanelVC.holder is a Swift `weak var` (loaded via swift_weakLoadStrong @ 0x1025bba7c)
     Ivar ivHolder = class_getInstanceVariable([vc class], "holder");
     if (ivHolder) {
-        void *h = *(void **)((uint8_t *)(__bridge void *)vc + ivar_getOffset(ivHolder));
+        typedef void *(*WeakLoadStrongFn)(void *);
+        WeakLoadStrongFn weakLoad = (WeakLoadStrongFn)(0x1025bba7cULL + (uintptr_t)slide);
+        void *h = weakLoad((uint8_t *)(__bridge void *)vc + ivar_getOffset(ivHolder));
         if (h) {
-            AMSwiftRetain(h, AMMainBinarySlide());
-            _holder = h;
+            _holder = h; // already +1 retained by swift_weakLoadStrong
         }
     }
     if (!_holder) {
-        _holder = AMRot3DCopyActiveHolderOnMain(AMMainBinarySlide());
+        _holder = AMRot3DCopyActiveHolderOnMain(slide);
     }
     [self refreshTargetElement];
 
@@ -20517,6 +20520,20 @@ static AMSpeedRampPanelController *AMSpeedRampControllerForPanel(id self, BOOL c
         objc_setAssociatedObject(self, kAMSpeedRampControllerKey, ctrl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return ctrl;
+}
+
+static void AMSwizzleMethodOnClassOnly(NSString *className, NSString *selName, IMP replacement, IMP *outOrig) {
+    Class cls = NSClassFromString(className);
+    if (!cls) return;
+    SEL sel = NSSelectorFromString(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP origImp = method_getImplementation(m);
+    if (class_addMethod(cls, sel, replacement, method_getTypeEncoding(m))) {
+        *outOrig = origImp;
+    } else {
+        *outOrig = method_setImplementation(m, replacement);
+    }
 }
 
 static void AMHook_editSpeedPanelViewDidLoad(id self, SEL _cmd) {
@@ -24917,22 +24934,22 @@ static void AlightMotionModsInit(void) {
                     &gOrigCompTrackScaleTimeRange);
     // Module 11B: Keyframed Speed Ramp (Time Remap) in EditSpeedControlPanelVC
     [AMSpeedRampStore shared];
-    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
-                    @"viewDidLoad",
-                    (IMP)AMHook_editSpeedPanelViewDidLoad,
-                    &gOrigEditSpeedPanelViewDidLoad);
-    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
-                    @"viewWillAppear:",
-                    (IMP)AMHook_editSpeedPanelViewWillAppear,
-                    &gOrigEditSpeedPanelViewWillAppear);
-    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
-                    @"viewWillDisappear:",
-                    (IMP)AMHook_editSpeedPanelViewWillDisappear,
-                    &gOrigEditSpeedPanelViewWillDisappear);
-    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
-                    @"viewDidLayoutSubviews",
-                    (IMP)AMHook_editSpeedPanelViewDidLayout,
-                    &gOrigEditSpeedPanelViewDidLayout);
+    AMSwizzleMethodOnClassOnly(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                               @"viewDidLoad",
+                               (IMP)AMHook_editSpeedPanelViewDidLoad,
+                               &gOrigEditSpeedPanelViewDidLoad);
+    AMSwizzleMethodOnClassOnly(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                               @"viewWillAppear:",
+                               (IMP)AMHook_editSpeedPanelViewWillAppear,
+                               &gOrigEditSpeedPanelViewWillAppear);
+    AMSwizzleMethodOnClassOnly(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                               @"viewWillDisappear:",
+                               (IMP)AMHook_editSpeedPanelViewWillDisappear,
+                               &gOrigEditSpeedPanelViewWillDisappear);
+    AMSwizzleMethodOnClassOnly(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                               @"viewDidLayoutSubviews",
+                               (IMP)AMHook_editSpeedPanelViewDidLayout,
+                               &gOrigEditSpeedPanelViewDidLayout);
     AMSwizzleMethod(@"AVPlayerItem",
                     @"setAudioMix:",
                     (IMP)AMHook_playerItemSetAudioMix,
@@ -25175,7 +25192,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-7";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-8";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
