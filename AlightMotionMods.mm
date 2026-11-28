@@ -22697,9 +22697,12 @@ static NSDictionary *AMPerfGovernVideoSettings(AVMediaType mediaType, NSDictiona
     }
 }
 
+static NSDictionary *AMExportColorApplyVideoSettings(AVMediaType mediaType, NSDictionary *settings);
+
 static IMP gOrigAVWriterInputInitWithHint = NULL;
 static void *AMHook_avWriterInputInitWithHint(void *selfPtr, SEL _cmd, AVMediaType mediaType, NSDictionary *outputSettings, CMFormatDescriptionRef sourceFormatHint) {
     NSDictionary *tuned = AMPerfGovernVideoSettings(mediaType, outputSettings);
+    tuned = AMExportColorApplyVideoSettings(mediaType, tuned);
     if (gOrigAVWriterInputInitWithHint) {
         return ((void *(*)(void *, SEL, AVMediaType, NSDictionary *, CMFormatDescriptionRef))gOrigAVWriterInputInitWithHint)(selfPtr, _cmd, mediaType, tuned, sourceFormatHint);
     }
@@ -22709,6 +22712,7 @@ static void *AMHook_avWriterInputInitWithHint(void *selfPtr, SEL _cmd, AVMediaTy
 static IMP gOrigAVWriterInputInit = NULL;
 static void *AMHook_avWriterInputInit(void *selfPtr, SEL _cmd, AVMediaType mediaType, NSDictionary *outputSettings) {
     NSDictionary *tuned = AMPerfGovernVideoSettings(mediaType, outputSettings);
+    tuned = AMExportColorApplyVideoSettings(mediaType, tuned);
     if (gOrigAVWriterInputInit) {
         return ((void *(*)(void *, SEL, AVMediaType, NSDictionary *))gOrigAVWriterInputInit)(selfPtr, _cmd, mediaType, tuned);
     }
@@ -22850,6 +22854,8 @@ static void AMHook_mtlCmdBufCommit(id self, SEL _cmd) {
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *switches;
 @end
 
+static void AMPresentExportColorSettingsFromVC(UIViewController *vc);
+
 @implementation AMPerfSettingsSheetVC
 
 - (NSString *)thermalString:(NSProcessInfoThermalState)st {
@@ -22962,6 +22968,11 @@ static void AMHook_mtlCmdBufCommit(id self, SEL _cmd) {
     [self refreshStats];
 }
 
+- (void)onTapExportColor:(UIButton *)btn {
+    (void)btn;
+    AMPresentExportColorSettingsFromVC(self);
+}
+
 - (void)onTapFlush:(UIButton *)btn {
     (void)btn;
     AMPurgeSideStoreMemoryCaches(YES);
@@ -23064,6 +23075,19 @@ static void AMHook_mtlCmdBufCommit(id self, SEL _cmd) {
     [stack addArrangedSubview:[self buildToggleRowWithTitle:@"Master Kill Switch (Disable All)"
                                                    subtitle:@"Turns off all iPhone Engine Performance hooks immediately."
                                                     flagKey:@"disableAll" defaultVal:NO isMaster:YES]];
+
+    UIButton *colorBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    colorBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    colorBtn.backgroundColor = AMSurfaceColor();
+    colorBtn.layer.cornerRadius = 12.0;
+    colorBtn.layer.borderWidth = 1.0;
+    colorBtn.layer.borderColor = AMBorderColor().CGColor;
+    [colorBtn setTitle:@"Export Color & Duration Settings" forState:UIControlStateNormal];
+    [colorBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    colorBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    [colorBtn addTarget:self action:@selector(onTapExportColor:) forControlEvents:UIControlEventTouchUpInside];
+    [colorBtn.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    [stack addArrangedSubview:colorBtn];
 
     UIButton *flushBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     flushBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -23733,6 +23757,1059 @@ static void AMInstallBackgroundExportModule(void) {
                     &gOrigExportPreviewVCViewWillAppear);
 }
 
+// ============================================================================
+// Module 25: Export Exact Duration (-1 ms Fix) & Export Color Settings
+//   - Fixes Alight Motion's -1 ms short export bug by tracking video/audio PTS
+//     & inferred frame duration per AVAssetWriter and setting exact
+//     endSessionAtSourceTime: before finishWritingWithCompletionHandler:.
+//   - Fixes greyish/washed-out exports caused by AM hardcoding
+//     AVVideoYCbCrMatrix_ITU_R_601_4 on AVMutableVideoComposition and omitting
+//     AVVideoColorPropertiesKey on AVAssetWriterInput.
+//   - Injects a native-styled "Export Color & Duration" row into ShareVideoVC
+//     (and Engine Performance sheet) opening AMExportColorSettingsVC.
+// ============================================================================
+
+typedef NS_ENUM(NSInteger, AMExportColorProfile) {
+    AMExportColorProfileRec709    = 0, // Recommended: BT.709 primaries + BT.709 transfer + BT.709 matrix
+    AMExportColorProfileSRGB      = 1, // True 2.2 sRGB transfer + BT.709 primaries + BT.709 matrix
+    AMExportColorProfileDisplayP3 = 2, // Display P3 primaries + BT.709 transfer + BT.709 matrix
+    AMExportColorProfileOriginal  = 3, // Unmodified Alight Motion default
+};
+
+typedef NS_ENUM(NSInteger, AMExportColorRange) {
+    AMExportColorRangeVideo = 0, // Limited (16-235) - standard broadcast/social
+    AMExportColorRangeFull  = 1, // Full (0-255)
+};
+
+static NSString *const kAMExportColorProfileKey = @"AMExport.colorProfile";
+static NSString *const kAMExportColorRangeKey   = @"AMExport.colorRange";
+static NSString *const kAMExportFixDurationKey  = @"AMExport.fixDuration1ms";
+static NSString *const kAMExportColorChangedNotif = @"AMExportColorSettingsDidChangeNotification";
+
+static AMExportColorProfile AMExportCurrentColorProfile(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kAMExportColorProfileKey] == nil) {
+        return AMExportColorProfileRec709;
+    }
+    NSInteger v = [ud integerForKey:kAMExportColorProfileKey];
+    if (v < AMExportColorProfileRec709 || v > AMExportColorProfileOriginal) {
+        return AMExportColorProfileRec709;
+    }
+    return (AMExportColorProfile)v;
+}
+
+static AMExportColorRange AMExportCurrentColorRange(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger v = [ud integerForKey:kAMExportColorRangeKey];
+    return (v == AMExportColorRangeFull) ? AMExportColorRangeFull : AMExportColorRangeVideo;
+}
+
+static BOOL AMExportFixDurationEnabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    id val = [ud objectForKey:kAMExportFixDurationKey];
+    return val ? [val boolValue] : YES;
+}
+
+static NSString *AMExportColorProfileShortName(AMExportColorProfile p) {
+    switch (p) {
+        case AMExportColorProfileRec709:    return @"Rec. 709";
+        case AMExportColorProfileSRGB:      return @"sRGB (2.2)";
+        case AMExportColorProfileDisplayP3: return @"Display P3";
+        case AMExportColorProfileOriginal:  return @"AM Default";
+    }
+    return @"Rec. 709";
+}
+
+static NSString *AMExportColorSummaryString(void) {
+    AMExportColorProfile p = AMExportCurrentColorProfile();
+    AMExportColorRange r = AMExportCurrentColorRange();
+    BOOL fixDur = AMExportFixDurationEnabled();
+    NSString *rangeStr = (r == AMExportColorRangeFull) ? @"Full Range" : @"Video Range";
+    NSString *durStr = fixDur ? @"Exact Length" : @"Raw Length";
+    if (p == AMExportColorProfileOriginal) {
+        return [NSString stringWithFormat:@"AM Default · %@", durStr];
+    }
+    return [NSString stringWithFormat:@"%@ · %@ · %@", AMExportColorProfileShortName(p), rangeStr, durStr];
+}
+
+static void AMExportResolveColorTags(AMExportColorProfile profile,
+                                     NSString * _Nullable *outPrimaries,
+                                     NSString * _Nullable *outTransfer,
+                                     NSString * _Nullable *outMatrix) {
+    NSString *prim = nil;
+    NSString *xfer = nil;
+    NSString *mat  = nil;
+    switch (profile) {
+        case AMExportColorProfileRec709:
+            prim = AVVideoColorPrimaries_ITU_R_709_2;
+            xfer = AVVideoTransferFunction_ITU_R_709_2;
+            mat  = AVVideoYCbCrMatrix_ITU_R_709_2;
+            break;
+        case AMExportColorProfileSRGB:
+            prim = AVVideoColorPrimaries_ITU_R_709_2;
+            xfer = (__bridge NSString *)kCVImageBufferTransferFunction_sRGB;
+            mat  = AVVideoYCbCrMatrix_ITU_R_709_2;
+            break;
+        case AMExportColorProfileDisplayP3:
+            prim = AVVideoColorPrimaries_P3_D65;
+            xfer = AVVideoTransferFunction_ITU_R_709_2;
+            mat  = AVVideoYCbCrMatrix_ITU_R_709_2;
+            break;
+        case AMExportColorProfileOriginal:
+        default:
+            break;
+    }
+    if (outPrimaries) *outPrimaries = prim;
+    if (outTransfer)  *outTransfer  = xfer;
+    if (outMatrix)    *outMatrix    = mat;
+}
+
+static void AMExportResolveCVColorTags(AMExportColorProfile profile,
+                                       CFStringRef _Nullable *outPrimaries,
+                                       CFStringRef _Nullable *outTransfer,
+                                       CFStringRef _Nullable *outMatrix) {
+    CFStringRef prim = NULL;
+    CFStringRef xfer = NULL;
+    CFStringRef mat  = NULL;
+    switch (profile) {
+        case AMExportColorProfileRec709:
+            prim = kCVImageBufferColorPrimaries_ITU_R_709_2;
+            xfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+            mat  = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            break;
+        case AMExportColorProfileSRGB:
+            prim = kCVImageBufferColorPrimaries_ITU_R_709_2;
+            xfer = kCVImageBufferTransferFunction_sRGB;
+            mat  = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            break;
+        case AMExportColorProfileDisplayP3:
+            prim = kCVImageBufferColorPrimaries_P3_D65;
+            xfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+            mat  = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            break;
+        case AMExportColorProfileOriginal:
+        default:
+            break;
+    }
+    if (outPrimaries) *outPrimaries = prim;
+    if (outTransfer)  *outTransfer  = xfer;
+    if (outMatrix)    *outMatrix    = mat;
+}
+
+static NSDictionary *AMExportColorApplyVideoSettings(AVMediaType mediaType, NSDictionary *settings) {
+    if (!settings || ![mediaType isEqualToString:AVMediaTypeVideo]) return settings;
+    AMExportColorProfile profile = AMExportCurrentColorProfile();
+    if (profile == AMExportColorProfileOriginal) return settings;
+
+    @try {
+        NSString *prim = nil, *xfer = nil, *mat = nil;
+        AMExportResolveColorTags(profile, &prim, &xfer, &mat);
+        if (!prim || !xfer || !mat) return settings;
+
+        NSMutableDictionary *newSettings = [settings mutableCopy];
+        newSettings[AVVideoColorPropertiesKey] = @{
+            AVVideoColorPrimariesKey: prim,
+            AVVideoTransferFunctionKey: xfer,
+            AVVideoYCbCrMatrixKey: mat,
+        };
+        return [newSettings copy];
+    } @catch (__unused NSException *ex) {
+        return settings;
+    }
+}
+
+// --- AVMutableVideoComposition Color Hooks (fixes AM's hardcoded ITU_R_601_4 matrix) ---
+static IMP gOrigVideoCompSetColorPrimaries = NULL;
+static IMP gOrigVideoCompSetColorTransfer = NULL;
+static IMP gOrigVideoCompSetColorYCbCrMatrix = NULL;
+
+static void AMHook_videoCompSetColorPrimaries(id self, SEL _cmd, NSString *primaries) {
+    AMExportColorProfile profile = AMExportCurrentColorProfile();
+    if (profile != AMExportColorProfileOriginal) {
+        NSString *p = nil;
+        AMExportResolveColorTags(profile, &p, NULL, NULL);
+        if (p) primaries = p;
+    }
+    if (gOrigVideoCompSetColorPrimaries) {
+        ((void (*)(id, SEL, NSString *))gOrigVideoCompSetColorPrimaries)(self, _cmd, primaries);
+    }
+}
+
+static void AMHook_videoCompSetColorTransfer(id self, SEL _cmd, NSString *transfer) {
+    AMExportColorProfile profile = AMExportCurrentColorProfile();
+    if (profile != AMExportColorProfileOriginal) {
+        NSString *t = nil;
+        AMExportResolveColorTags(profile, NULL, &t, NULL);
+        if (t) transfer = t;
+    }
+    if (gOrigVideoCompSetColorTransfer) {
+        ((void (*)(id, SEL, NSString *))gOrigVideoCompSetColorTransfer)(self, _cmd, transfer);
+    }
+}
+
+static void AMHook_videoCompSetColorYCbCrMatrix(id self, SEL _cmd, NSString *matrix) {
+    AMExportColorProfile profile = AMExportCurrentColorProfile();
+    if (profile != AMExportColorProfileOriginal) {
+        NSString *m = nil;
+        AMExportResolveColorTags(profile, NULL, NULL, &m);
+        if (m) matrix = m;
+    }
+    if (gOrigVideoCompSetColorYCbCrMatrix) {
+        ((void (*)(id, SEL, NSString *))gOrigVideoCompSetColorYCbCrMatrix)(self, _cmd, matrix);
+    }
+}
+
+// --- AVAssetReaderVideoCompositionOutput Range Alignment Hook ---
+static IMP gOrigReaderVideoCompOutputInit = NULL;
+static void *AMHook_readerVideoCompOutputInit(void *selfPtr, SEL _cmd, NSArray<AVAssetTrack *> *tracks, NSDictionary<NSString *, id> *videoSettings) {
+    NSDictionary<NSString *, id> *adjusted = videoSettings;
+    AMExportColorProfile profile = AMExportCurrentColorProfile();
+    if (profile != AMExportColorProfileOriginal && videoSettings != nil) {
+        @try {
+            NSNumber *fmtNum = videoSettings[(NSString *)kCVPixelBufferPixelFormatTypeKey];
+            if ([fmtNum isKindOfClass:[NSNumber class]]) {
+                OSType fmt = (OSType)fmtNum.unsignedIntValue;
+                AMExportColorRange range = AMExportCurrentColorRange();
+                if (range == AMExportColorRangeFull && fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                    NSMutableDictionary *m = [videoSettings mutableCopy];
+                    m[(NSString *)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+                    adjusted = [m copy];
+                } else if (range == AMExportColorRangeVideo && fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                    NSMutableDictionary *m = [videoSettings mutableCopy];
+                    m[(NSString *)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                    adjusted = [m copy];
+                }
+            }
+        } @catch (__unused NSException *ex) {
+            adjusted = videoSettings;
+        }
+    }
+    if (gOrigReaderVideoCompOutputInit) {
+        return ((void *(*)(void *, SEL, NSArray<AVAssetTrack *> *, NSDictionary<NSString *, id> *))gOrigReaderVideoCompOutputInit)(selfPtr, _cmd, tracks, adjusted);
+    }
+    return NULL;
+}
+
+// --- Per-Writer Duration Tracker (-1 ms Export Duration Fix) ---
+@interface AMExportWriterState : NSObject
+@property (nonatomic, assign) CMTime sessionStart;
+@property (nonatomic, assign) BOOL hasSessionStart;
+@property (nonatomic, assign) CMTime prevVideoPTS;
+@property (nonatomic, assign) CMTime lastVideoPTS;
+@property (nonatomic, assign) CMTime inferredFrameDur;
+@property (nonatomic, assign) CMTime lastVideoSampleDur;
+@property (nonatomic, assign) NSUInteger videoFrameCount;
+@property (nonatomic, assign) CMTime lastAudioEnd;
+@property (nonatomic, assign) BOOL endSessionCalled;
+@end
+
+@implementation AMExportWriterState
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _sessionStart = kCMTimeZero;
+        _hasSessionStart = NO;
+        _prevVideoPTS = kCMTimeInvalid;
+        _lastVideoPTS = kCMTimeInvalid;
+        _inferredFrameDur = kCMTimeInvalid;
+        _lastVideoSampleDur = kCMTimeInvalid;
+        _videoFrameCount = 0;
+        _lastAudioEnd = kCMTimeInvalid;
+        _endSessionCalled = NO;
+    }
+    return self;
+}
+@end
+
+static os_unfair_lock gAMExportStateLock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable<AVAssetWriter *, AMExportWriterState *> *gAMWriterStates = nil;
+static NSMapTable<AVAssetWriterInput *, AVAssetWriter *> *gAMInputToWriter = nil;
+
+static void AMExportEnsureTablesLocked(void) {
+    if (!gAMWriterStates) {
+        gAMWriterStates = [NSMapTable weakToStrongObjectsMapTable];
+    }
+    if (!gAMInputToWriter) {
+        gAMInputToWriter = [NSMapTable weakToWeakObjectsMapTable];
+    }
+}
+
+static AMExportWriterState *AMExportStateForWriter(AVAssetWriter *writer, BOOL create) {
+    if (!writer) return nil;
+    os_unfair_lock_lock(&gAMExportStateLock);
+    AMExportEnsureTablesLocked();
+    AMExportWriterState *st = [gAMWriterStates objectForKey:writer];
+    if (!st && create) {
+        st = [[AMExportWriterState alloc] init];
+        [gAMWriterStates setObject:st forKey:writer];
+    }
+    os_unfair_lock_unlock(&gAMExportStateLock);
+    return st;
+}
+
+static CMTime AMExportComputeTargetEndTime(AMExportWriterState *st) {
+    if (!st || st.videoFrameCount == 0 || !CMTIME_IS_NUMERIC(st.lastVideoPTS)) {
+        return kCMTimeInvalid;
+    }
+    CMTime frameDur = kCMTimeInvalid;
+    if (CMTIME_IS_NUMERIC(st.inferredFrameDur) && CMTimeCompare(st.inferredFrameDur, kCMTimeZero) > 0) {
+        frameDur = st.inferredFrameDur;
+    } else if (CMTIME_IS_NUMERIC(st.lastVideoSampleDur) && CMTimeCompare(st.lastVideoSampleDur, kCMTimeZero) > 0) {
+        frameDur = st.lastVideoSampleDur;
+    } else {
+        frameDur = CMTimeMake(1, 30);
+    }
+
+    CMTime lastPTS60k = CMTimeConvertScale(st.lastVideoPTS, 60000, kCMTimeRoundingMethod_Default);
+    CMTime frameDur60k = CMTimeConvertScale(frameDur, 60000, kCMTimeRoundingMethod_Default);
+    CMTime targetEnd = CMTimeAdd(lastPTS60k, frameDur60k);
+
+    if (CMTIME_IS_NUMERIC(st.lastAudioEnd) && CMTimeCompare(st.lastAudioEnd, targetEnd) > 0) {
+        CMTime audio60k = CMTimeConvertScale(st.lastAudioEnd, 60000, kCMTimeRoundingMethod_RoundAwayFromZero);
+        CMTime diff = CMTimeSubtract(audio60k, targetEnd);
+        if (CMTIME_IS_NUMERIC(diff) && CMTimeGetSeconds(diff) <= 0.15) {
+            targetEnd = audio60k;
+        }
+    }
+
+    // If the resulting end time is still 1 ms shy of a clean 10 ms boundary (e.g. 4.999s -> 5.000s)
+    // due to AM's durationMs-1 truncation, snap up by that exact 1 ms.
+    CMTime relDur = st.hasSessionStart ? CMTimeSubtract(targetEnd, CMTimeConvertScale(st.sessionStart, 60000, kCMTimeRoundingMethod_Default)) : targetEnd;
+    double relSec = CMTimeGetSeconds(relDur);
+    if (isfinite(relSec) && relSec > 0.05) {
+        double relMs = relSec * 1000.0;
+        double nearest10 = ceil(relMs / 10.0) * 10.0;
+        double gapMs = nearest10 - relMs;
+        if (gapMs >= 0.5 && gapMs <= 1.5) {
+            CMTime bump = CMTimeMake((int64_t)llround(gapMs * 60.0), 60000);
+            targetEnd = CMTimeAdd(targetEnd, bump);
+        }
+    }
+
+    if (!CMTIME_IS_NUMERIC(targetEnd) || CMTimeCompare(targetEnd, st.lastVideoPTS) <= 0) {
+        return kCMTimeInvalid;
+    }
+    return targetEnd;
+}
+
+static IMP gOrigAVWriterAddInput = NULL;
+static void AMHook_avWriterAddInput(id self, SEL _cmd, AVAssetWriterInput *input) {
+    if (gOrigAVWriterAddInput) {
+        ((void (*)(id, SEL, AVAssetWriterInput *))gOrigAVWriterAddInput)(self, _cmd, input);
+    }
+    if ([self isKindOfClass:[AVAssetWriter class]] && [input isKindOfClass:[AVAssetWriterInput class]]) {
+        os_unfair_lock_lock(&gAMExportStateLock);
+        AMExportEnsureTablesLocked();
+        [gAMInputToWriter setObject:(AVAssetWriter *)self forKey:input];
+        if (![gAMWriterStates objectForKey:(AVAssetWriter *)self]) {
+            [gAMWriterStates setObject:[[AMExportWriterState alloc] init] forKey:(AVAssetWriter *)self];
+        }
+        os_unfair_lock_unlock(&gAMExportStateLock);
+    }
+}
+
+static IMP gOrigAVWriterStartSession = NULL;
+static void AMHook_avWriterStartSession(id self, SEL _cmd, CMTime startTime) {
+    if ([self isKindOfClass:[AVAssetWriter class]]) {
+        AMExportWriterState *st = AMExportStateForWriter((AVAssetWriter *)self, YES);
+        if (st && CMTIME_IS_NUMERIC(startTime)) {
+            os_unfair_lock_lock(&gAMExportStateLock);
+            st.sessionStart = startTime;
+            st.hasSessionStart = YES;
+            os_unfair_lock_unlock(&gAMExportStateLock);
+        }
+    }
+    if (gOrigAVWriterStartSession) {
+        ((void (*)(id, SEL, CMTime))gOrigAVWriterStartSession)(self, _cmd, startTime);
+    }
+}
+
+static IMP gOrigAVWriterEndSession = NULL;
+static void AMHook_avWriterEndSession(id self, SEL _cmd, CMTime endTime) {
+    CMTime finalEnd = endTime;
+    if ([self isKindOfClass:[AVAssetWriter class]]) {
+        AMExportWriterState *st = AMExportStateForWriter((AVAssetWriter *)self, NO);
+        if (st) {
+            os_unfair_lock_lock(&gAMExportStateLock);
+            if (AMExportFixDurationEnabled()) {
+                CMTime target = AMExportComputeTargetEndTime(st);
+                if (CMTIME_IS_NUMERIC(target) && CMTIME_IS_NUMERIC(endTime) && CMTimeCompare(endTime, target) < 0) {
+                    double diffSec = CMTimeGetSeconds(CMTimeSubtract(target, endTime));
+                    if (isfinite(diffSec) && diffSec > 0.0 && diffSec <= 0.15) {
+                        finalEnd = target;
+                    }
+                }
+            }
+            st.endSessionCalled = YES;
+            os_unfair_lock_unlock(&gAMExportStateLock);
+        }
+    }
+    if (gOrigAVWriterEndSession) {
+        ((void (*)(id, SEL, CMTime))gOrigAVWriterEndSession)(self, _cmd, finalEnd);
+    }
+}
+
+static IMP gOrigAVWriterFinishWriting = NULL;
+static void AMHook_avWriterFinishWriting(id self, SEL _cmd, void (^handler)(void)) {
+    if (AMExportFixDurationEnabled() && [self isKindOfClass:[AVAssetWriter class]]) {
+        AVAssetWriter *writer = (AVAssetWriter *)self;
+        if (writer.status == AVAssetWriterStatusWriting) {
+            AMExportWriterState *st = AMExportStateForWriter(writer, NO);
+            CMTime targetEnd = kCMTimeInvalid;
+            BOOL shouldCallEnd = NO;
+            if (st) {
+                os_unfair_lock_lock(&gAMExportStateLock);
+                if (!st.endSessionCalled && st.videoFrameCount > 0) {
+                    targetEnd = AMExportComputeTargetEndTime(st);
+                    if (CMTIME_IS_NUMERIC(targetEnd) &&
+                        (!st.hasSessionStart || CMTimeCompare(targetEnd, st.sessionStart) > 0)) {
+                        st.endSessionCalled = YES;
+                        shouldCallEnd = YES;
+                    }
+                }
+                os_unfair_lock_unlock(&gAMExportStateLock);
+            }
+            if (shouldCallEnd) {
+                @try {
+                    if (gOrigAVWriterEndSession) {
+                        ((void (*)(id, SEL, CMTime))gOrigAVWriterEndSession)(writer, @selector(endSessionAtSourceTime:), targetEnd);
+                    } else {
+                        [writer endSessionAtSourceTime:targetEnd];
+                    }
+                } @catch (__unused NSException *ex) {}
+            }
+        }
+    }
+    if (gOrigAVWriterFinishWriting) {
+        ((void (*)(id, SEL, void (^)(void)))gOrigAVWriterFinishWriting)(self, _cmd, handler);
+    }
+}
+
+static IMP gOrigAVWriterInputAppendSampleBuffer = NULL;
+static BOOL AMHook_avWriterInputAppendSampleBuffer(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
+    if (sampleBuffer && [self isKindOfClass:[AVAssetWriterInput class]]) {
+        AVAssetWriterInput *inp = (AVAssetWriterInput *)self;
+        AVMediaType mt = inp.mediaType;
+
+        // 1. Tag video pixel buffer with active color profile so VideoToolbox matches AVVideoColorPropertiesKey
+        if ([mt isEqualToString:AVMediaTypeVideo]) {
+            AMExportColorProfile profile = AMExportCurrentColorProfile();
+            if (profile != AMExportColorProfileOriginal) {
+                CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+                if (imgBuf) {
+                    CFStringRef cPrim = NULL, cXfer = NULL, cMat = NULL;
+                    AMExportResolveCVColorTags(profile, &cPrim, &cXfer, &cMat);
+                    if (cPrim) CVBufferSetAttachment(imgBuf, kCVImageBufferColorPrimariesKey, cPrim, kCVAttachmentMode_ShouldPropagate);
+                    if (cXfer) CVBufferSetAttachment(imgBuf, kCVImageBufferTransferFunctionKey, cXfer, kCVAttachmentMode_ShouldPropagate);
+                    if (cMat)  CVBufferSetAttachment(imgBuf, kCVImageBufferYCbCrMatrixKey, cMat, kCVAttachmentMode_ShouldPropagate);
+                }
+            }
+        }
+
+        // 2. Track exact PTS & frame duration for -1 ms export duration fix
+        os_unfair_lock_lock(&gAMExportStateLock);
+        AVAssetWriter *writer = gAMInputToWriter ? [gAMInputToWriter objectForKey:inp] : nil;
+        AMExportWriterState *st = (writer && gAMWriterStates) ? [gAMWriterStates objectForKey:writer] : nil;
+        if (st) {
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+            CMTime dur = CMSampleBufferGetDuration(sampleBuffer);
+            if ([mt isEqualToString:AVMediaTypeVideo] && CMTIME_IS_NUMERIC(pts)) {
+                if (CMTIME_IS_NUMERIC(st.lastVideoPTS)) {
+                    CMTime delta = CMTimeSubtract(pts, st.lastVideoPTS);
+                    if (CMTIME_IS_NUMERIC(delta) && CMTimeCompare(delta, kCMTimeZero) > 0) {
+                        CMTime d60k = CMTimeConvertScale(delta, 60000, kCMTimeRoundingMethod_Default);
+                        // Capture steady frame interval (ignore abnormally tiny/huge outliers)
+                        double dSec = CMTimeGetSeconds(d60k);
+                        if (dSec >= 0.004 && dSec <= 0.25) {
+                            if (!CMTIME_IS_NUMERIC(st.inferredFrameDur)) {
+                                st.inferredFrameDur = d60k;
+                            }
+                        }
+                    }
+                }
+                st.prevVideoPTS = st.lastVideoPTS;
+                st.lastVideoPTS = pts;
+                st.lastVideoSampleDur = dur;
+                st.videoFrameCount += 1;
+            } else if ([mt isEqualToString:AVMediaTypeAudio] && CMTIME_IS_NUMERIC(pts) && CMTIME_IS_NUMERIC(dur) && CMTimeCompare(dur, kCMTimeZero) > 0) {
+                CMTime aEnd = CMTimeAdd(pts, dur);
+                if (!CMTIME_IS_NUMERIC(st.lastAudioEnd) || CMTimeCompare(aEnd, st.lastAudioEnd) > 0) {
+                    st.lastAudioEnd = aEnd;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&gAMExportStateLock);
+    }
+
+    if (gOrigAVWriterInputAppendSampleBuffer) {
+        return ((BOOL (*)(id, SEL, CMSampleBufferRef))gOrigAVWriterInputAppendSampleBuffer)(self, _cmd, sampleBuffer);
+    }
+    return NO;
+}
+
+// --- Native Export Color & Duration Settings Sheet ---
+@interface AMExportColorSettingsVC : UIViewController
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UILabel *summaryLabel;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *profileCards;
+@property (nonatomic, strong) UISegmentedControl *rangeControl;
+@property (nonatomic, strong) UISwitch *durationSwitch;
+@end
+
+@implementation AMExportColorSettingsVC
+
+- (void)refreshUI {
+    AMExportColorProfile active = AMExportCurrentColorProfile();
+    AMExportColorRange range = AMExportCurrentColorRange();
+    BOOL fixDur = AMExportFixDurationEnabled();
+
+    NSString *prim = @"Default", *xfer = @"Default", *mat = @"BT.601 (AM)";
+    if (active == AMExportColorProfileRec709) {
+        prim = @"BT.709"; xfer = @"BT.709"; mat = @"BT.709";
+    } else if (active == AMExportColorProfileSRGB) {
+        prim = @"BT.709"; xfer = @"IEC sRGB (2.2)"; mat = @"BT.709";
+    } else if (active == AMExportColorProfileDisplayP3) {
+        prim = @"Display P3"; xfer = @"BT.709"; mat = @"BT.709";
+    }
+    self.summaryLabel.text = [NSString stringWithFormat:
+        @"Active Profile: %@\nPrimaries: %@ · Transfer: %@ · Matrix: %@\nRange: %@ · Exact Duration (-1 ms Fix): %@",
+        AMExportColorProfileShortName(active),
+        prim, xfer, mat,
+        (range == AMExportColorRangeFull ? @"Full (0-255)" : @"Video (16-235)"),
+        (fixDur ? @"ON" : @"OFF")];
+
+    for (UIButton *card in self.profileCards) {
+        BOOL sel = (card.tag == active);
+        card.layer.borderColor = sel ? AMAccentGreenColor().CGColor : AMBorderColor().CGColor;
+        card.layer.borderWidth = sel ? 1.5 : 1.0;
+        UIView *badge = [card viewWithTag:901];
+        if ([badge isKindOfClass:[UIImageView class]]) {
+            badge.hidden = !sel;
+        }
+    }
+    self.rangeControl.selectedSegmentIndex = (range == AMExportColorRangeFull) ? 1 : 0;
+    self.rangeControl.enabled = (active != AMExportColorProfileOriginal);
+    self.rangeControl.alpha = (active != AMExportColorProfileOriginal) ? 1.0 : 0.45;
+    self.durationSwitch.on = fixDur;
+}
+
+- (void)onSelectProfile:(UIButton *)btn {
+    [[NSUserDefaults standardUserDefaults] setInteger:btn.tag forKey:kAMExportColorProfileKey];
+    [self refreshUI];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kAMExportColorChangedNotif object:nil];
+    UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [h impactOccurred];
+}
+
+- (void)onRangeChanged:(UISegmentedControl *)seg {
+    [[NSUserDefaults standardUserDefaults] setInteger:seg.selectedSegmentIndex forKey:kAMExportColorRangeKey];
+    [self refreshUI];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kAMExportColorChangedNotif object:nil];
+}
+
+- (void)onDurationToggle:(UISwitch *)sw {
+    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:kAMExportFixDurationKey];
+    [self refreshUI];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kAMExportColorChangedNotif object:nil];
+}
+
+- (void)onTapClose:(UIButton *)btn {
+    (void)btn;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (UIButton *)buildProfileCard:(AMExportColorProfile)profile title:(NSString *)title subtitle:(NSString *)subtitle {
+    UIButton *card = [UIButton buttonWithType:UIButtonTypeCustom];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = AMSurfaceColor();
+    card.layer.cornerRadius = 12.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = AMBorderColor().CGColor;
+    card.tag = profile;
+    [card addTarget:self action:@selector(onSelectProfile:) forControlEvents:UIControlEventTouchUpInside];
+
+    UILabel *tl = [[UILabel alloc] init];
+    tl.translatesAutoresizingMaskIntoConstraints = NO;
+    tl.text = title;
+    tl.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    tl.textColor = [UIColor whiteColor];
+    tl.userInteractionEnabled = NO;
+
+    UILabel *sl = [[UILabel alloc] init];
+    sl.translatesAutoresizingMaskIntoConstraints = NO;
+    sl.text = subtitle;
+    sl.font = AMThemeFont(11.5, UIFontWeightRegular);
+    sl.textColor = [UIColor colorWithWhite:1.0 alpha:0.68];
+    sl.numberOfLines = 0;
+    sl.userInteractionEnabled = NO;
+
+    UIImageView *check = [[UIImageView alloc] init];
+    check.translatesAutoresizingMaskIntoConstraints = NO;
+    check.tag = 901;
+    check.tintColor = AMAccentGreenColor();
+    check.userInteractionEnabled = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightSemibold];
+        check.image = [UIImage systemImageNamed:@"checkmark.circle.fill" withConfiguration:cfg];
+    }
+
+    [card addSubview:tl];
+    [card addSubview:sl];
+    [card addSubview:check];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [tl.topAnchor constraintEqualToAnchor:card.topAnchor constant:12.0],
+        [tl.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14.0],
+        [tl.trailingAnchor constraintLessThanOrEqualToAnchor:check.leadingAnchor constant:-10.0],
+
+        [sl.topAnchor constraintEqualToAnchor:tl.bottomAnchor constant:3.0],
+        [sl.leadingAnchor constraintEqualToAnchor:tl.leadingAnchor],
+        [sl.trailingAnchor constraintEqualToAnchor:check.leadingAnchor constant:-10.0],
+        [sl.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12.0],
+
+        [check.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [check.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14.0],
+        [check.widthAnchor constraintEqualToConstant:22.0],
+        [check.heightAnchor constraintEqualToConstant:22.0],
+    ]];
+
+    [self.profileCards addObject:card];
+    return card;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = AMBgColor();
+    self.profileCards = [NSMutableArray array];
+
+    UILabel *hdr = [[UILabel alloc] init];
+    hdr.translatesAutoresizingMaskIntoConstraints = NO;
+    hdr.text = @"Export Color & Duration";
+    hdr.font = AMThemeFont(18.0, UIFontWeightBold);
+    hdr.textColor = [UIColor whiteColor];
+    [self.view addSubview:hdr];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [closeBtn setTitle:@"Done" forState:UIControlStateNormal];
+    [closeBtn setTitleColor:AMAccentGreenColor() forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = AMThemeFont(15.0, UIFontWeightSemibold);
+    [closeBtn addTarget:self action:@selector(onTapClose:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:closeBtn];
+
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.scrollView];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 10.0;
+    [self.scrollView addSubview:stack];
+
+    UIView *summaryCard = [[UIView alloc] init];
+    summaryCard.translatesAutoresizingMaskIntoConstraints = NO;
+    summaryCard.backgroundColor = AMInputSurfaceColor();
+    summaryCard.layer.cornerRadius = 12.0;
+    summaryCard.layer.borderWidth = 1.0;
+    summaryCard.layer.borderColor = AMBorderColor().CGColor;
+
+    self.summaryLabel = [[UILabel alloc] init];
+    self.summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.summaryLabel.font = AMThemeFont(12.0, UIFontWeightMedium);
+    self.summaryLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.9];
+    self.summaryLabel.numberOfLines = 0;
+    [summaryCard addSubview:self.summaryLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.summaryLabel.topAnchor constraintEqualToAnchor:summaryCard.topAnchor constant:12.0],
+        [self.summaryLabel.bottomAnchor constraintEqualToAnchor:summaryCard.bottomAnchor constant:-12.0],
+        [self.summaryLabel.leadingAnchor constraintEqualToAnchor:summaryCard.leadingAnchor constant:14.0],
+        [self.summaryLabel.trailingAnchor constraintEqualToAnchor:summaryCard.trailingAnchor constant:-14.0],
+    ]];
+    [stack addArrangedSubview:summaryCard];
+
+    UILabel *secColor = [[UILabel alloc] init];
+    secColor.text = @"COLOR PROFILE";
+    secColor.font = AMThemeFont(11.5, UIFontWeightBold);
+    secColor.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    [stack addArrangedSubview:secColor];
+
+    [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileRec709
+                                               title:@"Rec. 709 (Recommended)"
+                                            subtitle:@"Fixes AM's BT.601 matrix mismatch with true BT.709 primaries, transfer & matrix so blacks stay deep instead of greyish."]];
+    [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileSRGB
+                                               title:@"sRGB (True 2.2 Gamma)"
+                                            subtitle:@"Tags exports with IEC sRGB transfer to match iPhone preview gamma 1:1 and prevent QuickTime/Photos washout."]];
+    [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileDisplayP3
+                                               title:@"Display P3 (Wide Color)"
+                                            subtitle:@"Preserves wide-gamut colors for iPhone OLED playback (uses BT.709 matrix + P3 primaries)."]];
+    [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileOriginal
+                                               title:@"Original (AM Default)"
+                                            subtitle:@"Leaves Alight Motion's stock export color tags untouched."]];
+
+    // Range card
+    UIView *rangeCard = [[UIView alloc] init];
+    rangeCard.translatesAutoresizingMaskIntoConstraints = NO;
+    rangeCard.backgroundColor = AMSurfaceColor();
+    rangeCard.layer.cornerRadius = 12.0;
+    rangeCard.layer.borderWidth = 1.0;
+    rangeCard.layer.borderColor = AMBorderColor().CGColor;
+
+    UILabel *rTitle = [[UILabel alloc] init];
+    rTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    rTitle.text = @"Signal Range";
+    rTitle.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    rTitle.textColor = [UIColor whiteColor];
+
+    self.rangeControl = [[UISegmentedControl alloc] initWithItems:@[@"Video (16-235)", @"Full (0-255)"]];
+    self.rangeControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.rangeControl.backgroundColor = AMInputSurfaceColor();
+    if (@available(iOS 13.0, *)) {
+        self.rangeControl.selectedSegmentTintColor = AMAccentGreenColor();
+    }
+    [self.rangeControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85], NSFontAttributeName: AMThemeFont(12.5, UIFontWeightMedium)} forState:UIControlStateNormal];
+    [self.rangeControl setTitleTextAttributes:@{NSForegroundColorAttributeName: AMSettingsTextColor(), NSFontAttributeName: AMThemeFont(12.5, UIFontWeightBold)} forState:UIControlStateSelected];
+    [self.rangeControl addTarget:self action:@selector(onRangeChanged:) forControlEvents:UIControlEventValueChanged];
+
+    [rangeCard addSubview:rTitle];
+    [rangeCard addSubview:self.rangeControl];
+    [NSLayoutConstraint activateConstraints:@[
+        [rTitle.topAnchor constraintEqualToAnchor:rangeCard.topAnchor constant:12.0],
+        [rTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:14.0],
+        [rTitle.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-14.0],
+        [self.rangeControl.topAnchor constraintEqualToAnchor:rTitle.bottomAnchor constant:8.0],
+        [self.rangeControl.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:14.0],
+        [self.rangeControl.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-14.0],
+        [self.rangeControl.bottomAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:-12.0],
+    ]];
+    [stack addArrangedSubview:rangeCard];
+
+    // Duration fix card
+    UIView *durCard = [[UIView alloc] init];
+    durCard.translatesAutoresizingMaskIntoConstraints = NO;
+    durCard.backgroundColor = AMSurfaceColor();
+    durCard.layer.cornerRadius = 12.0;
+    durCard.layer.borderWidth = 1.0;
+    durCard.layer.borderColor = AMBorderColor().CGColor;
+
+    UILabel *dTitle = [[UILabel alloc] init];
+    dTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    dTitle.text = @"Exact Export Duration (-1 ms Fix)";
+    dTitle.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    dTitle.textColor = [UIColor whiteColor];
+
+    UILabel *dSub = [[UILabel alloc] init];
+    dSub.translatesAutoresizingMaskIntoConstraints = NO;
+    dSub.text = @"Sets exact AVAssetWriter endSessionAtSourceTime so exported videos match the project's true length instead of 1 ms shorter.";
+    dSub.font = AMThemeFont(11.5, UIFontWeightRegular);
+    dSub.textColor = [UIColor colorWithWhite:1.0 alpha:0.68];
+    dSub.numberOfLines = 0;
+
+    self.durationSwitch = [[UISwitch alloc] init];
+    self.durationSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.durationSwitch.onTintColor = AMAccentGreenColor();
+    [self.durationSwitch addTarget:self action:@selector(onDurationToggle:) forControlEvents:UIControlEventValueChanged];
+
+    [durCard addSubview:dTitle];
+    [durCard addSubview:dSub];
+    [durCard addSubview:self.durationSwitch];
+    [NSLayoutConstraint activateConstraints:@[
+        [dTitle.topAnchor constraintEqualToAnchor:durCard.topAnchor constant:12.0],
+        [dTitle.leadingAnchor constraintEqualToAnchor:durCard.leadingAnchor constant:14.0],
+        [dTitle.trailingAnchor constraintLessThanOrEqualToAnchor:self.durationSwitch.leadingAnchor constant:-10.0],
+
+        [dSub.topAnchor constraintEqualToAnchor:dTitle.bottomAnchor constant:3.0],
+        [dSub.leadingAnchor constraintEqualToAnchor:dTitle.leadingAnchor],
+        [dSub.trailingAnchor constraintEqualToAnchor:self.durationSwitch.leadingAnchor constant:-10.0],
+        [dSub.bottomAnchor constraintEqualToAnchor:durCard.bottomAnchor constant:-12.0],
+
+        [self.durationSwitch.centerYAnchor constraintEqualToAnchor:durCard.centerYAnchor],
+        [self.durationSwitch.trailingAnchor constraintEqualToAnchor:durCard.trailingAnchor constant:-14.0],
+    ]];
+    [stack addArrangedSubview:durCard];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [hdr.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16.0],
+        [hdr.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:18.0],
+
+        [closeBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [closeBtn.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-18.0],
+
+        [self.scrollView.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:14.0],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+        [stack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:4.0],
+        [stack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-24.0],
+        [stack.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:16.0],
+        [stack.trailingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-16.0],
+    ]];
+
+    [self refreshUI];
+}
+
+@end
+
+static void AMPresentExportColorSettingsFromVC(UIViewController *vc) {
+    if (!vc) return;
+    AMExportColorSettingsVC *sheet = [[AMExportColorSettingsVC alloc] init];
+    if (@available(iOS 15.0, *)) {
+        sheet.modalPresentationStyle = UIModalPresentationPageSheet;
+    }
+    [vc presentViewController:sheet animated:YES completion:nil];
+}
+
+// --- Native Row Injection into ShareVideoVC ---
+static const void *kAMShareVideoColorRowKey = &kAMShareVideoColorRowKey;
+
+@interface AMShareVideoColorRowHelper : NSObject
+@property (nonatomic, weak) UIViewController *hostVC;
+@property (nonatomic, weak) UILabel *subtitleLabel;
+- (void)onTapColorRow:(UIButton *)sender;
+@end
+
+@implementation AMShareVideoColorRowHelper
+- (instancetype)initWithHostVC:(UIViewController *)vc subtitleLabel:(UILabel *)sub {
+    self = [super init];
+    if (self) {
+        _hostVC = vc;
+        _subtitleLabel = sub;
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onSettingsChanged:)
+                                                     name:kAMExportColorChangedNotif
+                                                   object:nil];
+    }
+    return self;
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)onSettingsChanged:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.subtitleLabel.text = AMExportColorSummaryString();
+    });
+}
+- (void)onTapColorRow:(UIButton *)sender {
+    (void)sender;
+    UIViewController *vc = self.hostVC;
+    if (vc) {
+        AMPresentExportColorSettingsFromVC(vc);
+    }
+}
+@end
+
+static UITableView *AMFindTableViewInHierarchy(UIView *root, int depth) {
+    if (!root || depth > 8) return nil;
+    if ([root isKindOfClass:[UITableView class]]) return (UITableView *)root;
+    for (UIView *sub in root.subviews) {
+        UITableView *found = AMFindTableViewInHierarchy(sub, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void AMAttachExportColorRowToShareVideoVC(UIViewController *vc) {
+    if (!vc || !vc.isViewLoaded || !vc.view) return;
+    AMShareVideoColorRowHelper *existing = objc_getAssociatedObject(vc, kAMShareVideoColorRowKey);
+    if (existing) {
+        existing.subtitleLabel.text = AMExportColorSummaryString();
+        return;
+    }
+
+    UITableView *tv = AMFindTableViewInHierarchy(vc.view, 0);
+    CGFloat w = tv ? (tv.bounds.size.width > 0 ? tv.bounds.size.width : vc.view.bounds.size.width) : vc.view.bounds.size.width;
+    if (w <= 0) w = 320.0;
+
+    UIButton *card = [UIButton buttonWithType:UIButtonTypeCustom];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = AMSurfaceColor();
+    card.layer.cornerRadius = 12.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = AMBorderColor().CGColor;
+
+    UIImageView *icon = [[UIImageView alloc] init];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.tintColor = AMAccentGreenColor();
+    icon.userInteractionEnabled = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+        icon.image = [UIImage systemImageNamed:@"paintpalette.fill" withConfiguration:cfg];
+    }
+
+    UILabel *titleLbl = [[UILabel alloc] init];
+    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLbl.text = @"Export Color & Duration";
+    titleLbl.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    titleLbl.textColor = [UIColor whiteColor];
+    titleLbl.userInteractionEnabled = NO;
+
+    UILabel *subLbl = [[UILabel alloc] init];
+    subLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    subLbl.text = AMExportColorSummaryString();
+    subLbl.font = AMThemeFont(11.5, UIFontWeightRegular);
+    subLbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.68];
+    subLbl.userInteractionEnabled = NO;
+
+    UIImageView *chev = [[UIImageView alloc] init];
+    chev.translatesAutoresizingMaskIntoConstraints = NO;
+    chev.tintColor = [UIColor colorWithWhite:1.0 alpha:0.5];
+    chev.userInteractionEnabled = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12.5 weight:UIImageSymbolWeightSemibold];
+        chev.image = [UIImage systemImageNamed:@"chevron.right" withConfiguration:cfg];
+    }
+
+    [card addSubview:icon];
+    [card addSubview:titleLbl];
+    [card addSubview:subLbl];
+    [card addSubview:chev];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14.0],
+        [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [icon.widthAnchor constraintEqualToConstant:22.0],
+        [icon.heightAnchor constraintEqualToConstant:22.0],
+
+        [titleLbl.topAnchor constraintEqualToAnchor:card.topAnchor constant:10.0],
+        [titleLbl.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:10.0],
+        [titleLbl.trailingAnchor constraintLessThanOrEqualToAnchor:chev.leadingAnchor constant:-8.0],
+
+        [subLbl.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:2.0],
+        [subLbl.leadingAnchor constraintEqualToAnchor:titleLbl.leadingAnchor],
+        [subLbl.trailingAnchor constraintLessThanOrEqualToAnchor:chev.leadingAnchor constant:-8.0],
+        [subLbl.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-10.0],
+
+        [chev.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14.0],
+        [chev.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+    ]];
+
+    AMShareVideoColorRowHelper *helper = [[AMShareVideoColorRowHelper alloc] initWithHostVC:vc subtitleLabel:subLbl];
+    [card addTarget:helper action:@selector(onTapColorRow:) forControlEvents:UIControlEventTouchUpInside];
+    objc_setAssociatedObject(vc, kAMShareVideoColorRowKey, helper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    if (tv) {
+        UIView *oldFooter = tv.tableFooterView;
+        CGFloat oldH = (oldFooter && oldFooter.frame.size.height > 1.0) ? oldFooter.frame.size.height : 0.0;
+        CGFloat cardH = 56.0;
+        UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, oldH + cardH + 20.0)];
+        footer.backgroundColor = [UIColor clearColor];
+        if (oldFooter && oldH > 1.0) {
+            oldFooter.frame = CGRectMake(0, 0, w, oldH);
+            oldFooter.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+            [footer addSubview:oldFooter];
+        }
+        [footer addSubview:card];
+        [NSLayoutConstraint activateConstraints:@[
+            [card.topAnchor constraintEqualToAnchor:footer.topAnchor constant:oldH + 8.0],
+            [card.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:16.0],
+            [card.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-16.0],
+            [card.heightAnchor constraintGreaterThanOrEqualToConstant:cardH],
+        ]];
+        tv.tableFooterView = footer;
+    } else {
+        [vc.view addSubview:card];
+        [NSLayoutConstraint activateConstraints:@[
+            [card.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:16.0],
+            [card.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-16.0],
+            [card.bottomAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.bottomAnchor constant:-12.0],
+            [card.heightAnchor constraintGreaterThanOrEqualToConstant:54.0],
+        ]];
+    }
+}
+
+static void AMSwizzleMethodSubclassOnly(NSString *className, NSString *selName, IMP replacement, IMP *outOrig) {
+    Class cls = NSClassFromString(className);
+    if (!cls) return;
+    SEL sel = NSSelectorFromString(selName);
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    Method ownMethod = NULL;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(list[i]) == sel) {
+            ownMethod = list[i];
+            break;
+        }
+    }
+    if (list) free(list);
+
+    if (ownMethod) {
+        *outOrig = method_setImplementation(ownMethod, replacement);
+    } else {
+        Method superMethod = class_getInstanceMethod(cls, sel);
+        if (!superMethod) return;
+        *outOrig = method_getImplementation(superMethod);
+        class_addMethod(cls, sel, replacement, method_getTypeEncoding(superMethod));
+    }
+}
+
+static IMP gOrigShareVideoVCViewDidAppear = NULL;
+static void AMHook_shareVideoVCViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigShareVideoVCViewDidAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigShareVideoVCViewDidAppear)(self, _cmd, animated);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        AMAttachExportColorRowToShareVideoVC((UIViewController *)self);
+    }
+}
+
+static void AMInstallExportColorAndDurationModule(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // 1. AVMutableVideoComposition color properties (fixes AM's ITU_R_601_4 matrix)
+        AMSwizzleMethod(@"AVMutableVideoComposition",
+                        @"setColorPrimaries:",
+                        (IMP)AMHook_videoCompSetColorPrimaries,
+                        &gOrigVideoCompSetColorPrimaries);
+        AMSwizzleMethod(@"AVMutableVideoComposition",
+                        @"setColorTransferFunction:",
+                        (IMP)AMHook_videoCompSetColorTransfer,
+                        &gOrigVideoCompSetColorTransfer);
+        AMSwizzleMethod(@"AVMutableVideoComposition",
+                        @"setColorYCbCrMatrix:",
+                        (IMP)AMHook_videoCompSetColorYCbCrMatrix,
+                        &gOrigVideoCompSetColorYCbCrMatrix);
+
+        // 2. AVAssetReaderVideoCompositionOutput range alignment
+        Class rvcCls = [AVAssetReaderVideoCompositionOutput class];
+        if (rvcCls) {
+            Method mInit = class_getInstanceMethod(rvcCls, @selector(initWithVideoTracks:videoSettings:));
+            if (mInit) {
+                gOrigReaderVideoCompOutputInit = method_setImplementation(mInit, (IMP)AMHook_readerVideoCompOutputInit);
+            }
+        }
+
+        // 3. AVAssetWriter & AVAssetWriterInput hooks (duration -1 ms fix + CVPixelBuffer color tagging)
+        AMSwizzleMethod(@"AVAssetWriter",
+                        @"addInput:",
+                        (IMP)AMHook_avWriterAddInput,
+                        &gOrigAVWriterAddInput);
+        AMSwizzleMethod(@"AVAssetWriter",
+                        @"startSessionAtSourceTime:",
+                        (IMP)AMHook_avWriterStartSession,
+                        &gOrigAVWriterStartSession);
+        AMSwizzleMethod(@"AVAssetWriter",
+                        @"endSessionAtSourceTime:",
+                        (IMP)AMHook_avWriterEndSession,
+                        &gOrigAVWriterEndSession);
+        AMSwizzleMethod(@"AVAssetWriter",
+                        @"finishWritingWithCompletionHandler:",
+                        (IMP)AMHook_avWriterFinishWriting,
+                        &gOrigAVWriterFinishWriting);
+        AMSwizzleMethod(@"AVAssetWriterInput",
+                        @"appendSampleBuffer:",
+                        (IMP)AMHook_avWriterInputAppendSampleBuffer,
+                        &gOrigAVWriterInputAppendSampleBuffer);
+
+        // 4. Native row inside ShareVideoVC (subclass-only swizzle so UIViewController is untouched)
+        AMSwizzleMethodSubclassOnly(@"_TtC12AlightMotion12ShareVideoVC",
+                                    @"viewDidAppear:",
+                                    (IMP)AMHook_shareVideoVCViewDidAppear,
+                                    &gOrigShareVideoVCViewDidAppear);
+    });
+}
+
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
     NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:kAMPreviewQualityKey];
@@ -23971,6 +25048,7 @@ static void AlightMotionModsInit(void) {
     AMInstallSideStoreStabilityGuard();
     AMInstalliPhoneEnginePerformance();
     AMInstallBackgroundExportModule();
+    AMInstallExportColorAndDurationModule();
 
     // Module 9B: Multi-Font & Files Paste/Import Crash Fix
     AMSwizzleMethod(@"NSFileManager",
@@ -24018,7 +25096,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-11";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-12";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
