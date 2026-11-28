@@ -9904,7 +9904,7 @@ static void AMHook_layerParentingDidSelectRow(id self, SEL _cmd, UITableView *ta
 // ============================================================================
 
 // ============================================================================
-// Audio Layer Speed Scaling + Varispeed Pitch Shifting + Keyframed Speed Ramp
+// Audio Layer Speed Scaling + Varispeed Pitch Shifting (Preview & Export)
 // ============================================================================
 // Binary patches in inject_mods.py:
 //   - 0x006D4D44: bypass EditSpeedVM "audio" speed_control_not_avail_audio gate
@@ -9912,284 +9912,70 @@ static void AMHook_layerParentingDidSelectRow(id self, SEL _cmd, UITableView *ta
 //                 proceeds into [AVAsset tracksWithMediaType:AVMediaTypeAudio]
 //                 (0x100222d24) and [AVMutableCompositionTrack insertTimeRange:
 //                 ofTrack:atTime:error:] (0x100224004).
-// Speed Ramp (Time Remap):
-//   - At 0x100222ae0 (VIDEO tracksWithMediaType:) and 0x100222d28 (AUDIO
-//     tracksWithMediaType:), x19 holds SceneComp's frame context where
-//     [x19+0x128] == SceneElement metadata (0x1003e0404) and [x19+0x130] ==
-//     SceneElement*. We extract elementId + baseSpeed safely.
-//   - At 0x1002245d4 (VIDEO insertTimeRange:) and 0x100224008 (AUDIO
-//     insertTimeRange:), if the element has >= 2 speed-ramp keyframes, we
-//     subdivide [0, D] into piecewise micro-segments mapped by the normalized
-//     cumulative integral LUT s(t) = S * (int_0^t p / int_0^D p), keeping total
-//     output duration D and source span S strictly invariant.
-//   - At 0x100224664 (VIDEO scaleTimeRange:toDuration:), we suppress the native
-//     linear scale pass when piecewise ramp already scaled the video segments.
-
-static const int kAMSpeedRampMaxLayers = 64;
-static const int kAMSpeedRampMaxKeyframes = 64;
-static const int kAMSpeedRampLUTSize = 512;
-
-typedef struct {
-    int64_t timeMs;
-    float pace;       // [0.05f, 10.0f], 1.0f = nominal pace
-    int easingType;   // 0=Cubic, 1=Step, 2=Elastic, 3=Bounce
-    float p1x, p1y, p2x, p2y;
-    float stepCount;
-} AMSpeedRampKeyframeC;
-
-typedef struct {
-    BOOL active;
-    uint64_t elementId;
-    int64_t startTimeMs;
-    int64_t endTimeMs;
-    int keyframeCount;
-    AMSpeedRampKeyframeC keyframes[kAMSpeedRampMaxKeyframes];
-    BOOL isNonConstant;
-    double lut[kAMSpeedRampLUTSize + 1]; // normalized cumulative integral [0..1]
-} AMSpeedRampRuntimeEntry;
-
-static os_unfair_lock gAMSpeedRampLock = OS_UNFAIR_LOCK_INIT;
-static AMSpeedRampRuntimeEntry gAMSpeedRampEntries[kAMSpeedRampMaxLayers];
-static BOOL gAMSpeedRampPanelVisible = NO;
-static uint64_t gAMSpeedRampActiveElementId = 0;
-
-static BOOL AMSpeedRampCopyActiveEntry(uint64_t elementId, AMSpeedRampRuntimeEntry *outEntry);
-static double AMSpeedRampEvalLUT(const AMSpeedRampRuntimeEntry *entry, double tNorm);
+// Here we capture s8 (callee-saved element.speed) at 0x100222d28, scale the
+// inserted audio segment by 1/speed at 0x100224008, and force
+// AVAudioTimePitchAlgorithmVarispeed on AVPlayerItem, AVAssetReaderAudioMixOutput,
+// and AVAssetExportSession so speed changes shift pitch in both preview & export.
 
 static thread_local float gPendingAudioSpeed = 1.0f;
-static thread_local uint64_t gPendingAudioElementId = 0;
-static thread_local float gPendingVideoSpeed = 1.0f;
-static thread_local uint64_t gPendingVideoElementId = 0;
-static thread_local BOOL gSuppressNextVideoScale = NO;
 
 static IMP gOrigAVAssetTracksWithMediaType = NULL;
 static IMP gOrigAVURLAssetTracksWithMediaType = NULL;
 static IMP gOrigCompTrackInsertTimeRange = NULL;
-static IMP gOrigCompTrackScaleTimeRange = NULL;
 static IMP gOrigPlayerItemSetAudioMix = NULL;
 static IMP gOrigAudioMixOutputInit = NULL;
 static IMP gOrigAudioMixOutputSetAudioMix = NULL;
 static IMP gOrigExportSessionSetAudioMix = NULL;
 
-static BOOL AMExtractSceneCompElementFromX19(uintptr_t x19Val, uint64_t *outElementId, float *outSpeed) {
-    if (outElementId) *outElementId = 0;
-    if (outSpeed) *outSpeed = 1.0f;
-    if (x19Val < 0x100000000ULL) return NO;
-
-    static void *kExpectedElMeta = NULL;
-    static int32_t kIdOff = 0;
-    static int32_t kSpeedOff = 0;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        typedef void *(*MetaFn)(uintptr_t);
-        intptr_t slide = AMMainBinarySlide();
-        kExpectedElMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
-        if (kExpectedElMeta) {
-            kIdOff = *(int32_t *)((uint8_t *)kExpectedElMeta + 0x1c);
-            kSpeedOff = *(int32_t *)((uint8_t *)kExpectedElMeta + 0x48);
-        }
-    });
-    if (!kExpectedElMeta) return NO;
-
-    void *frameMeta = *(void **)(x19Val + 0x128);
-    if (frameMeta != kExpectedElMeta) return NO;
-    uint8_t *elPtr = *(uint8_t **)(x19Val + 0x130);
-    if (!elPtr) return NO;
-
-    uint64_t eid = *(uint64_t *)(elPtr + kIdOff);
-    float spd = *(float *)(elPtr + kSpeedOff);
-    if (outElementId) *outElementId = eid;
-    if (outSpeed) *outSpeed = (isfinite(spd) && spd > 0.01f && spd < 100.0f) ? spd : 1.0f;
-    return (eid != 0);
-}
-
 static __attribute__((noinline))
 NSArray<AVAssetTrack *> *AMHandleTracksWithMediaType(
-    id self, SEL _cmd, AVMediaType mediaType, IMP origImp, uintptr_t retAddr, float s8Val, uintptr_t x19Val)
+    id self, SEL _cmd, AVMediaType mediaType, IMP origImp, uintptr_t retAddr, float s8Val)
 {
     static uintptr_t kAudioTracksRet = 0;
-    static uintptr_t kVideoTracksRet = 0;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        intptr_t slide = AMMainBinarySlide();
-        kAudioTracksRet = 0x100222d28ULL + (uintptr_t)slide;
-        kVideoTracksRet = 0x100222ae0ULL + (uintptr_t)slide;
+        kAudioTracksRet = 0x100222d28ULL + (uintptr_t)AMMainBinarySlide();
     });
     if (retAddr == kAudioTracksRet) {
-        uint64_t eid = 0;
-        float elSpd = 1.0f;
-        if (AMExtractSceneCompElementFromX19(x19Val, &eid, &elSpd)) {
-            gPendingAudioElementId = eid;
-            gPendingAudioSpeed = elSpd;
+        if (isfinite(s8Val) && s8Val > 0.01f && s8Val < 100.0f) {
+            gPendingAudioSpeed = s8Val;
         } else {
-            gPendingAudioElementId = 0;
-            gPendingAudioSpeed = (isfinite(s8Val) && s8Val > 0.01f && s8Val < 100.0f) ? s8Val : 1.0f;
+            gPendingAudioSpeed = 1.0f;
         }
-    } else if (retAddr == kVideoTracksRet) {
-        uint64_t eid = 0;
-        float elSpd = 1.0f;
-        if (AMExtractSceneCompElementFromX19(x19Val, &eid, &elSpd)) {
-            gPendingVideoElementId = eid;
-            gPendingVideoSpeed = elSpd;
-        } else {
-            gPendingVideoElementId = 0;
-            gPendingVideoSpeed = 1.0f;
-        }
-        gSuppressNextVideoScale = NO;
     }
     return ((NSArray<AVAssetTrack *> *(*)(id, SEL, AVMediaType))origImp)(self, _cmd, mediaType);
 }
 
-extern "C" __attribute__((used, noinline))
-NSArray<AVAssetTrack *> *AMHandleAssetTracksImpl(
-    id self, SEL _cmd, AVMediaType mediaType, uintptr_t x19Val, uintptr_t retAddr, float s8Val)
-{
-    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVAssetTracksWithMediaType, retAddr, s8Val, x19Val);
-}
-
-extern "C" __attribute__((used, noinline))
-NSArray<AVAssetTrack *> *AMHandleURLAssetTracksImpl(
-    id self, SEL _cmd, AVMediaType mediaType, uintptr_t x19Val, uintptr_t retAddr, float s8Val)
-{
-    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, retAddr, s8Val, x19Val);
-}
-
-#if defined(__aarch64__)
-// Naked trampolines preserve caller's untouched x19 (SceneComp frame) and s8 (element.speed)
-// before clang's prologue can clobber x19 with `mov x19, x0`.
-static __attribute__((naked))
-NSArray<AVAssetTrack *> *AMHook_avAssetTracksWithMediaType(
-    __attribute__((unused)) id self,
-    __attribute__((unused)) SEL _cmd,
-    __attribute__((unused)) AVMediaType mediaType)
-{
-    __asm__ volatile(
-        "mov x3, x19\n"
-        "mov x4, x30\n"
-        "fmov s0, s8\n"
-        "b _AMHandleAssetTracksImpl\n"
-    );
-}
-
-static __attribute__((naked))
-NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(
-    __attribute__((unused)) id self,
-    __attribute__((unused)) SEL _cmd,
-    __attribute__((unused)) AVMediaType mediaType)
-{
-    __asm__ volatile(
-        "mov x3, x19\n"
-        "mov x4, x30\n"
-        "fmov s0, s8\n"
-        "b _AMHandleURLAssetTracksImpl\n"
-    );
-}
-#else
 static NSArray<AVAssetTrack *> *AMHook_avAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
-    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVAssetTracksWithMediaType, 0, 1.0f, 0);
-}
-static NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
-    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, 0, 1.0f, 0);
-}
+    float s8Val = 1.0f;
+#if defined(__aarch64__)
+    __asm__ volatile("fmov %s0, s8" : "=w"(s8Val));
 #endif
+    uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
+    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVAssetTracksWithMediaType, retAddr, s8Val);
+}
 
-static BOOL AMInsertPiecewiseSpeedRampedTrack(
-    id self, SEL insertSel, CMTimeRange srcRange, AVAssetTrack *track, CMTime startTime,
-    double baseSpeed, const AMSpeedRampRuntimeEntry *ramp, NSError **outError)
-{
-    if (!CMTIME_IS_VALID(srcRange.duration) || CMTimeCompare(srcRange.duration, kCMTimeZero) <= 0) {
-        return NO;
-    }
-    if (!isfinite(baseSpeed) || baseSpeed <= 0.01 || baseSpeed > 100.0) baseSpeed = 1.0;
-
-    // Normalize to timescale 60000 (exact multiple of 24/25/30/50/60/120/1000 fps) so slow-mo micro-slices never round to 0
-    const CMTimeScale kRampTS = 60000;
-    CMTime srcStartHR = CMTimeConvertScale(srcRange.start, kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
-    CMTime srcDurHR   = CMTimeConvertScale(srcRange.duration, kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
-    CMTime outStartHR = CMTimeConvertScale(startTime, kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
-    CMTime totalOutDur = CMTimeConvertScale(CMTimeMultiplyByFloat64(srcDurHR, 1.0 / baseSpeed), kRampTS, kCMTimeRoundingMethod_RoundHalfAwayFromZero);
-    if (!CMTIME_IS_VALID(totalOutDur) || CMTimeCompare(totalOutDur, kCMTimeZero) <= 0) {
-        return NO;
-    }
-    double outSec = CMTimeGetSeconds(totalOutDur);
-    if (!isfinite(outSec) || outSec <= 0.005) return NO;
-
-    int slices = (int)ceil(outSec * 30.0);
-    if (slices < 16) slices = 16;
-    if (slices > 240) slices = 240;
-
-    typedef BOOL (*InsertFn)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **);
-    typedef void (*ScaleFn)(id, SEL, CMTimeRange, CMTime);
-    InsertFn origInsert = (InsertFn)gOrigCompTrackInsertTimeRange;
-    ScaleFn origScale = (ScaleFn)gOrigCompTrackScaleTimeRange;
-    SEL scaleSel = @selector(scaleTimeRange:toDuration:);
-
-    CMTime outCursor = outStartHR;
-    CMTime srcCursor = srcStartHR;
-    CMTime outEndAll = CMTimeAdd(outStartHR, totalOutDur);
-    CMTime srcEndAll = CMTimeAdd(srcStartHR, srcDurHR);
-    BOOL anyOk = NO;
-
-    for (int i = 0; i < slices; ++i) {
-        double t1 = (double)(i + 1) / (double)slices;
-        double u1 = (i == slices - 1) ? 1.0 : AMSpeedRampEvalLUT(ramp, t1);
-        CMTime outNext = (i == slices - 1) ? outEndAll : CMTimeAdd(outStartHR, CMTimeMultiplyByFloat64(totalOutDur, t1));
-        CMTime srcNext = (i == slices - 1) ? srcEndAll : CMTimeAdd(srcStartHR, CMTimeMultiplyByFloat64(srcDurHR, u1));
-
-        CMTime outSegDur = CMTimeSubtract(outNext, outCursor);
-        CMTime srcSegDur = CMTimeSubtract(srcNext, srcCursor);
-        if (CMTimeCompare(outSegDur, kCMTimeZero) <= 0 || CMTimeCompare(srcSegDur, kCMTimeZero) <= 0) {
-            continue;
-        }
-        BOOL segOk = origInsert(self, insertSel, CMTimeRangeMake(srcCursor, srcSegDur), track, outCursor, outError);
-        if (segOk) {
-            anyOk = YES;
-            if (origScale) {
-                origScale(self, scaleSel, CMTimeRangeMake(outCursor, srcSegDur), outSegDur);
-            } else {
-                [(AVMutableCompositionTrack *)self scaleTimeRange:CMTimeRangeMake(outCursor, srcSegDur) toDuration:outSegDur];
-            }
-        }
-        outCursor = outNext;
-        srcCursor = srcNext;
-    }
-    return anyOk;
+static NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
+    float s8Val = 1.0f;
+#if defined(__aarch64__)
+    __asm__ volatile("fmov %s0, s8" : "=w"(s8Val));
+#endif
+    uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
+    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, retAddr, s8Val);
 }
 
 static BOOL AMHook_compTrackInsertTimeRange(
     id self, SEL _cmd, CMTimeRange timeRange, AVAssetTrack *track, CMTime startTime, NSError **outError)
 {
     uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
-    static uintptr_t kAudioInsertRet = 0;
-    static uintptr_t kVideoInsertRet = 0;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        intptr_t slide = AMMainBinarySlide();
-        kAudioInsertRet = 0x100224008ULL + (uintptr_t)slide;
-        kVideoInsertRet = 0x1002245d4ULL + (uintptr_t)slide;
-    });
-
-    if (retAddr == kVideoInsertRet && gPendingVideoElementId != 0) {
-        AMSpeedRampRuntimeEntry ramp = {};
-        if (AMSpeedRampCopyActiveEntry(gPendingVideoElementId, &ramp) && ramp.isNonConstant) {
-            if (AMInsertPiecewiseSpeedRampedTrack(self, _cmd, timeRange, track, startTime, (double)gPendingVideoSpeed, &ramp, outError)) {
-                gSuppressNextVideoScale = YES;
-                return YES;
-            }
-        }
-    } else if (retAddr == kAudioInsertRet && gPendingAudioElementId != 0) {
-        AMSpeedRampRuntimeEntry ramp = {};
-        if (AMSpeedRampCopyActiveEntry(gPendingAudioElementId, &ramp) && ramp.isNonConstant) {
-            float spd = gPendingAudioSpeed;
-            gPendingAudioSpeed = 1.0f;
-            if (AMInsertPiecewiseSpeedRampedTrack(self, _cmd, timeRange, track, startTime, (double)spd, &ramp, outError)) {
-                return YES;
-            }
-        }
-    }
-
     BOOL ok = ((BOOL (*)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **))gOrigCompTrackInsertTimeRange)(
         self, _cmd, timeRange, track, startTime, outError);
+
+    static uintptr_t kAudioInsertRet = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kAudioInsertRet = 0x100224008ULL + (uintptr_t)AMMainBinarySlide();
+    });
 
     if (retAddr == kAudioInsertRet) {
         float spd = gPendingAudioSpeed;
@@ -10198,34 +9984,13 @@ static BOOL AMHook_compTrackInsertTimeRange(
             if (CMTIME_IS_VALID(timeRange.duration) && CMTimeCompare(timeRange.duration, kCMTimeZero) > 0) {
                 CMTime scaledDur = CMTimeMultiplyByFloat64(timeRange.duration, 1.0 / (double)spd);
                 if (CMTIME_IS_VALID(scaledDur) && CMTimeCompare(scaledDur, kCMTimeZero) > 0) {
-                    if (gOrigCompTrackScaleTimeRange) {
-                        ((void (*)(id, SEL, CMTimeRange, CMTime))gOrigCompTrackScaleTimeRange)(
-                            self, @selector(scaleTimeRange:toDuration:), CMTimeRangeMake(startTime, timeRange.duration), scaledDur);
-                    } else {
-                        [(AVMutableCompositionTrack *)self scaleTimeRange:CMTimeRangeMake(startTime, timeRange.duration)
-                                                               toDuration:scaledDur];
-                    }
+                    [(AVMutableCompositionTrack *)self scaleTimeRange:CMTimeRangeMake(startTime, timeRange.duration)
+                                                           toDuration:scaledDur];
                 }
             }
         }
     }
     return ok;
-}
-
-static void AMHook_compTrackScaleTimeRange(id self, SEL _cmd, CMTimeRange timeRange, CMTime duration) {
-    uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
-    static uintptr_t kVideoScaleRet = 0;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        kVideoScaleRet = 0x100224664ULL + (uintptr_t)AMMainBinarySlide();
-    });
-    if (retAddr == kVideoScaleRet && gSuppressNextVideoScale) {
-        gSuppressNextVideoScale = NO;
-        return;
-    }
-    if (gOrigCompTrackScaleTimeRange) {
-        ((void (*)(id, SEL, CMTimeRange, CMTime))gOrigCompTrackScaleTimeRange)(self, _cmd, timeRange, duration);
-    }
 }
 
 static void AMHook_playerItemSetAudioMix(id self, SEL _cmd, AVAudioMix *audioMix) {
@@ -19498,24 +19263,6 @@ static void AMHook_keyframeViewDrawRect(id self, SEL _cmd, CGRect rect) {
     }
     os_unfair_lock_unlock(&gAMRot3DRuntimeLock);
 
-    os_unfair_lock_lock(&gAMSpeedRampLock);
-    for (int s = 0; s < kAMSpeedRampMaxLayers; ++s) {
-        const AMSpeedRampRuntimeEntry *rt = &gAMSpeedRampEntries[s];
-        if (!rt->active || rt->elementId != eid) continue;
-        if (endMs <= startMs) {
-            startMs = rt->startTimeMs;
-            endMs = rt->endTimeMs;
-        }
-        BOOL speedSelected = (gAMSpeedRampPanelVisible && eid == gAMSpeedRampActiveElementId);
-        for (int k = 0; k < rt->keyframeCount && kfTotal < 384; ++k) {
-            kfTimes[kfTotal] = rt->keyframes[k].timeMs;
-            kfStyle[kfTotal] = speedSelected ? 1 : 0;
-            kfTotal++;
-        }
-        break;
-    }
-    os_unfair_lock_unlock(&gAMSpeedRampLock);
-
     if (kfTotal <= 0 || endMs <= startMs) return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
@@ -19577,7 +19324,6 @@ static BOOL AMElementIdMatchesSelection(uint64_t eid, const uint64_t *selIds, NS
     if (selCount == 0) {
         if (gAMPuppetPanelVisible && eid == gAMPuppetActiveElementId) return YES;
         if (gAMRot3DPanelVisible && eid == gAMRot3DActiveElementId) return YES;
-        if (gAMSpeedRampPanelVisible && eid == gAMSpeedRampActiveElementId) return YES;
     }
     return NO;
 }
@@ -19633,21 +19379,6 @@ static void AMPreviewControlBarStepToKeyframe(id self, SEL _cmd, id sender, IMP 
         }
     }
     os_unfair_lock_unlock(&gAMRot3DRuntimeLock);
-
-    os_unfair_lock_lock(&gAMSpeedRampLock);
-    for (int s = 0; s < kAMSpeedRampMaxLayers; ++s) {
-        const AMSpeedRampRuntimeEntry *rt = &gAMSpeedRampEntries[s];
-        if (!rt->active || !AMElementIdMatchesSelection(rt->elementId, selIds, selCount)) continue;
-        for (int k = 0; k < rt->keyframeCount; ++k) {
-            int64_t kt = rt->keyframes[k].timeMs;
-            if (forward) {
-                if (kt > tBefore + 20 && kt < bestKf) bestKf = kt;
-            } else {
-                if (kt < tBefore - 20 && kt > bestKf) bestKf = kt;
-            }
-        }
-    }
-    os_unfair_lock_unlock(&gAMSpeedRampLock);
 
     if (selIds) free(selIds);
 
