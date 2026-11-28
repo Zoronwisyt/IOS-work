@@ -19675,8 +19675,21 @@ static float AMSpeedRampEvalPace(const AMSpeedRampRuntimeEntry *entry, int64_t t
             int64_t span = k1->timeMs - k0->timeMs;
             if (span <= 0) return AMSpeedRampClampPace(k1->pace);
             float u = (float)((double)(timeMs - k0->timeMs) / (double)span);
-            float e = AMPuppetEvalEasing(k0->easingType, k0->p1x, k0->p1y, k0->p2x, k0->p2y, k0->stepCount, u);
-            return AMSpeedRampClampPace(k0->pace + (k1->pace - k0->pace) * e);
+            float dp = k1->pace - k0->pace;
+            if (fabsf(dp) > 0.01f) {
+                float e = AMPuppetEvalEasing(k0->easingType, k0->p1x, k0->p1y, k0->p2x, k0->p2y, k0->stepCount, u);
+                return AMSpeedRampClampPace(k0->pace + dp * e);
+            } else {
+                // Equal keyframe values: use easing graph slope de/du directly as instantaneous speed multiplier
+                const float du = 0.005f;
+                float u0 = fmaxf(0.0f, u - du);
+                float u1 = fminf(1.0f, u + du);
+                float e0 = AMPuppetEvalEasing(k0->easingType, k0->p1x, k0->p1y, k0->p2x, k0->p2y, k0->stepCount, u0);
+                float e1 = AMPuppetEvalEasing(k0->easingType, k0->p1x, k0->p1y, k0->p2x, k0->p2y, k0->stepCount, u1);
+                float slope = (u1 > u0) ? ((e1 - e0) / (u1 - u0)) : 1.0f;
+                if (!isfinite(slope) || slope < 0.05f) slope = 0.05f;
+                return AMSpeedRampClampPace(k0->pace * slope);
+            }
         }
     }
     return AMSpeedRampClampPace(entry->keyframes[n - 1].pace);
@@ -19960,8 +19973,11 @@ static void AMSpeedRampTriggerSceneRebuild(void *holder, uint64_t elementId) {
     };
     __asm__ volatile(
         "mov x9, %0\n"
-        "ldr x0,  [x9, #0]\n"
-        "mov x1,  #0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
         "ldr x20, [x9, #8]\n"
         "ldr x16, [x9, #16]\n"
         "blr x16\n"
@@ -19978,26 +19994,7 @@ static void AMSpeedRampTriggerSceneRebuild(void *holder, uint64_t elementId) {
     AMPuppetRedrawAllKeyframeViews();
 }
 
-// --- Native EditSpeedControlPanelVC Keyframe Rail + Pace Bar + Graph Controller ---
-
-static float AMSpeedRampSliderToPace(float t) {
-    // t in [0, 1] -> log scale [0.05x .. 10.0x], with 0.5 ~ 1.0x
-    if (t <= 0.5f) {
-        float u = fmaxf(0.0f, t / 0.5f);
-        return AMSpeedRampClampPace(0.05f * powf(20.0f, u));
-    } else {
-        float u = fminf(1.0f, (t - 0.5f) / 0.5f);
-        return AMSpeedRampClampPace(powf(10.0f, u));
-    }
-}
-
-static float AMSpeedRampPaceToSlider(float pace) {
-    pace = AMSpeedRampClampPace(pace);
-    if (pace <= 1.0f) {
-        return 0.5f * (logf(pace / 0.05f) / logf(20.0f));
-    }
-    return 0.5f + 0.5f * (logf(pace) / logf(10.0f));
-}
+// --- Native EditSpeedControlPanelVC Keyframe Rail + Graph Controller (Volume-Style) ---
 
 @interface AMSpeedRampPanelController : NSObject
 @property (nonatomic, weak) UIViewController *panelVC;
@@ -20006,14 +20003,9 @@ static float AMSpeedRampPaceToSlider(float pace) {
 @property (nonatomic, assign) int64_t startTimeMs;
 @property (nonatomic, assign) int64_t endTimeMs;
 @property (nonatomic, strong) AMCompactKeyframeRailView *rail;
-@property (nonatomic, strong) UIView *paceBar;
-@property (nonatomic, strong) UILabel *paceTitleLabel;
-@property (nonatomic, strong) UILabel *paceValueLabel;
-@property (nonatomic, strong) UISlider *paceSlider;
 @property (nonatomic, strong) UIViewController *embeddedGraphVC;
 @property (nonatomic, strong) NSTimer *syncTimer;
 @property (nonatomic, assign) BOOL pushingGraph;
-@property (nonatomic, assign) BOOL isDraggingPace;
 - (void)attachToPanelVC:(UIViewController *)vc;
 - (void)layoutSubviews;
 - (void)onWillAppear;
@@ -20086,55 +20078,6 @@ static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
     _rail.onOverflow = ^(UIView *anchor) { [weakSelf showMenuFrom:anchor]; };
     [vc.view addSubview:_rail];
 
-    // Sleek native Pace bar at top of right area (controls keyframed pace, length locked)
-    _paceBar = [[UIView alloc] initWithFrame:CGRectMake(68.0, 6.0, MAX(120.0, vc.view.bounds.size.width - 76.0), 34.0)];
-    _paceBar.backgroundColor = [UIColor colorWithRed:0.165 green:0.180 blue:0.259 alpha:0.95]; // #2A2E42
-    _paceBar.layer.cornerRadius = 8.0;
-    _paceBar.layer.borderWidth = 0.5;
-    _paceBar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
-    _paceBar.tag = 0x53504252; // 'SPBR'
-    [vc.view addSubview:_paceBar];
-
-    _paceTitleLabel = [[UILabel alloc] init];
-    _paceTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _paceTitleLabel.font = AMThemeFont(10.0, UIFontWeightBold);
-    _paceTitleLabel.textColor = AMNativeMintColor();
-    _paceTitleLabel.text = @"PACE";
-    [_paceBar addSubview:_paceTitleLabel];
-
-    _paceSlider = [[UISlider alloc] init];
-    _paceSlider.translatesAutoresizingMaskIntoConstraints = NO;
-    _paceSlider.minimumValue = 0.0f;
-    _paceSlider.maximumValue = 1.0f;
-    _paceSlider.value = 0.5f;
-    _paceSlider.minimumTrackTintColor = AMNativeMintColor();
-    _paceSlider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.18];
-    [_paceSlider addTarget:self action:@selector(onPaceSliderChanged:) forControlEvents:UIControlEventValueChanged];
-    [_paceSlider addTarget:self action:@selector(onPaceSliderEnded:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
-    [_paceBar addSubview:_paceSlider];
-
-    _paceValueLabel = [[UILabel alloc] init];
-    _paceValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _paceValueLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
-    _paceValueLabel.textColor = [UIColor whiteColor];
-    _paceValueLabel.textAlignment = NSTextAlignmentRight;
-    _paceValueLabel.text = @"1.00x";
-    [_paceBar addSubview:_paceValueLabel];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [_paceTitleLabel.leadingAnchor constraintEqualToAnchor:_paceBar.leadingAnchor constant:10.0],
-        [_paceTitleLabel.centerYAnchor constraintEqualToAnchor:_paceBar.centerYAnchor],
-        [_paceTitleLabel.widthAnchor constraintEqualToConstant:44.0],
-
-        [_paceSlider.leadingAnchor constraintEqualToAnchor:_paceTitleLabel.trailingAnchor constant:6.0],
-        [_paceSlider.trailingAnchor constraintEqualToAnchor:_paceValueLabel.leadingAnchor constant:-6.0],
-        [_paceSlider.centerYAnchor constraintEqualToAnchor:_paceBar.centerYAnchor],
-
-        [_paceValueLabel.trailingAnchor constraintEqualToAnchor:_paceBar.trailingAnchor constant:-10.0],
-        [_paceValueLabel.centerYAnchor constraintEqualToAnchor:_paceBar.centerYAnchor],
-        [_paceValueLabel.widthAnchor constraintEqualToConstant:46.0],
-    ]];
-
     [self layoutSubviews];
     [self refreshControls];
 }
@@ -20150,7 +20093,7 @@ static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
 
     // Shift native Speed subviews right by 60pt so the Volume-style rail never overlaps them
     for (UIView *sub in vc.view.subviews) {
-        if (sub == _rail || sub == _paceBar || (_embeddedGraphVC && sub == _embeddedGraphVC.view)) continue;
+        if (sub == _rail || (_embeddedGraphVC && sub == _embeddedGraphVC.view)) continue;
         if (sub.frame.origin.x < railW - 1.0 && sub.frame.size.width > railW) {
             CGRect f = sub.frame;
             CGFloat delta = railW - f.origin.x;
@@ -20160,9 +20103,7 @@ static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
         }
     }
 
-    _paceBar.frame = CGRectMake(railW + 8.0, 6.0, MAX(120.0, b.size.width - railW - 16.0), 34.0);
     [vc.view bringSubviewToFront:_rail];
-    [vc.view bringSubviewToFront:_paceBar];
     if (_embeddedGraphVC && _embeddedGraphVC.view.superview == vc.view) {
         _embeddedGraphVC.view.frame = b;
         [vc.view bringSubviewToFront:_embeddedGraphVC.view];
@@ -20207,7 +20148,7 @@ static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
 }
 
 - (void)syncWithPlayhead {
-    if (!_holder || _isDraggingPace) return;
+    if (!_holder) return;
     int64_t prev = gAMPuppetEditorCurrentTimeMs;
     int64_t now = AMReadHolderCurrentTime(_holder, AMMainBinarySlide());
     if (now != prev) {
@@ -20263,59 +20204,6 @@ static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
                              hasNext:hasNext
                             canGraph:canGraph
                         keyframeTint:AMNativeMintColor()];
-
-    AMSpeedRampRuntimeEntry rt = {};
-    float curPace = 1.0f;
-    BOOL hasRamp = AMSpeedRampCopyActiveEntry(_elementId, &rt);
-    if (hasRamp && rt.keyframeCount > 0) {
-        curPace = AMSpeedRampEvalPace(&rt, tMs);
-    }
-    _paceBar.hidden = (kfs.count == 0);
-    if (!_isDraggingPace) {
-        _paceSlider.value = AMSpeedRampPaceToSlider(curPace);
-    }
-    _paceValueLabel.text = [NSString stringWithFormat:@"%.2fx", curPace];
-    _paceTitleLabel.text = rt.isNonConstant ? @"RAMP" : @"PACE";
-}
-
-- (void)setPace:(float)pace atTimeMs:(int64_t)tMs commitRebuild:(BOOL)commit {
-    if (_elementId == 0) return;
-    pace = AMSpeedRampClampPace(pace);
-    NSMutableArray *kfs = [self keyframesArrayCreate:YES];
-    NSInteger idx = [self indexOfKeyframeNear:tMs inArray:kfs];
-    if (idx != NSNotFound) {
-        kfs[idx][@"pace"] = @(pace);
-    } else {
-        NSMutableDictionary *nk = [@{
-            @"t": @(tMs),
-            @"pace": @(pace),
-            @"easing": @0,
-            @"p1x": @0.42, @"p1y": @0.0, @"p2x": @0.58, @"p2y": @1.0,
-            @"steps": @1.0
-        } mutableCopy];
-        [kfs addObject:nk];
-        [self sortKeyframes:kfs];
-    }
-    if (commit) {
-        [[AMSpeedRampStore shared] save];
-        AMSpeedRampTriggerSceneRebuild(_holder, _elementId);
-    } else {
-        [[AMSpeedRampStore shared] syncAllToRuntime];
-    }
-    [self refreshControls];
-}
-
-- (void)onPaceSliderChanged:(UISlider *)slider {
-    _isDraggingPace = YES;
-    float pace = AMSpeedRampSliderToPace(slider.value);
-    _paceValueLabel.text = [NSString stringWithFormat:@"%.2fx", pace];
-    [self setPace:pace atTimeMs:[self currentClampedTimeMs] commitRebuild:NO];
-}
-
-- (void)onPaceSliderEnded:(UISlider *)slider {
-    _isDraggingPace = NO;
-    float pace = AMSpeedRampSliderToPace(slider.value);
-    [self setPace:pace atTimeMs:[self currentClampedTimeMs] commitRebuild:YES];
 }
 
 - (void)onTapBack {
@@ -20398,7 +20286,7 @@ static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
     gvc.slot = 0;
     gvc.keyframeIndex = segIdx;
     gvc.holder = _holder;
-    gvc.subjectTitle = @"Speed Pace";
+    gvc.subjectTitle = @"Speed";
     gvc.keyframesProvider = ^NSMutableArray * {
         NSMutableDictionary *ld = [[AMSpeedRampStore shared] layerDictForElementId:eidCopy create:NO startTimeMs:sCopy endTimeMs:eCopy];
         return [ld[@"keyframes"] isKindOfClass:[NSMutableArray class]] ? ld[@"keyframes"] : nil;
@@ -25192,7 +25080,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-8";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-9";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
