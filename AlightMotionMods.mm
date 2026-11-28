@@ -9904,7 +9904,7 @@ static void AMHook_layerParentingDidSelectRow(id self, SEL _cmd, UITableView *ta
 // ============================================================================
 
 // ============================================================================
-// Audio Layer Speed Scaling + Varispeed Pitch Shifting (Preview & Export)
+// Audio Layer Speed Scaling + Varispeed Pitch Shifting + Keyframed Speed Ramp
 // ============================================================================
 // Binary patches in inject_mods.py:
 //   - 0x006D4D44: bypass EditSpeedVM "audio" speed_control_not_avail_audio gate
@@ -9912,70 +9912,246 @@ static void AMHook_layerParentingDidSelectRow(id self, SEL _cmd, UITableView *ta
 //                 proceeds into [AVAsset tracksWithMediaType:AVMediaTypeAudio]
 //                 (0x100222d24) and [AVMutableCompositionTrack insertTimeRange:
 //                 ofTrack:atTime:error:] (0x100224004).
-// Here we capture s8 (callee-saved element.speed) at 0x100222d28, scale the
-// inserted audio segment by 1/speed at 0x100224008, and force
-// AVAudioTimePitchAlgorithmVarispeed on AVPlayerItem, AVAssetReaderAudioMixOutput,
-// and AVAssetExportSession so speed changes shift pitch in both preview & export.
+// Speed Ramp (Time Remap):
+//   - At 0x100222ae0 (VIDEO tracksWithMediaType:) and 0x100222d28 (AUDIO
+//     tracksWithMediaType:), x19 holds SceneComp's frame context where
+//     [x19+0x128] == SceneElement metadata (0x1003e0404) and [x19+0x130] ==
+//     SceneElement*. We extract elementId + baseSpeed safely.
+//   - At 0x1002245d4 (VIDEO insertTimeRange:) and 0x100224008 (AUDIO
+//     insertTimeRange:), if the element has >= 2 speed-ramp keyframes, we
+//     subdivide [0, D] into piecewise micro-segments mapped by the normalized
+//     cumulative integral LUT s(t) = S * (int_0^t p / int_0^D p), keeping total
+//     output duration D and source span S strictly invariant.
+//   - At 0x100224664 (VIDEO scaleTimeRange:toDuration:), we suppress the native
+//     linear scale pass when piecewise ramp already scaled the video segments.
+
+static const int kAMSpeedRampMaxLayers = 64;
+static const int kAMSpeedRampMaxKeyframes = 64;
+static const int kAMSpeedRampLUTSize = 512;
+
+typedef struct {
+    int64_t timeMs;
+    float pace;       // [0.05f, 10.0f], 1.0f = nominal pace
+    int easingType;   // 0=Cubic, 1=Step, 2=Elastic, 3=Bounce
+    float p1x, p1y, p2x, p2y;
+    float stepCount;
+} AMSpeedRampKeyframeC;
+
+typedef struct {
+    BOOL active;
+    uint64_t elementId;
+    int64_t startTimeMs;
+    int64_t endTimeMs;
+    int keyframeCount;
+    AMSpeedRampKeyframeC keyframes[kAMSpeedRampMaxKeyframes];
+    BOOL isNonConstant;
+    double lut[kAMSpeedRampLUTSize + 1]; // normalized cumulative integral [0..1]
+} AMSpeedRampRuntimeEntry;
+
+static os_unfair_lock gAMSpeedRampLock = OS_UNFAIR_LOCK_INIT;
+static AMSpeedRampRuntimeEntry gAMSpeedRampEntries[kAMSpeedRampMaxLayers];
+static BOOL gAMSpeedRampPanelVisible = NO;
+static uint64_t gAMSpeedRampActiveElementId = 0;
+
+static BOOL AMSpeedRampCopyActiveEntry(uint64_t elementId, AMSpeedRampRuntimeEntry *outEntry);
+static double AMSpeedRampEvalLUT(const AMSpeedRampRuntimeEntry *entry, double tNorm);
 
 static thread_local float gPendingAudioSpeed = 1.0f;
+static thread_local uint64_t gPendingAudioElementId = 0;
+static thread_local float gPendingVideoSpeed = 1.0f;
+static thread_local uint64_t gPendingVideoElementId = 0;
+static thread_local BOOL gSuppressNextVideoScale = NO;
 
 static IMP gOrigAVAssetTracksWithMediaType = NULL;
 static IMP gOrigAVURLAssetTracksWithMediaType = NULL;
 static IMP gOrigCompTrackInsertTimeRange = NULL;
+static IMP gOrigCompTrackScaleTimeRange = NULL;
 static IMP gOrigPlayerItemSetAudioMix = NULL;
 static IMP gOrigAudioMixOutputInit = NULL;
 static IMP gOrigAudioMixOutputSetAudioMix = NULL;
 static IMP gOrigExportSessionSetAudioMix = NULL;
 
+static BOOL AMExtractSceneCompElementFromX19(uintptr_t x19Val, uint64_t *outElementId, float *outSpeed) {
+    if (outElementId) *outElementId = 0;
+    if (outSpeed) *outSpeed = 1.0f;
+    if (x19Val < 0x100000000ULL) return NO;
+
+    static void *kExpectedElMeta = NULL;
+    static int32_t kIdOff = 0;
+    static int32_t kSpeedOff = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        typedef void *(*MetaFn)(uintptr_t);
+        intptr_t slide = AMMainBinarySlide();
+        kExpectedElMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+        if (kExpectedElMeta) {
+            kIdOff = *(int32_t *)((uint8_t *)kExpectedElMeta + 0x1c);
+            kSpeedOff = *(int32_t *)((uint8_t *)kExpectedElMeta + 0x48);
+        }
+    });
+    if (!kExpectedElMeta) return NO;
+
+    void *frameMeta = *(void **)(x19Val + 0x128);
+    if (frameMeta != kExpectedElMeta) return NO;
+    uint8_t *elPtr = *(uint8_t **)(x19Val + 0x130);
+    if (!elPtr) return NO;
+
+    uint64_t eid = *(uint64_t *)(elPtr + kIdOff);
+    float spd = *(float *)(elPtr + kSpeedOff);
+    if (outElementId) *outElementId = eid;
+    if (outSpeed) *outSpeed = (isfinite(spd) && spd > 0.01f && spd < 100.0f) ? spd : 1.0f;
+    return (eid != 0);
+}
+
 static __attribute__((noinline))
 NSArray<AVAssetTrack *> *AMHandleTracksWithMediaType(
-    id self, SEL _cmd, AVMediaType mediaType, IMP origImp, uintptr_t retAddr, float s8Val)
+    id self, SEL _cmd, AVMediaType mediaType, IMP origImp, uintptr_t retAddr, float s8Val, uintptr_t x19Val)
 {
     static uintptr_t kAudioTracksRet = 0;
+    static uintptr_t kVideoTracksRet = 0;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        kAudioTracksRet = 0x100222d28ULL + (uintptr_t)AMMainBinarySlide();
+        intptr_t slide = AMMainBinarySlide();
+        kAudioTracksRet = 0x100222d28ULL + (uintptr_t)slide;
+        kVideoTracksRet = 0x100222ae0ULL + (uintptr_t)slide;
     });
     if (retAddr == kAudioTracksRet) {
-        if (isfinite(s8Val) && s8Val > 0.01f && s8Val < 100.0f) {
-            gPendingAudioSpeed = s8Val;
+        uint64_t eid = 0;
+        float elSpd = 1.0f;
+        if (AMExtractSceneCompElementFromX19(x19Val, &eid, &elSpd)) {
+            gPendingAudioElementId = eid;
+            gPendingAudioSpeed = elSpd;
         } else {
-            gPendingAudioSpeed = 1.0f;
+            gPendingAudioElementId = 0;
+            gPendingAudioSpeed = (isfinite(s8Val) && s8Val > 0.01f && s8Val < 100.0f) ? s8Val : 1.0f;
         }
+    } else if (retAddr == kVideoTracksRet) {
+        uint64_t eid = 0;
+        float elSpd = 1.0f;
+        if (AMExtractSceneCompElementFromX19(x19Val, &eid, &elSpd)) {
+            gPendingVideoElementId = eid;
+            gPendingVideoSpeed = elSpd;
+        } else {
+            gPendingVideoElementId = 0;
+            gPendingVideoSpeed = 1.0f;
+        }
+        gSuppressNextVideoScale = NO;
     }
     return ((NSArray<AVAssetTrack *> *(*)(id, SEL, AVMediaType))origImp)(self, _cmd, mediaType);
 }
 
 static NSArray<AVAssetTrack *> *AMHook_avAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
     float s8Val = 1.0f;
+    uintptr_t x19Val = 0;
 #if defined(__aarch64__)
-    __asm__ volatile("fmov %s0, s8" : "=w"(s8Val));
+    __asm__ volatile("fmov %s0, s8\nmov %1, x19" : "=w"(s8Val), "=r"(x19Val));
 #endif
     uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
-    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVAssetTracksWithMediaType, retAddr, s8Val);
+    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVAssetTracksWithMediaType, retAddr, s8Val, x19Val);
 }
 
 static NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(id self, SEL _cmd, AVMediaType mediaType) {
     float s8Val = 1.0f;
+    uintptr_t x19Val = 0;
 #if defined(__aarch64__)
-    __asm__ volatile("fmov %s0, s8" : "=w"(s8Val));
+    __asm__ volatile("fmov %s0, s8\nmov %1, x19" : "=w"(s8Val), "=r"(x19Val));
 #endif
     uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
-    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, retAddr, s8Val);
+    return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, retAddr, s8Val, x19Val);
+}
+
+static BOOL AMInsertPiecewiseSpeedRampedTrack(
+    id self, SEL insertSel, CMTimeRange srcRange, AVAssetTrack *track, CMTime startTime,
+    double baseSpeed, const AMSpeedRampRuntimeEntry *ramp, NSError **outError)
+{
+    if (!CMTIME_IS_VALID(srcRange.duration) || CMTimeCompare(srcRange.duration, kCMTimeZero) <= 0) {
+        return NO;
+    }
+    if (!isfinite(baseSpeed) || baseSpeed <= 0.01 || baseSpeed > 100.0) baseSpeed = 1.0;
+
+    CMTime totalOutDur = CMTimeMultiplyByFloat64(srcRange.duration, 1.0 / baseSpeed);
+    if (!CMTIME_IS_VALID(totalOutDur) || CMTimeCompare(totalOutDur, kCMTimeZero) <= 0) {
+        return NO;
+    }
+    double outSec = CMTimeGetSeconds(totalOutDur);
+    if (!isfinite(outSec) || outSec <= 0.005) return NO;
+
+    int slices = (int)ceil(outSec * 30.0);
+    if (slices < 16) slices = 16;
+    if (slices > 240) slices = 240;
+
+    typedef BOOL (*InsertFn)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **);
+    typedef void (*ScaleFn)(id, SEL, CMTimeRange, CMTime);
+    InsertFn origInsert = (InsertFn)gOrigCompTrackInsertTimeRange;
+    ScaleFn origScale = (ScaleFn)gOrigCompTrackScaleTimeRange;
+    SEL scaleSel = @selector(scaleTimeRange:toDuration:);
+
+    CMTime outCursor = startTime;
+    CMTime srcCursor = srcRange.start;
+    CMTime outEndAll = CMTimeAdd(startTime, totalOutDur);
+    CMTime srcEndAll = CMTimeAdd(srcRange.start, srcRange.duration);
+    BOOL anyOk = NO;
+
+    for (int i = 0; i < slices; ++i) {
+        double t1 = (double)(i + 1) / (double)slices;
+        double u1 = (i == slices - 1) ? 1.0 : AMSpeedRampEvalLUT(ramp, t1);
+        CMTime outNext = (i == slices - 1) ? outEndAll : CMTimeAdd(startTime, CMTimeMultiplyByFloat64(totalOutDur, t1));
+        CMTime srcNext = (i == slices - 1) ? srcEndAll : CMTimeAdd(srcRange.start, CMTimeMultiplyByFloat64(srcRange.duration, u1));
+
+        CMTime outSegDur = CMTimeSubtract(outNext, outCursor);
+        CMTime srcSegDur = CMTimeSubtract(srcNext, srcCursor);
+        if (CMTimeCompare(outSegDur, kCMTimeZero) <= 0 || CMTimeCompare(srcSegDur, kCMTimeZero) <= 0) {
+            continue;
+        }
+        BOOL segOk = origInsert(self, insertSel, CMTimeRangeMake(srcCursor, srcSegDur), track, outCursor, outError);
+        if (segOk) {
+            anyOk = YES;
+            if (origScale) {
+                origScale(self, scaleSel, CMTimeRangeMake(outCursor, srcSegDur), outSegDur);
+            } else {
+                [(AVMutableCompositionTrack *)self scaleTimeRange:CMTimeRangeMake(outCursor, srcSegDur) toDuration:outSegDur];
+            }
+        }
+        outCursor = outNext;
+        srcCursor = srcNext;
+    }
+    return anyOk;
 }
 
 static BOOL AMHook_compTrackInsertTimeRange(
     id self, SEL _cmd, CMTimeRange timeRange, AVAssetTrack *track, CMTime startTime, NSError **outError)
 {
     uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
-    BOOL ok = ((BOOL (*)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **))gOrigCompTrackInsertTimeRange)(
-        self, _cmd, timeRange, track, startTime, outError);
-
     static uintptr_t kAudioInsertRet = 0;
+    static uintptr_t kVideoInsertRet = 0;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        kAudioInsertRet = 0x100224008ULL + (uintptr_t)AMMainBinarySlide();
+        intptr_t slide = AMMainBinarySlide();
+        kAudioInsertRet = 0x100224008ULL + (uintptr_t)slide;
+        kVideoInsertRet = 0x1002245d4ULL + (uintptr_t)slide;
     });
+
+    if (retAddr == kVideoInsertRet && gPendingVideoElementId != 0) {
+        AMSpeedRampRuntimeEntry ramp = {};
+        if (AMSpeedRampCopyActiveEntry(gPendingVideoElementId, &ramp) && ramp.isNonConstant) {
+            if (AMInsertPiecewiseSpeedRampedTrack(self, _cmd, timeRange, track, startTime, (double)gPendingVideoSpeed, &ramp, outError)) {
+                gSuppressNextVideoScale = YES;
+                return YES;
+            }
+        }
+    } else if (retAddr == kAudioInsertRet && gPendingAudioElementId != 0) {
+        AMSpeedRampRuntimeEntry ramp = {};
+        if (AMSpeedRampCopyActiveEntry(gPendingAudioElementId, &ramp) && ramp.isNonConstant) {
+            float spd = gPendingAudioSpeed;
+            gPendingAudioSpeed = 1.0f;
+            if (AMInsertPiecewiseSpeedRampedTrack(self, _cmd, timeRange, track, startTime, (double)spd, &ramp, outError)) {
+                return YES;
+            }
+        }
+    }
+
+    BOOL ok = ((BOOL (*)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **))gOrigCompTrackInsertTimeRange)(
+        self, _cmd, timeRange, track, startTime, outError);
 
     if (retAddr == kAudioInsertRet) {
         float spd = gPendingAudioSpeed;
@@ -9984,13 +10160,34 @@ static BOOL AMHook_compTrackInsertTimeRange(
             if (CMTIME_IS_VALID(timeRange.duration) && CMTimeCompare(timeRange.duration, kCMTimeZero) > 0) {
                 CMTime scaledDur = CMTimeMultiplyByFloat64(timeRange.duration, 1.0 / (double)spd);
                 if (CMTIME_IS_VALID(scaledDur) && CMTimeCompare(scaledDur, kCMTimeZero) > 0) {
-                    [(AVMutableCompositionTrack *)self scaleTimeRange:CMTimeRangeMake(startTime, timeRange.duration)
-                                                           toDuration:scaledDur];
+                    if (gOrigCompTrackScaleTimeRange) {
+                        ((void (*)(id, SEL, CMTimeRange, CMTime))gOrigCompTrackScaleTimeRange)(
+                            self, @selector(scaleTimeRange:toDuration:), CMTimeRangeMake(startTime, timeRange.duration), scaledDur);
+                    } else {
+                        [(AVMutableCompositionTrack *)self scaleTimeRange:CMTimeRangeMake(startTime, timeRange.duration)
+                                                               toDuration:scaledDur];
+                    }
                 }
             }
         }
     }
     return ok;
+}
+
+static void AMHook_compTrackScaleTimeRange(id self, SEL _cmd, CMTimeRange timeRange, CMTime duration) {
+    uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
+    static uintptr_t kVideoScaleRet = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kVideoScaleRet = 0x100224664ULL + (uintptr_t)AMMainBinarySlide();
+    });
+    if (retAddr == kVideoScaleRet && gSuppressNextVideoScale) {
+        gSuppressNextVideoScale = NO;
+        return;
+    }
+    if (gOrigCompTrackScaleTimeRange) {
+        ((void (*)(id, SEL, CMTimeRange, CMTime))gOrigCompTrackScaleTimeRange)(self, _cmd, timeRange, duration);
+    }
 }
 
 static void AMHook_playerItemSetAudioMix(id self, SEL _cmd, AVAudioMix *audioMix) {
@@ -19263,6 +19460,24 @@ static void AMHook_keyframeViewDrawRect(id self, SEL _cmd, CGRect rect) {
     }
     os_unfair_lock_unlock(&gAMRot3DRuntimeLock);
 
+    os_unfair_lock_lock(&gAMSpeedRampLock);
+    for (int s = 0; s < kAMSpeedRampMaxLayers; ++s) {
+        const AMSpeedRampRuntimeEntry *rt = &gAMSpeedRampEntries[s];
+        if (!rt->active || rt->elementId != eid) continue;
+        if (endMs <= startMs) {
+            startMs = rt->startTimeMs;
+            endMs = rt->endTimeMs;
+        }
+        BOOL speedSelected = (gAMSpeedRampPanelVisible && eid == gAMSpeedRampActiveElementId);
+        for (int k = 0; k < rt->keyframeCount && kfTotal < 384; ++k) {
+            kfTimes[kfTotal] = rt->keyframes[k].timeMs;
+            kfStyle[kfTotal] = speedSelected ? 1 : 0;
+            kfTotal++;
+        }
+        break;
+    }
+    os_unfair_lock_unlock(&gAMSpeedRampLock);
+
     if (kfTotal <= 0 || endMs <= startMs) return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
@@ -19324,6 +19539,7 @@ static BOOL AMElementIdMatchesSelection(uint64_t eid, const uint64_t *selIds, NS
     if (selCount == 0) {
         if (gAMPuppetPanelVisible && eid == gAMPuppetActiveElementId) return YES;
         if (gAMRot3DPanelVisible && eid == gAMRot3DActiveElementId) return YES;
+        if (gAMSpeedRampPanelVisible && eid == gAMSpeedRampActiveElementId) return YES;
     }
     return NO;
 }
@@ -19380,6 +19596,21 @@ static void AMPreviewControlBarStepToKeyframe(id self, SEL _cmd, id sender, IMP 
     }
     os_unfair_lock_unlock(&gAMRot3DRuntimeLock);
 
+    os_unfair_lock_lock(&gAMSpeedRampLock);
+    for (int s = 0; s < kAMSpeedRampMaxLayers; ++s) {
+        const AMSpeedRampRuntimeEntry *rt = &gAMSpeedRampEntries[s];
+        if (!rt->active || !AMElementIdMatchesSelection(rt->elementId, selIds, selCount)) continue;
+        for (int k = 0; k < rt->keyframeCount; ++k) {
+            int64_t kt = rt->keyframes[k].timeMs;
+            if (forward) {
+                if (kt > tBefore + 20 && kt < bestKf) bestKf = kt;
+            } else {
+                if (kt < tBefore - 20 && kt > bestKf) bestKf = kt;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gAMSpeedRampLock);
+
     if (selIds) free(selIds);
 
     BOOL useCustom = NO;
@@ -19411,6 +19642,910 @@ static void AMHook_previewControlBarMovePrev(id self, SEL _cmd, id sender) {
 
 static void AMHook_previewControlBarMoveNext(id self, SEL _cmd, id sender) {
     AMPreviewControlBarStepToKeyframe(self, _cmd, sender, gOrigPreviewControlBarMoveNext, YES);
+}
+
+// ============================================================================
+// Module 11B: Keyframed Speed Ramp (Time Remap) — Length-Preserving Pace Curve
+// ============================================================================
+// Native Volume-style keyframe rail (AMCompactKeyframeRailView) + native easing
+// graph (AMEasingGraphPanelVC) injected into EditSpeedControlPanelVC.
+// Mapping: s(t) = S * (int_0^t p(u) du) / (int_0^D p(u) du), so s(0)=0, s(D)=S.
+// Layer output length D and consumed source span S are strictly invariant.
+
+static float AMSpeedRampClampPace(float p) {
+    if (!isfinite(p)) return 1.0f;
+    if (p < 0.05f) return 0.05f;
+    if (p > 10.0f) return 10.0f;
+    return p;
+}
+
+static float AMSpeedRampEvalPace(const AMSpeedRampRuntimeEntry *entry, int64_t timeMs) {
+    if (!entry || entry->keyframeCount <= 0) return 1.0f;
+    int n = entry->keyframeCount;
+    if (n == 1 || timeMs <= entry->keyframes[0].timeMs) {
+        return AMSpeedRampClampPace(entry->keyframes[0].pace);
+    }
+    if (timeMs >= entry->keyframes[n - 1].timeMs) {
+        return AMSpeedRampClampPace(entry->keyframes[n - 1].pace);
+    }
+    for (int i = 0; i < n - 1; ++i) {
+        const AMSpeedRampKeyframeC *k0 = &entry->keyframes[i];
+        const AMSpeedRampKeyframeC *k1 = &entry->keyframes[i + 1];
+        if (timeMs >= k0->timeMs && timeMs <= k1->timeMs) {
+            int64_t span = k1->timeMs - k0->timeMs;
+            if (span <= 0) return AMSpeedRampClampPace(k1->pace);
+            float u = (float)((double)(timeMs - k0->timeMs) / (double)span);
+            float e = AMPuppetEvalEasing(k0->easingType, k0->p1x, k0->p1y, k0->p2x, k0->p2y, k0->stepCount, u);
+            return AMSpeedRampClampPace(k0->pace + (k1->pace - k0->pace) * e);
+        }
+    }
+    return AMSpeedRampClampPace(entry->keyframes[n - 1].pace);
+}
+
+static void AMSpeedRampRebuildLUT(AMSpeedRampRuntimeEntry *entry) {
+    if (!entry) return;
+    entry->lut[0] = 0.0;
+    entry->lut[kAMSpeedRampLUTSize] = 1.0;
+    if (entry->keyframeCount < 2 || entry->endTimeMs <= entry->startTimeMs) {
+        entry->isNonConstant = NO;
+        for (int j = 0; j <= kAMSpeedRampLUTSize; ++j) {
+            entry->lut[j] = (double)j / (double)kAMSpeedRampLUTSize;
+        }
+        return;
+    }
+
+    double dur = (double)(entry->endTimeMs - entry->startTimeMs);
+    double cum[kAMSpeedRampLUTSize + 1];
+    cum[0] = 0.0;
+    float pMin = 1e9f, pMax = -1e9f;
+    float pPrev = AMSpeedRampEvalPace(entry, entry->startTimeMs);
+    pMin = pPrev; pMax = pPrev;
+
+    for (int j = 1; j <= kAMSpeedRampLUTSize; ++j) {
+        double frac = (double)j / (double)kAMSpeedRampLUTSize;
+        int64_t tMs = entry->startTimeMs + (int64_t)llround(frac * dur);
+        float pCur = AMSpeedRampEvalPace(entry, tMs);
+        if (pCur < pMin) pMin = pCur;
+        if (pCur > pMax) pMax = pCur;
+        cum[j] = cum[j - 1] + 0.5 * ((double)pPrev + (double)pCur);
+        pPrev = pCur;
+    }
+
+    double total = cum[kAMSpeedRampLUTSize];
+    if (!isfinite(total) || total <= 1e-9 || (pMax - pMin) < 1e-4f) {
+        entry->isNonConstant = NO;
+        for (int j = 0; j <= kAMSpeedRampLUTSize; ++j) {
+            entry->lut[j] = (double)j / (double)kAMSpeedRampLUTSize;
+        }
+        return;
+    }
+
+    entry->isNonConstant = YES;
+    entry->lut[0] = 0.0;
+    for (int j = 1; j < kAMSpeedRampLUTSize; ++j) {
+        double v = cum[j] / total;
+        if (v < entry->lut[j - 1]) v = entry->lut[j - 1];
+        if (v > 1.0) v = 1.0;
+        entry->lut[j] = v;
+    }
+    entry->lut[kAMSpeedRampLUTSize] = 1.0;
+}
+
+static BOOL AMSpeedRampCopyActiveEntry(uint64_t elementId, AMSpeedRampRuntimeEntry *outEntry) {
+    if (elementId == 0 || !outEntry) return NO;
+    BOOL found = NO;
+    os_unfair_lock_lock(&gAMSpeedRampLock);
+    for (int i = 0; i < kAMSpeedRampMaxLayers; ++i) {
+        if (gAMSpeedRampEntries[i].active && gAMSpeedRampEntries[i].elementId == elementId) {
+            *outEntry = gAMSpeedRampEntries[i];
+            found = YES;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gAMSpeedRampLock);
+    return found;
+}
+
+static double AMSpeedRampEvalLUT(const AMSpeedRampRuntimeEntry *entry, double tNorm) {
+    if (!entry || !entry->isNonConstant) {
+        if (tNorm <= 0.0) return 0.0;
+        if (tNorm >= 1.0) return 1.0;
+        return tNorm;
+    }
+    if (tNorm <= 0.0) return 0.0;
+    if (tNorm >= 1.0) return 1.0;
+    double scaled = tNorm * (double)kAMSpeedRampLUTSize;
+    int idx = (int)floor(scaled);
+    if (idx < 0) idx = 0;
+    if (idx >= kAMSpeedRampLUTSize) return 1.0;
+    double frac = scaled - (double)idx;
+    double v0 = entry->lut[idx];
+    double v1 = entry->lut[idx + 1];
+    return v0 + (v1 - v0) * frac;
+}
+
+@interface AMSpeedRampStore : NSObject
++ (instancetype)shared;
+- (NSMutableDictionary *)layerDictForElementId:(uint64_t)elementId create:(BOOL)create startTimeMs:(int64_t)startMs endTimeMs:(int64_t)endMs;
+- (void)removeLayerForElementId:(uint64_t)elementId;
+- (void)syncAllToRuntime;
+- (void)save;
+@end
+
+@implementation AMSpeedRampStore {
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *_layers;
+}
+
++ (instancetype)shared {
+    static AMSpeedRampStore *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        inst = [[AMSpeedRampStore alloc] init];
+    });
+    return inst;
+}
+
+- (NSString *)storePath {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    return [docs.firstObject stringByAppendingPathComponent:@"AMSpeedRampData.json"];
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _layers = [NSMutableDictionary dictionary];
+        [self loadFromDisk];
+        [self syncAllToRuntime];
+    }
+    return self;
+}
+
+- (void)loadFromDisk {
+    NSData *data = [NSData dataWithContentsOfFile:[self storePath]];
+    if (!data) return;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *layers = obj[@"layers"];
+        if ([layers isKindOfClass:[NSDictionary class]]) {
+            for (NSString *k in layers) {
+                id v = layers[k];
+                if ([v isKindOfClass:[NSMutableDictionary class]]) _layers[k] = v;
+                else if ([v isKindOfClass:[NSDictionary class]]) _layers[k] = [v mutableCopy];
+            }
+        }
+    }
+}
+
+- (void)save {
+    [self syncAllToRuntime];
+    NSDictionary *root = @{@"version": @1, @"layers": _layers ?: @{}};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    if (data) {
+        [data writeToFile:[self storePath] atomically:YES];
+    }
+}
+
+- (NSMutableDictionary *)layerDictForElementId:(uint64_t)elementId create:(BOOL)create startTimeMs:(int64_t)startMs endTimeMs:(int64_t)endMs {
+    if (elementId == 0) return nil;
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)elementId];
+    NSMutableDictionary *d = _layers[key];
+    if (!d && create) {
+        d = [@{
+            @"elementId": @(elementId),
+            @"startTimeMs": @(startMs),
+            @"endTimeMs": @(endMs),
+            @"keyframes": [NSMutableArray array]
+        } mutableCopy];
+        _layers[key] = d;
+    } else if (d && endMs > startMs) {
+        d[@"startTimeMs"] = @(startMs);
+        d[@"endTimeMs"] = @(endMs);
+    }
+    return d;
+}
+
+- (void)removeLayerForElementId:(uint64_t)elementId {
+    if (elementId == 0) return;
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)elementId];
+    [_layers removeObjectForKey:key];
+    [self save];
+}
+
+- (void)syncAllToRuntime {
+    AMSpeedRampRuntimeEntry tmp[kAMSpeedRampMaxLayers];
+    memset(tmp, 0, sizeof(tmp));
+    int count = 0;
+
+    for (NSString *k in _layers) {
+        if (count >= kAMSpeedRampMaxLayers) break;
+        NSDictionary *d = _layers[k];
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        uint64_t eid = [d[@"elementId"] unsignedLongLongValue];
+        if (eid == 0) eid = (uint64_t)[k longLongValue];
+        if (eid == 0) continue;
+
+        NSArray *kfs = [d[@"keyframes"] isKindOfClass:[NSArray class]] ? d[@"keyframes"] : @[];
+        if (kfs.count == 0) continue;
+
+        NSArray *sorted = [kfs sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            int64_t ta = [a[@"t"] longLongValue];
+            int64_t tb = [b[@"t"] longLongValue];
+            if (ta < tb) return NSOrderedAscending;
+            if (ta > tb) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+
+        AMSpeedRampRuntimeEntry *rt = &tmp[count];
+        rt->active = YES;
+        rt->elementId = eid;
+        rt->startTimeMs = [d[@"startTimeMs"] longLongValue];
+        rt->endTimeMs = [d[@"endTimeMs"] longLongValue];
+        int kn = (int)sorted.count;
+        if (kn > kAMSpeedRampMaxKeyframes) kn = kAMSpeedRampMaxKeyframes;
+        rt->keyframeCount = kn;
+        for (int i = 0; i < kn; ++i) {
+            NSDictionary *kd = sorted[i];
+            AMSpeedRampKeyframeC *kc = &rt->keyframes[i];
+            kc->timeMs = [kd[@"t"] longLongValue];
+            kc->pace = AMSpeedRampClampPace(kd[@"pace"] ? [kd[@"pace"] floatValue] : 1.0f);
+            kc->easingType = [kd[@"easing"] intValue];
+            kc->p1x = kd[@"p1x"] ? [kd[@"p1x"] floatValue] : 0.42f;
+            kc->p1y = kd[@"p1y"] ? [kd[@"p1y"] floatValue] : 0.0f;
+            kc->p2x = kd[@"p2x"] ? [kd[@"p2x"] floatValue] : 0.58f;
+            kc->p2y = kd[@"p2y"] ? [kd[@"p2y"] floatValue] : 1.0f;
+            kc->stepCount = kd[@"steps"] ? [kd[@"steps"] floatValue] : 1.0f;
+        }
+        AMSpeedRampRebuildLUT(rt);
+        count++;
+    }
+
+    os_unfair_lock_lock(&gAMSpeedRampLock);
+    memcpy(gAMSpeedRampEntries, tmp, sizeof(gAMSpeedRampEntries));
+    os_unfair_lock_unlock(&gAMSpeedRampLock);
+}
+
+@end
+
+// --- Trigger SceneComp AVComposition Rebuild (1-ULP speedFactor toggle, 0ms length drift) ---
+
+static struct {
+    uint64_t targetElementId;
+} gAMSpeedRampRebuildCtx = {};
+
+static void AMSpeedRampRebuildEditCallback(void *scenePtr) {
+    if (!scenePtr || gAMSpeedRampRebuildCtx.targetElementId == 0) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t speedOff = *(int32_t *)((uint8_t *)elMeta + 0x48);
+
+    void *arrStorage = *(void **)((uint8_t *)scenePtr + elementsOff);
+    if (!arrStorage) return;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t elHdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + elHdrOff;
+
+    for (int64_t i = 0; i < count; ++i) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint64_t *)(elPtr + idOff) != gAMSpeedRampRebuildCtx.targetElementId) continue;
+        float spd = *(float *)(elPtr + speedOff);
+        if (!isfinite(spd) || spd <= 0.01f) spd = 1.0f;
+        uint32_t bits = 0;
+        memcpy(&bits, &spd, sizeof(bits));
+        bits ^= 1U; // 1-ULP (~1e-7) toggle forces SceneElement != so SceneComp rebuilds AVMutableComposition
+        float newSpd = spd;
+        memcpy(&newSpd, &bits, sizeof(newSpd));
+        *(float *)(elPtr + speedOff) = newSpd;
+        break;
+    }
+}
+
+static void AMSpeedRampTriggerSceneRebuild(void *holder, uint64_t elementId) {
+    if (!holder || elementId == 0) return;
+    intptr_t slide = AMMainBinarySlide();
+    gAMSpeedRampRebuildCtx.targetElementId = elementId;
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t cb, holderPtr, fn; } editArgs = {
+        (uint64_t)AMSpeedRampRebuildEditCallback,
+        (uint64_t)holder,
+        (uint64_t)(0x100392588ULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x0,  [x9, #0]\n"
+        "mov x1,  #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&editArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+    gAMSpeedRampRebuildCtx.targetElementId = 0;
+    AMForceImmediatePreviewRedraw();
+    AMPuppetRedrawAllKeyframeViews();
+}
+
+// --- Native EditSpeedControlPanelVC Keyframe Rail + Pace Bar + Graph Controller ---
+
+static float AMSpeedRampSliderToPace(float t) {
+    // t in [0, 1] -> log scale [0.05x .. 10.0x], with 0.5 ~ 1.0x
+    if (t <= 0.5f) {
+        float u = fmaxf(0.0f, t / 0.5f);
+        return AMSpeedRampClampPace(0.05f * powf(20.0f, u));
+    } else {
+        float u = fminf(1.0f, (t - 0.5f) / 0.5f);
+        return AMSpeedRampClampPace(powf(10.0f, u));
+    }
+}
+
+static float AMSpeedRampPaceToSlider(float pace) {
+    pace = AMSpeedRampClampPace(pace);
+    if (pace <= 1.0f) {
+        return 0.5f * (logf(pace / 0.05f) / logf(20.0f));
+    }
+    return 0.5f + 0.5f * (logf(pace) / logf(10.0f));
+}
+
+@interface AMSpeedRampPanelController : NSObject
+@property (nonatomic, weak) UIViewController *panelVC;
+@property (nonatomic, assign) void *holder;
+@property (nonatomic, assign) uint64_t elementId;
+@property (nonatomic, assign) int64_t startTimeMs;
+@property (nonatomic, assign) int64_t endTimeMs;
+@property (nonatomic, strong) AMCompactKeyframeRailView *rail;
+@property (nonatomic, strong) UIView *paceBar;
+@property (nonatomic, strong) UILabel *paceTitleLabel;
+@property (nonatomic, strong) UILabel *paceValueLabel;
+@property (nonatomic, strong) UISlider *paceSlider;
+@property (nonatomic, strong) UIViewController *embeddedGraphVC;
+@property (nonatomic, strong) NSTimer *syncTimer;
+@property (nonatomic, assign) BOOL pushingGraph;
+@property (nonatomic, assign) BOOL isDraggingPace;
+- (void)attachToPanelVC:(UIViewController *)vc;
+- (void)layoutSubviews;
+- (void)onWillAppear;
+- (void)onWillDisappear;
+@end
+
+static const void *kAMSpeedRampControllerKey = &kAMSpeedRampControllerKey;
+
+@implementation AMSpeedRampPanelController
+
+- (void)dealloc {
+    [_syncTimer invalidate];
+    if (_holder) {
+        AMSwiftRelease(_holder, AMMainBinarySlide());
+        _holder = NULL;
+    }
+}
+
+- (void)refreshTargetElement {
+    if (!_holder) return;
+    intptr_t slide = AMMainBinarySlide();
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    AMReadHolderSelectedIds(_holder, slide, &selIds, &selCount);
+    uint64_t eid = (selCount > 0 && selIds) ? selIds[0] : 0;
+    if (selIds) free(selIds);
+    if (eid != 0) {
+        _elementId = eid;
+        AMAutoBeatsAudioInfo info = AMReadAudioLayerInfo(_holder, eid);
+        if (info.valid && info.endTimeMs > info.startTimeMs) {
+            _startTimeMs = info.startTimeMs;
+            _endTimeMs = info.endTimeMs;
+            NSMutableDictionary *ld = [[AMSpeedRampStore shared] layerDictForElementId:eid create:NO startTimeMs:_startTimeMs endTimeMs:_endTimeMs];
+            if (ld) {
+                [[AMSpeedRampStore shared] syncAllToRuntime];
+            }
+        }
+    }
+}
+
+- (void)attachToPanelVC:(UIViewController *)vc {
+    self.panelVC = vc;
+    Ivar ivHolder = class_getInstanceVariable([vc class], "holder");
+    if (ivHolder) {
+        void *h = *(void **)((uint8_t *)(__bridge void *)vc + ivar_getOffset(ivHolder));
+        if (h) {
+            AMSwiftRetain(h, AMMainBinarySlide());
+            _holder = h;
+        }
+    }
+    if (!_holder) {
+        _holder = AMRot3DCopyActiveHolderOnMain(AMMainBinarySlide());
+    }
+    [self refreshTargetElement];
+
+    __weak __typeof__(self) weakSelf = self;
+    _rail = [[AMCompactKeyframeRailView alloc] initWithFrame:CGRectMake(0, 0, 60.0, vc.view.bounds.size.height)];
+    _rail.translatesAutoresizingMaskIntoConstraints = YES;
+    _rail.autoresizingMask = UIViewAutoresizingFlexibleHeight;
+    _rail.tag = 0x5350524C; // 'SPRL'
+    _rail.onBack = ^{ [weakSelf onTapBack]; };
+    _rail.onToggleKeyframe = ^{ [weakSelf onTapToggleKeyframe]; };
+    _rail.onPrevKeyframe = ^{ [weakSelf onTapStepKeyframe:NO]; };
+    _rail.onNextKeyframe = ^{ [weakSelf onTapStepKeyframe:YES]; };
+    _rail.onGraph = ^{ [weakSelf onTapGraph]; };
+    _rail.onLongPressKeyframe = ^(UIView *anchor) { [weakSelf showMenuFrom:anchor]; };
+    _rail.onOverflow = ^(UIView *anchor) { [weakSelf showMenuFrom:anchor]; };
+    [vc.view addSubview:_rail];
+
+    // Sleek native Pace bar at top of right area (controls keyframed pace, length locked)
+    _paceBar = [[UIView alloc] initWithFrame:CGRectMake(68.0, 6.0, MAX(120.0, vc.view.bounds.size.width - 76.0), 34.0)];
+    _paceBar.backgroundColor = [UIColor colorWithRed:0.165 green:0.180 blue:0.259 alpha:0.95]; // #2A2E42
+    _paceBar.layer.cornerRadius = 8.0;
+    _paceBar.layer.borderWidth = 0.5;
+    _paceBar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
+    _paceBar.tag = 0x53504252; // 'SPBR'
+    [vc.view addSubview:_paceBar];
+
+    _paceTitleLabel = [[UILabel alloc] init];
+    _paceTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _paceTitleLabel.font = AMThemeFont(10.0, UIFontWeightBold);
+    _paceTitleLabel.textColor = AMNativeMintColor();
+    _paceTitleLabel.text = @"PACE";
+    [_paceBar addSubview:_paceTitleLabel];
+
+    _paceSlider = [[UISlider alloc] init];
+    _paceSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    _paceSlider.minimumValue = 0.0f;
+    _paceSlider.maximumValue = 1.0f;
+    _paceSlider.value = 0.5f;
+    _paceSlider.minimumTrackTintColor = AMNativeMintColor();
+    _paceSlider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    [_paceSlider addTarget:self action:@selector(onPaceSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [_paceSlider addTarget:self action:@selector(onPaceSliderEnded:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+    [_paceBar addSubview:_paceSlider];
+
+    _paceValueLabel = [[UILabel alloc] init];
+    _paceValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _paceValueLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    _paceValueLabel.textColor = [UIColor whiteColor];
+    _paceValueLabel.textAlignment = NSTextAlignmentRight;
+    _paceValueLabel.text = @"1.00x";
+    [_paceBar addSubview:_paceValueLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_paceTitleLabel.leadingAnchor constraintEqualToAnchor:_paceBar.leadingAnchor constant:10.0],
+        [_paceTitleLabel.centerYAnchor constraintEqualToAnchor:_paceBar.centerYAnchor],
+        [_paceTitleLabel.widthAnchor constraintEqualToConstant:44.0],
+
+        [_paceSlider.leadingAnchor constraintEqualToAnchor:_paceTitleLabel.trailingAnchor constant:6.0],
+        [_paceSlider.trailingAnchor constraintEqualToAnchor:_paceValueLabel.leadingAnchor constant:-6.0],
+        [_paceSlider.centerYAnchor constraintEqualToAnchor:_paceBar.centerYAnchor],
+
+        [_paceValueLabel.trailingAnchor constraintEqualToAnchor:_paceBar.trailingAnchor constant:-10.0],
+        [_paceValueLabel.centerYAnchor constraintEqualToAnchor:_paceBar.centerYAnchor],
+        [_paceValueLabel.widthAnchor constraintEqualToConstant:46.0],
+    ]];
+
+    [self layoutSubviews];
+    [self refreshControls];
+}
+
+- (void)layoutSubviews {
+    UIViewController *vc = self.panelVC;
+    if (!vc || !vc.isViewLoaded) return;
+    CGRect b = vc.view.bounds;
+    if (b.size.width < 80.0 || b.size.height < 40.0) return;
+
+    CGFloat railW = 60.0;
+    _rail.frame = CGRectMake(0.0, 0.0, railW, b.size.height);
+
+    // Shift native Speed subviews right by 60pt so the Volume-style rail never overlaps them
+    for (UIView *sub in vc.view.subviews) {
+        if (sub == _rail || sub == _paceBar || (_embeddedGraphVC && sub == _embeddedGraphVC.view)) continue;
+        if (sub.frame.origin.x < railW - 1.0 && sub.frame.size.width > railW) {
+            CGRect f = sub.frame;
+            CGFloat delta = railW - f.origin.x;
+            f.origin.x = railW;
+            f.size.width = MAX(80.0, f.size.width - delta);
+            sub.frame = f;
+        }
+    }
+
+    _paceBar.frame = CGRectMake(railW + 8.0, 6.0, MAX(120.0, b.size.width - railW - 16.0), 34.0);
+    [vc.view bringSubviewToFront:_rail];
+    [vc.view bringSubviewToFront:_paceBar];
+    if (_embeddedGraphVC && _embeddedGraphVC.view.superview == vc.view) {
+        _embeddedGraphVC.view.frame = b;
+        [vc.view bringSubviewToFront:_embeddedGraphVC.view];
+    }
+}
+
+- (void)onWillAppear {
+    _pushingGraph = NO;
+    [self refreshTargetElement];
+    gAMSpeedRampPanelVisible = YES;
+    gAMSpeedRampActiveElementId = _elementId;
+    [self refreshControls];
+    AMPuppetRedrawAllKeyframeViews();
+
+    [_syncTimer invalidate];
+    __weak __typeof__(self) weakSelf = self;
+    _syncTimer = [NSTimer scheduledTimerWithTimeInterval:0.08 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [weakSelf syncWithPlayhead];
+    }];
+}
+
+- (void)onWillDisappear {
+    if (!_pushingGraph) {
+        [_syncTimer invalidate];
+        _syncTimer = nil;
+        gAMSpeedRampPanelVisible = NO;
+        gAMSpeedRampActiveElementId = 0;
+        AMPuppetRedrawAllKeyframeViews();
+    }
+}
+
+- (int64_t)currentClampedTimeMs {
+    if (!_holder) return _startTimeMs;
+    int64_t t = AMReadHolderCurrentTime(_holder, AMMainBinarySlide());
+    gAMPuppetEditorCurrentTimeMs = t;
+    if (_endTimeMs > _startTimeMs) {
+        if (t < _startTimeMs) t = _startTimeMs;
+        if (t > _endTimeMs) t = _endTimeMs;
+    }
+    return t;
+}
+
+- (void)syncWithPlayhead {
+    if (!_holder || _isDraggingPace) return;
+    int64_t prev = gAMPuppetEditorCurrentTimeMs;
+    int64_t now = AMReadHolderCurrentTime(_holder, AMMainBinarySlide());
+    if (now != prev) {
+        gAMPuppetEditorCurrentTimeMs = now;
+        [self refreshControls];
+        AMPuppetRedrawAllKeyframeViews();
+    }
+}
+
+- (NSMutableArray *)keyframesArrayCreate:(BOOL)create {
+    if (_elementId == 0) return nil;
+    NSMutableDictionary *ld = [[AMSpeedRampStore shared] layerDictForElementId:_elementId create:create startTimeMs:_startTimeMs endTimeMs:_endTimeMs];
+    if (!ld) return nil;
+    NSMutableArray *kfs = ld[@"keyframes"];
+    if (![kfs isKindOfClass:[NSMutableArray class]]) {
+        kfs = [NSMutableArray array];
+        ld[@"keyframes"] = kfs;
+    }
+    return kfs;
+}
+
+- (void)sortKeyframes:(NSMutableArray *)kfs {
+    [kfs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        int64_t ta = [a[@"t"] longLongValue];
+        int64_t tb = [b[@"t"] longLongValue];
+        if (ta < tb) return NSOrderedAscending;
+        if (ta > tb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+}
+
+- (NSInteger)indexOfKeyframeNear:(int64_t)tMs inArray:(NSArray *)kfs {
+    for (NSInteger i = 0; i < (NSInteger)kfs.count; ++i) {
+        if (llabs([kfs[i][@"t"] longLongValue] - tMs) <= 20) return i;
+    }
+    return NSNotFound;
+}
+
+- (void)refreshControls {
+    int64_t tMs = [self currentClampedTimeMs];
+    NSArray *kfs = [self keyframesArrayCreate:NO];
+    BOOL hasKf = ([self indexOfKeyframeNear:tMs inArray:kfs] != NSNotFound);
+    BOOL hasPrev = NO, hasNext = NO;
+    for (NSDictionary *kd in kfs) {
+        int64_t kt = [kd[@"t"] longLongValue];
+        if (kt < tMs - 20) hasPrev = YES;
+        if (kt > tMs + 20) hasNext = YES;
+    }
+    BOOL canGraph = (kfs.count >= 2);
+    [_rail updateWithKeyframeEnabled:(_elementId != 0)
+                         hasKeyframe:hasKf
+                             hasPrev:hasPrev
+                             hasNext:hasNext
+                            canGraph:canGraph
+                        keyframeTint:AMNativeMintColor()];
+
+    AMSpeedRampRuntimeEntry rt = {};
+    float curPace = 1.0f;
+    BOOL hasRamp = AMSpeedRampCopyActiveEntry(_elementId, &rt);
+    if (hasRamp && rt.keyframeCount > 0) {
+        curPace = AMSpeedRampEvalPace(&rt, tMs);
+    }
+    _paceBar.hidden = (kfs.count == 0);
+    if (!_isDraggingPace) {
+        _paceSlider.value = AMSpeedRampPaceToSlider(curPace);
+    }
+    _paceValueLabel.text = [NSString stringWithFormat:@"%.2fx", curPace];
+    _paceTitleLabel.text = rt.isNonConstant ? @"RAMP" : @"PACE";
+}
+
+- (void)setPace:(float)pace atTimeMs:(int64_t)tMs commitRebuild:(BOOL)commit {
+    if (_elementId == 0) return;
+    pace = AMSpeedRampClampPace(pace);
+    NSMutableArray *kfs = [self keyframesArrayCreate:YES];
+    NSInteger idx = [self indexOfKeyframeNear:tMs inArray:kfs];
+    if (idx != NSNotFound) {
+        kfs[idx][@"pace"] = @(pace);
+    } else {
+        NSMutableDictionary *nk = [@{
+            @"t": @(tMs),
+            @"pace": @(pace),
+            @"easing": @0,
+            @"p1x": @0.42, @"p1y": @0.0, @"p2x": @0.58, @"p2y": @1.0,
+            @"steps": @1.0
+        } mutableCopy];
+        [kfs addObject:nk];
+        [self sortKeyframes:kfs];
+    }
+    if (commit) {
+        [[AMSpeedRampStore shared] save];
+        AMSpeedRampTriggerSceneRebuild(_holder, _elementId);
+    } else {
+        [[AMSpeedRampStore shared] syncAllToRuntime];
+    }
+    [self refreshControls];
+}
+
+- (void)onPaceSliderChanged:(UISlider *)slider {
+    _isDraggingPace = YES;
+    float pace = AMSpeedRampSliderToPace(slider.value);
+    _paceValueLabel.text = [NSString stringWithFormat:@"%.2fx", pace];
+    [self setPace:pace atTimeMs:[self currentClampedTimeMs] commitRebuild:NO];
+}
+
+- (void)onPaceSliderEnded:(UISlider *)slider {
+    _isDraggingPace = NO;
+    float pace = AMSpeedRampSliderToPace(slider.value);
+    [self setPace:pace atTimeMs:[self currentClampedTimeMs] commitRebuild:YES];
+}
+
+- (void)onTapBack {
+    UIViewController *vc = self.panelVC;
+    if (!vc) return;
+    SEL closeSel = NSSelectorFromString(@"onTapClose:");
+    if ([vc respondsToSelector:closeSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(vc, closeSel, nil);
+    } else if (vc.navigationController) {
+        [vc.navigationController popViewControllerAnimated:YES];
+    }
+}
+
+- (void)onTapToggleKeyframe {
+    if (_elementId == 0) return;
+    int64_t tMs = [self currentClampedTimeMs];
+    NSMutableArray *kfs = [self keyframesArrayCreate:YES];
+    NSInteger idx = [self indexOfKeyframeNear:tMs inArray:kfs];
+    if (idx != NSNotFound) {
+        [kfs removeObjectAtIndex:idx];
+    } else {
+        AMSpeedRampRuntimeEntry rt = {};
+        float curPace = AMSpeedRampCopyActiveEntry(_elementId, &rt) ? AMSpeedRampEvalPace(&rt, tMs) : 1.0f;
+        NSMutableDictionary *nk = [@{
+            @"t": @(tMs),
+            @"pace": @(curPace),
+            @"easing": @0,
+            @"p1x": @0.42, @"p1y": @0.0, @"p2x": @0.58, @"p2y": @1.0,
+            @"steps": @1.0
+        } mutableCopy];
+        [kfs addObject:nk];
+        [self sortKeyframes:kfs];
+    }
+    [[AMSpeedRampStore shared] save];
+    AMSpeedRampTriggerSceneRebuild(_holder, _elementId);
+    [self refreshControls];
+}
+
+- (void)onTapStepKeyframe:(BOOL)forward {
+    if (!_holder) return;
+    int64_t tMs = [self currentClampedTimeMs];
+    NSArray *kfs = [self keyframesArrayCreate:NO];
+    int64_t best = forward ? INT64_MAX : -1;
+    for (NSDictionary *kd in kfs) {
+        int64_t kt = [kd[@"t"] longLongValue];
+        if (forward) {
+            if (kt > tMs + 20 && kt < best) best = kt;
+        } else {
+            if (kt < tMs - 20 && kt > best) best = kt;
+        }
+    }
+    if ((forward && best < INT64_MAX) || (!forward && best >= 0)) {
+        AMPuppetSeekHolderToTimeMs(_holder, best);
+        gAMPuppetEditorCurrentTimeMs = best;
+        [self refreshControls];
+        AMPuppetRedrawAllKeyframeViews();
+    }
+}
+
+- (void)onTapGraph {
+    UIViewController *vc = self.panelVC;
+    if (!vc || _elementId == 0) return;
+    NSMutableArray *kfs = [self keyframesArrayCreate:NO];
+    if (kfs.count < 2) return;
+    [self sortKeyframes:kfs];
+
+    int64_t tMs = [self currentClampedTimeMs];
+    NSInteger segIdx = 0;
+    for (NSInteger i = 0; i + 1 < (NSInteger)kfs.count; ++i) {
+        int64_t t0 = [kfs[i][@"t"] longLongValue];
+        int64_t t1 = [kfs[i + 1][@"t"] longLongValue];
+        if (tMs >= t0 && tMs <= t1) { segIdx = i; break; }
+        if (tMs > t1) segIdx = i;
+    }
+
+    uint64_t eidCopy = _elementId;
+    int64_t sCopy = _startTimeMs;
+    int64_t eCopy = _endTimeMs;
+    AMEasingGraphPanelVC *gvc = [[AMEasingGraphPanelVC alloc] init];
+    gvc.slot = 0;
+    gvc.keyframeIndex = segIdx;
+    gvc.holder = _holder;
+    gvc.subjectTitle = @"Speed Pace";
+    gvc.keyframesProvider = ^NSMutableArray * {
+        NSMutableDictionary *ld = [[AMSpeedRampStore shared] layerDictForElementId:eidCopy create:NO startTimeMs:sCopy endTimeMs:eCopy];
+        return [ld[@"keyframes"] isKindOfClass:[NSMutableArray class]] ? ld[@"keyframes"] : nil;
+    };
+    __weak __typeof__(self) weakSelf = self;
+    gvc.onPersistSave = ^(BOOL saveDisk) {
+        if (saveDisk) {
+            [[AMSpeedRampStore shared] save];
+            AMSpeedRampTriggerSceneRebuild(weakSelf.holder, eidCopy);
+        } else {
+            [[AMSpeedRampStore shared] syncAllToRuntime];
+        }
+    };
+    gvc.onDidModify = ^{ [weakSelf refreshControls]; };
+    gvc.onRequestSeekMs = ^(int64_t targetMs) {
+        AMPuppetSeekHolderToTimeMs(weakSelf.holder, targetMs);
+        [weakSelf refreshControls];
+    };
+
+    if (vc.navigationController) {
+        _pushingGraph = YES;
+        [vc.navigationController pushViewController:gvc animated:YES];
+    } else {
+        // Fallback: embed cleanly inside EditSpeedControlPanelVC
+        if (_embeddedGraphVC) {
+            [_embeddedGraphVC willMoveToParentViewController:nil];
+            [_embeddedGraphVC.view removeFromSuperview];
+            [_embeddedGraphVC removeFromParentViewController];
+        }
+        _embeddedGraphVC = gvc;
+        [vc addChildViewController:gvc];
+        gvc.view.frame = vc.view.bounds;
+        gvc.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [vc.view addSubview:gvc.view];
+        [gvc didMoveToParentViewController:vc];
+    }
+}
+
+- (void)applyPacePreset:(NSInteger)preset {
+    if (_elementId == 0 || _endTimeMs <= _startTimeMs) return;
+    int64_t s = _startTimeMs;
+    int64_t e = _endTimeMs;
+    int64_t mid = s + (e - s) / 2;
+    NSMutableArray *kfs = [self keyframesArrayCreate:YES];
+    [kfs removeAllObjects];
+
+    auto addK = ^(int64_t t, float p, float p1x, float p1y, float p2x, float p2y) {
+        [kfs addObject:[@{
+            @"t": @(t), @"pace": @(p), @"easing": @0,
+            @"p1x": @(p1x), @"p1y": @(p1y), @"p2x": @(p2x), @"p2y": @(p2y),
+            @"steps": @1.0
+        } mutableCopy]];
+    };
+
+    if (preset == 0) { // Smooth Ramp In (slow -> fast)
+        addK(s, 0.25f, 0.42f, 0.0f, 1.0f, 1.0f);
+        addK(e, 3.00f, 0.42f, 0.0f, 0.58f, 1.0f);
+    } else if (preset == 1) { // Smooth Ramp Out (fast -> slow)
+        addK(s, 3.00f, 0.0f, 0.0f, 0.58f, 1.0f);
+        addK(e, 0.25f, 0.42f, 0.0f, 0.58f, 1.0f);
+    } else if (preset == 2) { // Velocity Flash (fast -> slow dip -> fast)
+        addK(s, 3.20f, 0.15f, 0.85f, 0.35f, 1.0f);
+        addK(mid, 0.25f, 0.65f, 0.0f, 0.85f, 0.15f);
+        addK(e, 3.20f, 0.42f, 0.0f, 0.58f, 1.0f);
+    } else if (preset == 3) { // Start & End Keys (flat 1.0x)
+        addK(s, 1.0f, 0.42f, 0.0f, 0.58f, 1.0f);
+        addK(e, 1.0f, 0.42f, 0.0f, 0.58f, 1.0f);
+    }
+
+    [[AMSpeedRampStore shared] save];
+    AMSpeedRampTriggerSceneRebuild(_holder, _elementId);
+    [self refreshControls];
+}
+
+- (void)showMenuFrom:(UIView *)anchor {
+    UIViewController *vc = self.panelVC;
+    if (!vc) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Speed Ramp (Fixed Length)"
+                                                                message:@"Graph controls pace only; layer duration stays locked."
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak __typeof__(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Preset: Smooth Ramp In (Slow -> Fast)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a; [weakSelf applyPacePreset:0];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Preset: Smooth Ramp Out (Fast -> Slow)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a; [weakSelf applyPacePreset:1];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Preset: Velocity Flash (Fast -> Slow -> Fast)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a; [weakSelf applyPacePreset:2];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Add Start & End Keyframes (1.0x)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a; [weakSelf applyPacePreset:3];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Clear All Speed Keyframes" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        [[AMSpeedRampStore shared] removeLayerForElementId:weakSelf.elementId];
+        AMSpeedRampTriggerSceneRebuild(weakSelf.holder, weakSelf.elementId);
+        [weakSelf refreshControls];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    if (ac.popoverPresentationController && anchor) {
+        ac.popoverPresentationController.sourceView = anchor;
+        ac.popoverPresentationController.sourceRect = anchor.bounds;
+    }
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+@end
+
+static IMP gOrigEditSpeedPanelViewDidLoad = NULL;
+static IMP gOrigEditSpeedPanelViewWillAppear = NULL;
+static IMP gOrigEditSpeedPanelViewWillDisappear = NULL;
+static IMP gOrigEditSpeedPanelViewDidLayout = NULL;
+
+static AMSpeedRampPanelController *AMSpeedRampControllerForPanel(id self, BOOL create) {
+    AMSpeedRampPanelController *ctrl = objc_getAssociatedObject(self, kAMSpeedRampControllerKey);
+    if (!ctrl && create) {
+        ctrl = [[AMSpeedRampPanelController alloc] init];
+        objc_setAssociatedObject(self, kAMSpeedRampControllerKey, ctrl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return ctrl;
+}
+
+static void AMHook_editSpeedPanelViewDidLoad(id self, SEL _cmd) {
+    if (gOrigEditSpeedPanelViewDidLoad) {
+        ((void (*)(id, SEL))gOrigEditSpeedPanelViewDidLoad)(self, _cmd);
+    }
+    AMSpeedRampPanelController *ctrl = AMSpeedRampControllerForPanel(self, YES);
+    [ctrl attachToPanelVC:(UIViewController *)self];
+}
+
+static void AMHook_editSpeedPanelViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditSpeedPanelViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditSpeedPanelViewWillAppear)(self, _cmd, animated);
+    }
+    [AMSpeedRampControllerForPanel(self, NO) onWillAppear];
+}
+
+static void AMHook_editSpeedPanelViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditSpeedPanelViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditSpeedPanelViewWillDisappear)(self, _cmd, animated);
+    }
+    [AMSpeedRampControllerForPanel(self, NO) onWillDisappear];
+}
+
+static void AMHook_editSpeedPanelViewDidLayout(id self, SEL _cmd) {
+    if (gOrigEditSpeedPanelViewDidLayout) {
+        ((void (*)(id, SEL))gOrigEditSpeedPanelViewDidLayout)(self, _cmd);
+    }
+    [AMSpeedRampControllerForPanel(self, NO) layoutSubviews];
 }
 
 // ============================================================================
@@ -23776,6 +24911,28 @@ static void AlightMotionModsInit(void) {
                     @"insertTimeRange:ofTrack:atTime:error:",
                     (IMP)AMHook_compTrackInsertTimeRange,
                     &gOrigCompTrackInsertTimeRange);
+    AMSwizzleMethod(@"AVMutableCompositionTrack",
+                    @"scaleTimeRange:toDuration:",
+                    (IMP)AMHook_compTrackScaleTimeRange,
+                    &gOrigCompTrackScaleTimeRange);
+    // Module 11B: Keyframed Speed Ramp (Time Remap) in EditSpeedControlPanelVC
+    [AMSpeedRampStore shared];
+    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                    @"viewDidLoad",
+                    (IMP)AMHook_editSpeedPanelViewDidLoad,
+                    &gOrigEditSpeedPanelViewDidLoad);
+    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_editSpeedPanelViewWillAppear,
+                    &gOrigEditSpeedPanelViewWillAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                    @"viewWillDisappear:",
+                    (IMP)AMHook_editSpeedPanelViewWillDisappear,
+                    &gOrigEditSpeedPanelViewWillDisappear);
+    AMSwizzleMethod(@"_TtC12AlightMotion23EditSpeedControlPanelVC",
+                    @"viewDidLayoutSubviews",
+                    (IMP)AMHook_editSpeedPanelViewDidLayout,
+                    &gOrigEditSpeedPanelViewDidLayout);
     AMSwizzleMethod(@"AVPlayerItem",
                     @"setAudioMix:",
                     (IMP)AMHook_playerItemSetAudioMix,
@@ -24018,7 +25175,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-6";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-7";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
