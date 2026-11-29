@@ -10085,6 +10085,9 @@ static uint64_t gAMTextParentDebounceSeq = 0;
 static IMP gOrigEditingInspectorViewDidLoad = NULL;
 static IMP gOrigEditingInspectorViewWillAppear = NULL;
 static IMP gOrigEditingInspectorViewDidLayoutSubviews = NULL;
+static IMP gOrigEditNavPanelViewDidLoad = NULL;
+static IMP gOrigEditNavPanelViewWillAppear = NULL;
+static IMP gOrigEditNavPanelViewDidLayoutSubviews = NULL;
 static IMP gOrigEditTextPanelViewWillDisappear = NULL;
 static IMP gOrigEditTextInspectorViewWillDisappear = NULL;
 
@@ -10466,7 +10469,10 @@ static void *AMLoadInspectorHolder(id inspectorVC, intptr_t slide) {
 static void AMUpdateTextParentButtonForInspector(id inspectorVC) {
     if (!inspectorVC) return;
     UIButton *parentBtn = nil;
-    if ([inspectorVC respondsToSelector:@selector(parentButton)]) {
+    if ([inspectorVC respondsToSelector:@selector(parenButton)]) {
+        parentBtn = ((UIButton *(*)(id, SEL))objc_msgSend)(inspectorVC, @selector(parenButton));
+    }
+    if (![parentBtn isKindOfClass:[UIButton class]] && [inspectorVC respondsToSelector:@selector(parentButton)]) {
         parentBtn = ((UIButton *(*)(id, SEL))objc_msgSend)(inspectorVC, @selector(parentButton));
     }
     if (![parentBtn isKindOfClass:[UIButton class]] || !parentBtn.superview) return;
@@ -10515,19 +10521,23 @@ static void AMUpdateTextParentButtonForInspector(id inspectorVC) {
     if (![container isKindOfClass:[UIStackView class]] && !CGRectIsEmpty(parentBtn.frame)) {
         CGRect pFrame = parentBtn.frame;
         CGFloat gap = 8.0;
-        if ([inspectorVC respondsToSelector:@selector(deleteButton)]) {
-            UIButton *delBtn = ((UIButton *(*)(id, SEL))objc_msgSend)(inspectorVC, @selector(deleteButton));
-            if ([delBtn isKindOfClass:[UIButton class]] && delBtn.superview == container && !CGRectIsEmpty(delBtn.frame)) {
-                CGFloat rightGap = CGRectGetMinX(delBtn.frame) - CGRectGetMaxX(pFrame);
-                if (rightGap >= 2.0 && rightGap <= 32.0) {
-                    gap = rightGap;
-                }
+        CGFloat bestRightGap = CGFLOAT_MAX;
+        for (UIView *sub in container.subviews) {
+            if (sub == parentBtn || sub == btn || sub.hidden || ![sub isKindOfClass:[UIButton class]]) continue;
+            if (CGRectIsEmpty(sub.frame)) continue;
+            CGFloat dx = CGRectGetMinX(sub.frame) - CGRectGetMaxX(pFrame);
+            if (dx >= 0.0 && dx <= 36.0 && dx < bestRightGap) {
+                bestRightGap = dx;
             }
+        }
+        if (bestRightGap < CGFLOAT_MAX) {
+            gap = bestRightGap;
         }
         btn.frame = CGRectMake(pFrame.origin.x - pFrame.size.width - gap,
                                pFrame.origin.y,
                                pFrame.size.width,
                                pFrame.size.height);
+        [container bringSubviewToFront:btn];
     }
 
     btn.hidden = !isText;
@@ -10535,7 +10545,7 @@ static void AMUpdateTextParentButtonForInspector(id inspectorVC) {
         BOOL linked = (AMTextParentGetParent(selId) != 0) || AMTextParentHasChildren(selId);
         btn.tintColor = linked
             ? [UIColor colorWithRed:0.18 green:0.82 blue:0.48 alpha:1.0]
-            : (parentBtn.tintColor ?: [UIColor whiteColor]);
+            : [UIColor whiteColor];
     }
 }
 
@@ -10638,6 +10648,30 @@ static void AMHook_editingInspectorViewWillAppear(id self, SEL _cmd, BOOL animat
 static void AMHook_editingInspectorViewDidLayoutSubviews(id self, SEL _cmd) {
     if (gOrigEditingInspectorViewDidLayoutSubviews) {
         ((void (*)(id, SEL))gOrigEditingInspectorViewDidLayoutSubviews)(self, _cmd);
+    }
+    gAMActiveEditingInspectorVC = (UIViewController *)self;
+    AMUpdateTextParentButtonForInspector(self);
+}
+
+static void AMHook_editNavPanelViewDidLoad(id self, SEL _cmd) {
+    if (gOrigEditNavPanelViewDidLoad) {
+        ((void (*)(id, SEL))gOrigEditNavPanelViewDidLoad)(self, _cmd);
+    }
+    gAMActiveEditingInspectorVC = (UIViewController *)self;
+    AMUpdateTextParentButtonForInspector(self);
+}
+
+static void AMHook_editNavPanelViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditNavPanelViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditNavPanelViewWillAppear)(self, _cmd, animated);
+    }
+    gAMActiveEditingInspectorVC = (UIViewController *)self;
+    AMUpdateTextParentButtonForInspector(self);
+}
+
+static void AMHook_editNavPanelViewDidLayoutSubviews(id self, SEL _cmd) {
+    if (gOrigEditNavPanelViewDidLayoutSubviews) {
+        ((void (*)(id, SEL))gOrigEditNavPanelViewDidLayoutSubviews)(self, _cmd);
     }
     gAMActiveEditingInspectorVC = (UIViewController *)self;
     AMUpdateTextParentButtonForInspector(self);
@@ -30159,6 +30193,23 @@ static void AlightMotionModsInit(void) {
                     @"viewDidLayoutSubviews",
                     (IMP)AMHook_editingInspectorViewDidLayoutSubviews,
                     &gOrigEditingInspectorViewDidLayoutSubviews);
+
+    Class editNavPanelCls = NSClassFromString(@"_TtC12AlightMotion14EditNavPanelVC");
+    if (editNavPanelCls) {
+        class_addMethod(editNavPanelCls, @selector(am_onTapTextParent:), (IMP)AMOnTapTextParent, "v@:@");
+    }
+    AMSwizzleMethod(@"_TtC12AlightMotion14EditNavPanelVC",
+                    @"viewDidLoad",
+                    (IMP)AMHook_editNavPanelViewDidLoad,
+                    &gOrigEditNavPanelViewDidLoad);
+    AMSwizzleMethod(@"_TtC12AlightMotion14EditNavPanelVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_editNavPanelViewWillAppear,
+                    &gOrigEditNavPanelViewWillAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion14EditNavPanelVC",
+                    @"viewDidLayoutSubviews",
+                    (IMP)AMHook_editNavPanelViewDidLayoutSubviews,
+                    &gOrigEditNavPanelViewDidLayoutSubviews);
     AMSwizzleMethod(@"_TtC12AlightMotion15EditTextPanelVC",
                     @"viewWillDisappear:",
                     (IMP)AMHook_editTextPanelViewWillDisappear,
@@ -30320,7 +30371,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-13";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-14";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
