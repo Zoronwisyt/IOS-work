@@ -14329,6 +14329,7 @@ static AMAutoBeatsAudioInfo AMReadAudioLayerInfo(void *holder, uint64_t elementI
     int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
     int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
     int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
     int32_t srcOff = *(int32_t *)((uint8_t *)elMeta + 0x44);
     int32_t speedOff = *(int32_t *)((uint8_t *)elMeta + 0x48);
     int32_t inOff = *(int32_t *)((uint8_t *)elMeta + 0x50);
@@ -14357,48 +14358,37 @@ static AMAutoBeatsAudioInfo AMReadAudioLayerInfo(void *holder, uint64_t elementI
             info.speedFactor = (isfinite(spd) && spd > 0.05f && spd < 32.0f) ? spd : 1.0f;
             info.loop = (*(uint8_t *)(elPtr + loopOff) != 0);
 
-            if (info.isAudio || !info.isAudio) {
-                void *urlVWT = *(void **)((uint8_t *)urlMeta - 8);
-                GetEnumTagSPFn getTag = *(GetEnumTagSPFn *)((uint8_t *)urlVWT + 0x30);
-                if (getTag && getTag(elPtr + srcOff, 1, urlMeta) == 0) {
-                    void *bridged = NULL;
-                    struct { uint64_t urlPtr, fn; } brArgs = {
-                        (uint64_t)(elPtr + srcOff), (uint64_t)(0x1025b1f60ULL + slide)
-                    };
-                    __asm__ volatile(
-                        "mov x9, %1\n"
-                        "ldr x20, [x9, #0]\n"
-                        "ldr x16, [x9, #8]\n"
-                        "blr x16\n"
-                        "mov %0, x0\n"
-                        : "=r"(bridged)
-                        : "r"(&brArgs)
-                        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
-                          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
-                          "x16", "x17", "x20", "x30", "memory"
-                    );
-                    if (bridged) {
-                        NSURL *u = CFBridgingRelease(bridged);
-                        info.assetURL = AMResolveExistingAudioURL(u);
-                        if (!info.isAudio && info.assetURL) {
-                            NSString *ext = info.assetURL.pathExtension.lowercaseString;
-                            static NSSet<NSString *> *kVideoExts = nil;
-                            static NSSet<NSString *> *kImageExts = nil;
-                            static dispatch_once_t extOnce;
-                            dispatch_once(&extOnce, ^{
-                                kVideoExts = [NSSet setWithObjects:@"mp4", @"mov", @"m4v", @"mkv", @"webm", @"avi", @"3gp", @"ts", @"mts", nil];
-                                kImageExts = [NSSet setWithObjects:@"png", @"jpg", @"jpeg", @"webp", @"heic", @"heif", @"gif", @"bmp", @"tiff", @"tif", nil];
-                            });
-                            if ([kVideoExts containsObject:ext]) {
-                                info.isVideo = YES;
-                            } else if (![kImageExts containsObject:ext]) {
-                                AVURLAsset *probe = [AVURLAsset URLAssetWithURL:info.assetURL options:nil];
-                                if ([probe tracksWithMediaType:AVMediaTypeVideo].count > 0) {
-                                    info.isVideo = YES;
-                                }
-                            }
-                        }
-                    }
+            void *urlVWT = *(void **)((uint8_t *)urlMeta - 8);
+            GetEnumTagSPFn getTag = *(GetEnumTagSPFn *)((uint8_t *)urlVWT + 0x30);
+            auto bridgeOptURL = [&](int32_t fieldOff) -> NSURL * {
+                if (!getTag || getTag(elPtr + fieldOff, 1, urlMeta) != 0) return nil;
+                void *bridged = NULL;
+                struct { uint64_t urlPtr, fn; } brArgs = {
+                    (uint64_t)(elPtr + fieldOff), (uint64_t)(0x1025b1f60ULL + slide)
+                };
+                __asm__ volatile(
+                    "mov x9, %1\n"
+                    "ldr x20, [x9, #0]\n"
+                    "ldr x16, [x9, #8]\n"
+                    "blr x16\n"
+                    "mov %0, x0\n"
+                    : "=r"(bridged)
+                    : "r"(&brArgs)
+                    : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                      "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                      "x16", "x17", "x20", "x30", "memory"
+                );
+                if (!bridged) return nil;
+                NSURL *u = CFBridgingRelease(bridged);
+                return AMResolveExistingAudioURL(u);
+            };
+            if (info.isAudio) {
+                info.assetURL = bridgeOptURL(srcOff);
+            } else {
+                NSURL *vidURL = bridgeOptURL(fillVideoOff);
+                if (vidURL) {
+                    info.assetURL = vidURL;
+                    info.isVideo = YES;
                 }
             }
             break;
@@ -25801,7 +25791,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-2";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-3";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
