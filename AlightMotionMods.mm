@@ -14357,7 +14357,7 @@ static AMAutoBeatsAudioInfo AMReadAudioLayerInfo(void *holder, uint64_t elementI
             info.speedFactor = (isfinite(spd) && spd > 0.05f && spd < 32.0f) ? spd : 1.0f;
             info.loop = (*(uint8_t *)(elPtr + loopOff) != 0);
 
-            if (info.isAudio || elType == 2 || elType == 3) {
+            if (info.isAudio || !info.isAudio) {
                 void *urlVWT = *(void **)((uint8_t *)urlMeta - 8);
                 GetEnumTagSPFn getTag = *(GetEnumTagSPFn *)((uint8_t *)urlVWT + 0x30);
                 if (getTag && getTag(elPtr + srcOff, 1, urlMeta) == 0) {
@@ -25801,7 +25801,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-1";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-2";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
