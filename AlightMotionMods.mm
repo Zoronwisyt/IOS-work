@@ -232,6 +232,8 @@ static BOOL AMFullPreviewParityActive(void) {
     return (gPreviewDivisor == 1 && AMPerfFlagEnabled(@"fullPreviewParity", YES));
 }
 
+static void AMTagExportFrameColorIfNeeded(CVPixelBufferRef frame);
+
 static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
     if (!frame || !AMFullPreviewParityActive()) return;
     OSType fmt = CVPixelBufferGetPixelFormatType(frame);
@@ -270,11 +272,15 @@ static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
 }
 
 static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef frame) {
-    if (frame && AMFullPreviewParityActive()) {
+    if (frame) {
         @try {
             AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)self;
-            if (req.renderContext && !req.renderContext.highQualityRendering) {
-                AMTagPreviewFrameSRGBIfNeeded(frame);
+            if (req.renderContext) {
+                if (req.renderContext.highQualityRendering) {
+                    AMTagExportFrameColorIfNeeded(frame);
+                } else if (AMFullPreviewParityActive()) {
+                    AMTagPreviewFrameSRGBIfNeeded(frame);
+                }
             }
         } @catch (__unused NSException *ex) {}
     }
@@ -420,12 +426,21 @@ static BOOL AMPerfFlagEnabled(NSString *name, BOOL defaultVal);
 static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
     __atomic_add_fetch(&gAMCompositorStartCount, 1, __ATOMIC_RELAXED);
     AMResolveCompositorOffsets(object_getClass(self));
+    BOOL isExportRequest = NO;
+    if ([request isKindOfClass:[AVAsynchronousVideoCompositionRequest class]]) {
+        @try {
+            AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)request;
+            if (req.renderContext && req.renderContext.highQualityRendering) {
+                isExportRequest = YES;
+            }
+        } @catch (__unused NSException *ex) {}
+    }
     if (gCompImplOffset >= 0 && gDynaResOffset >= 0 && gAccumValOffset >= 0 && gCompositorMetalClass != Nil) {
         void *compImplPtr = *(void **)((uint8_t *)(__bridge void *)self + gCompImplOffset);
         if (compImplPtr != NULL) {
             id compObj = (__bridge id)compImplPtr;
             if (object_getClass(compObj) == gCompositorMetalClass) {
-                NSInteger div = AMPerfEffectivePreviewDivisor(gPreviewDivisor);
+                NSInteger div = isExportRequest ? 1 : AMPerfEffectivePreviewDivisor(gPreviewDivisor);
                 if (div < 1 || div > 4) div = 1;
                 uint8_t *base = (uint8_t *)compImplPtr;
                 *(uint8_t *)(base + gDynaResOffset) = (div > 1) ? 1 : 0;
@@ -14208,6 +14223,7 @@ struct AMAutoBeatCandidate {
 struct AMAutoBeatsAudioInfo {
     BOOL valid;
     BOOL isAudio;
+    BOOL isVideo;
     uint64_t elementId;
     int64_t startTimeMs;
     int64_t endTimeMs;
@@ -14341,7 +14357,7 @@ static AMAutoBeatsAudioInfo AMReadAudioLayerInfo(void *holder, uint64_t elementI
             info.speedFactor = (isfinite(spd) && spd > 0.05f && spd < 32.0f) ? spd : 1.0f;
             info.loop = (*(uint8_t *)(elPtr + loopOff) != 0);
 
-            if (info.isAudio) {
+            if (info.isAudio || elType == 2 || elType == 3) {
                 void *urlVWT = *(void **)((uint8_t *)urlMeta - 8);
                 GetEnumTagSPFn getTag = *(GetEnumTagSPFn *)((uint8_t *)urlVWT + 0x30);
                 if (getTag && getTag(elPtr + srcOff, 1, urlMeta) == 0) {
@@ -14364,6 +14380,24 @@ static AMAutoBeatsAudioInfo AMReadAudioLayerInfo(void *holder, uint64_t elementI
                     if (bridged) {
                         NSURL *u = CFBridgingRelease(bridged);
                         info.assetURL = AMResolveExistingAudioURL(u);
+                        if (!info.isAudio && info.assetURL) {
+                            NSString *ext = info.assetURL.pathExtension.lowercaseString;
+                            static NSSet<NSString *> *kVideoExts = nil;
+                            static NSSet<NSString *> *kImageExts = nil;
+                            static dispatch_once_t extOnce;
+                            dispatch_once(&extOnce, ^{
+                                kVideoExts = [NSSet setWithObjects:@"mp4", @"mov", @"m4v", @"mkv", @"webm", @"avi", @"3gp", @"ts", @"mts", nil];
+                                kImageExts = [NSSet setWithObjects:@"png", @"jpg", @"jpeg", @"webp", @"heic", @"heif", @"gif", @"bmp", @"tiff", @"tif", nil];
+                            });
+                            if ([kVideoExts containsObject:ext]) {
+                                info.isVideo = YES;
+                            } else if (![kImageExts containsObject:ext]) {
+                                AVURLAsset *probe = [AVURLAsset URLAssetWithURL:info.assetURL options:nil];
+                                if ([probe tracksWithMediaType:AVMediaTypeVideo].count > 0) {
+                                    info.isVideo = YES;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -16513,7 +16547,1177 @@ static void *AMCopyActiveHolderOnMain(intptr_t slide) {
     return AMSwiftWeakLoadHolder(pv, slide);
 }
 
-// --- Native EditingPanelVC Hooks (Adds exact Alight Motion 'Puppet' & 'Auto Beats' Cards!) ---
+// ============================================================================
+// Module 26: Scene-Change Bookmarks (Flippy v5 ClipCutNet v3 — Native Accelerate Port)
+//   - Ports Flippy v5's 16D ClipCutNet v3 MLP (32 hidden ReLU -> 1 sigmoid)
+//     with 3x3 Gaussian blur, 16x16 HS histogram (V<18 collapse), Bhattacharyya
+//     distance, split-seam detector, changed_frac (pixThresh=20), persistent
+//     median-luma before/after window, and local cut contrast ratio.
+//   - Decodes video sequentially via AVAssetReader + vImageScale_ARGB8888
+//     with a bounded sliding ring buffer (<5 MB RAM).
+//   - Adds native 'Scene Cuts' EditingPanelCell card when a video layer is selected
+//     and applies scene-change timestamps to native Scene.bookmarks (undoable).
+// ============================================================================
+
+static const float kAMClipCutW0[32][16] = {
+    {-0.17669792f, -0.37618575f, -0.26959312f, -0.39163545f, -0.05449619f, 0.15309061f, 0.16028573f, 0.28230423f, 0.13910286f, 0.08775939f, 0.02723232f, -0.08786942f, -0.20228414f, 0.13142198f, -0.37785867f, 0.33868775f},
+    {-0.09355895f, -0.13414942f, -0.13459226f, -0.13245627f, -0.33934999f, -0.03784891f, -0.41472033f, -0.15362841f, 0.20552276f, 0.05903279f, 0.09171300f, -0.05897946f, -0.29089230f, -0.33240938f, -0.06308238f, 0.47463694f},
+    {-0.25654465f, -0.42868176f, -0.37490219f, -0.41981921f, -0.03110100f, 0.28640494f, 0.28697661f, 0.41971120f, 0.23583890f, 0.16757701f, 0.10186066f, -0.32099313f, -0.28356716f, 0.20460211f, -0.29295954f, 0.56728667f},
+    {-0.23805270f, -0.27714568f, -0.04719801f, -0.17671403f, 0.12221750f, 0.04422496f, 0.08547645f, 0.18367352f, 0.21056880f, 0.01507301f, 0.09534535f, -0.27759796f, -0.17625690f, -0.06780885f, -0.23396033f, 0.38724878f},
+    {-0.37035301f, -0.35808733f, -0.22538775f, -0.31890354f, 0.13523154f, 0.23543739f, 0.12300616f, 0.36574808f, 0.29792258f, 0.16165066f, 0.24162425f, -0.46886462f, -0.16563794f, 0.27962241f, -0.50711536f, 0.38033855f},
+    {0.01523449f, -0.00222274f, -0.01133335f, -0.06942395f, -0.01895885f, -0.00169557f, -0.03010520f, -0.01556723f, -0.01452892f, -0.03908575f, 0.02285509f, -0.01859910f, -0.02747278f, -0.09178223f, 0.01123313f, -0.00001088f},
+    {-0.27849656f, -0.34522769f, -0.20709823f, -0.38922492f, -0.07432866f, 0.11787496f, 0.10815197f, 0.36322409f, 0.24805547f, 0.02286187f, 0.12500764f, -0.12918158f, 0.09677849f, 0.13379003f, -0.37953031f, 0.33157131f},
+    {0.00000002f, -0.00000000f, 0.00000002f, -0.00000005f, -0.00010585f, 0.00000011f, -0.00000513f, -0.00002234f, -0.00000077f, -0.00014006f, -0.00003951f, -0.00000001f, 0.00000001f, -0.00358573f, -0.00000001f, 0.00000021f},
+    {-0.17926131f, -0.37468293f, -0.25737858f, -0.34656820f, -0.13433529f, 0.00168976f, -0.03638592f, 0.16692753f, 0.20832531f, 0.01643186f, 0.14454567f, -0.16455883f, -0.17725062f, 0.18036982f, -0.25971213f, 0.46401513f},
+    {-0.36833549f, -0.31876466f, -0.36883461f, -0.45191020f, 0.23120728f, 0.26135722f, 0.33502501f, 0.32538700f, 0.38241899f, 0.16717525f, 0.18587174f, -0.38255647f, -0.12797949f, 0.21116413f, -0.46549585f, 0.65133798f},
+    {-0.12262598f, -0.00625604f, -0.12177901f, -0.20320879f, -0.04399614f, 0.00458560f, -0.05873169f, -0.04390367f, -0.01814510f, -0.05754405f, -0.13488626f, 0.02028447f, -0.05495410f, 0.01059686f, 0.02525998f, -0.03202121f},
+    {0.26899609f, 0.31588286f, 0.44033042f, 0.38227940f, 0.37693551f, -0.06456155f, 0.26171628f, 0.06866792f, 0.04404091f, 0.36028630f, 0.26415372f, 0.21358722f, 0.39636865f, 0.26590770f, 0.42857736f, -0.12320635f},
+    {0.43434376f, 0.38829839f, 0.44252011f, 0.32844457f, 0.36093259f, 0.20477548f, 0.14754516f, 0.11091945f, 0.06018906f, 0.29500729f, 0.38881332f, 0.51291353f, 0.39597577f, 0.36441475f, 0.45822185f, -0.11217082f},
+    {-0.22153068f, -0.19235411f, -0.08016939f, -0.12428886f, -0.10069439f, 0.16806030f, -0.00474363f, 0.04107763f, 0.04825268f, -0.08758449f, -0.07239897f, -0.09093180f, -0.13086605f, 0.09906203f, -0.03129161f, 0.37862608f},
+    {0.26979741f, 0.45268163f, 0.33246696f, 0.53497094f, 0.43840200f, 0.20337448f, 0.30264297f, 0.19238536f, 0.13038932f, 0.07790332f, 0.35988986f, 0.51806080f, 0.13176373f, 0.41469619f, 0.53759032f, -0.13836730f},
+    {0.44635803f, 0.39632836f, 0.19032206f, 0.50275272f, 0.22377530f, -0.02239695f, 0.26419479f, 0.11061831f, 0.04145438f, 0.35211420f, 0.25327286f, 0.36424503f, 0.43855897f, 0.08912424f, 0.36404413f, -0.18129215f},
+    {-0.35013404f, -0.35657316f, -0.34400067f, -0.43355447f, 0.05230721f, 0.09326465f, 0.19121622f, 0.25958923f, 0.25671259f, 0.11564479f, 0.18191899f, -0.40420374f, -0.37846416f, 0.18905140f, -0.26688823f, 0.42701331f},
+    {-0.14861949f, -0.20441259f, -0.06283862f, -0.36797002f, -0.17873757f, 0.13776210f, 0.08950456f, 0.17339878f, 0.18554154f, -0.06372838f, 0.15788412f, -0.23124373f, -0.01774090f, 0.14644201f, -0.12335056f, 0.26894128f},
+    {-0.21892077f, -0.15695292f, -0.02523203f, -0.10937300f, -0.18778200f, 0.09062491f, 0.02962879f, 0.09288362f, -0.00663211f, -0.13512784f, 0.04980962f, -0.14741315f, -0.06706841f, -0.00228684f, -0.10089726f, 0.26967221f},
+    {-0.00326872f, 0.00157687f, 0.02343811f, 0.00874354f, -0.02245737f, 0.00120058f, -0.01362653f, -0.01375162f, -0.00086099f, -0.02489564f, -0.01146947f, 0.04295049f, 0.00265441f, -0.08348395f, 0.05750685f, -0.00235848f},
+    {0.48557854f, 1.16205132f, -0.08751874f, 0.87954372f, 0.59122109f, -0.43489179f, -0.14619762f, -0.87482822f, -0.51642144f, 0.33197582f, -0.17632845f, 0.49247661f, -1.15075159f, -0.04123747f, 0.85214961f, -0.28009880f},
+    {0.34637839f, 0.30569789f, 0.49306893f, 0.36827007f, 0.36216572f, -0.15221062f, 0.23754062f, 0.06174678f, 0.09808754f, 0.07739875f, 0.22201180f, 0.37916043f, 0.22038542f, 0.17767753f, 0.27161211f, -0.09922881f},
+    {-0.75973243f, -1.05827367f, -0.40356153f, -1.14970136f, -0.37498695f, 0.35856947f, -0.24996509f, 0.13906726f, -0.65166205f, 0.05136615f, -0.12217800f, -0.55994177f, 1.24878120f, 0.28613165f, 0.26900488f, 0.45519626f},
+    {0.46552911f, 0.23839286f, 0.39401042f, 0.54363954f, 0.26301494f, -0.02007293f, 0.29761633f, 0.22921219f, 0.03748187f, 0.29391819f, 0.26012206f, 0.38155290f, 0.33899498f, 0.15897991f, 0.46506530f, -0.26867142f},
+    {-0.41525638f, -0.25227988f, -0.50290400f, -0.34582868f, -0.17667346f, -0.03288539f, -0.16242573f, -0.11119831f, 0.22248046f, 0.05957879f, 0.16038562f, -0.24894822f, -0.25843555f, 0.18599957f, -0.08351202f, 0.67523199f},
+    {-0.28629214f, -0.20421848f, -0.31310454f, -0.27162895f, -0.33549833f, -0.13645637f, -0.39102560f, -0.26473352f, 0.12362748f, 0.01785283f, 0.08363755f, -0.00875686f, -0.21138208f, -0.17399159f, -0.04294182f, 0.43650594f},
+    {-0.27876803f, -0.25890714f, -0.17327851f, -0.27405310f, -0.01197795f, 0.21057051f, 0.13682780f, 0.38501811f, 0.26000762f, 0.03050082f, 0.23658997f, -0.32619983f, -0.11371648f, 0.17552523f, -0.46431822f, 0.40927231f},
+    {-0.14184372f, -0.28391775f, -0.04821756f, -0.20198126f, -0.15869825f, 0.08429179f, 0.03427595f, 0.13113308f, 0.18038149f, -0.04202523f, 0.23185070f, -0.16019611f, -0.06087292f, -0.03751285f, -0.25904867f, 0.66430682f},
+    {0.45852920f, 0.16483346f, 0.41285855f, 0.32522610f, 0.31838629f, 0.01723171f, 0.17199750f, 0.09707467f, 0.10287209f, 0.27897689f, 0.35412881f, 0.27852342f, 0.15654358f, 0.42411333f, 0.54414344f, -0.22843367f},
+    {-0.39898580f, -0.30654240f, -0.33112419f, -0.24211986f, -0.02537736f, 0.08880591f, 0.19824417f, 0.18746039f, 0.26476431f, -0.04108093f, 0.22339569f, -0.20037745f, -0.28309217f, 0.33820266f, -0.45120120f, 0.52131021f},
+    {-0.00000002f, -0.00000003f, 0.00000017f, 0.00000002f, -0.00000002f, -0.00000002f, 0.00000052f, 0.00000042f, -0.00000014f, 0.00000001f, -0.00000015f, 0.00000007f, 0.00000001f, 0.00000014f, -0.00000000f, 0.01462415f},
+    {-0.40874666f, -0.30800703f, -0.14194348f, -0.18448570f, -0.00654277f, 0.14536287f, 0.09432259f, 0.23789050f, 0.22830340f, 0.01238637f, 0.16572098f, -0.17621833f, -0.16267112f, 0.01539770f, -0.44188097f, 0.29696983f}
+};
+
+static const float kAMClipCutB0[32] = {
+    0.63591862f, 0.79338849f, 0.41763756f, 0.60469586f,
+    0.43147770f, -0.10132214f, 0.33463743f, -0.01078012f,
+    0.59718370f, 0.30465916f, -0.09531745f, 0.04970272f,
+    -0.05899141f, 0.65973896f, -0.08252584f, -0.07652394f,
+    0.67324370f, 0.67569852f, 0.51017004f, -0.05089691f,
+    0.42576665f, 0.07269631f, 0.57388276f, -0.09496891f,
+    0.49610108f, 0.89357471f, 0.35017774f, 0.42525372f,
+    -0.04550796f, 0.54043216f, -0.17965713f, 0.70069832f
+};
+
+static const float kAMClipCutW2[32] = {
+    -0.62371820f, -0.65907067f, -0.68285584f, -0.59979427f,
+    -0.68269193f, 0.00270281f, -0.63338244f, -0.00172453f,
+    -0.50011528f, -0.67828053f, 0.07488743f, 0.45420936f,
+    0.54539531f, -0.58050579f, 0.55042571f, 0.45279983f,
+    -0.59187233f, -0.51174808f, -0.27600238f, 0.12007059f,
+    2.60778451f, 0.58247423f, -2.61562490f, 0.45727092f,
+    -0.70509005f, -0.61289608f, -0.56986666f, -0.61388242f,
+    0.48500526f, -0.62435716f, -0.05480772f, -0.55506706f
+};
+
+static const float kAMClipCutB2 = -0.54853255f;
+
+static float AMSceneCutInferProb(const float feats[16]) {
+    float logit = kAMClipCutB2;
+    for (int j = 0; j < 32; ++j) {
+        float sum = kAMClipCutB0[j];
+        const float *row = kAMClipCutW0[j];
+        for (int k = 0; k < 16; ++k) {
+            sum += row[k] * feats[k];
+        }
+        if (sum > 0.0f) {
+            logit += kAMClipCutW2[j] * sum;
+        }
+    }
+    return 1.0f / (1.0f + expf(-logit));
+}
+
+static float AMSceneCutMedian(std::vector<float> &v) {
+    if (v.empty()) return 0.0f;
+    size_t mid = v.size() >> 1;
+    std::nth_element(v.begin(), v.begin() + mid, v.end());
+    return v[mid];
+}
+
+struct AMSceneCutFrameMeta {
+    float histFull[256];
+    float histTop[256];
+    float histBot[256];
+    float seam;
+    float luma;
+    double srcSec;
+};
+
+struct AMSceneCutRawTransition {
+    int64_t srcMs;
+    float prob;
+    float rank;
+    BOOL isSplitAfter;
+};
+
+struct AMSceneCutCandidate {
+    int64_t timelineMs;
+    float prob;
+    BOOL isSplitAfter;
+};
+
+struct AMSceneCutAnalysisResult {
+    BOOL ok;
+    NSString * __strong errorMessage;
+    double fps;
+    NSInteger scannedFrames;
+    int64_t clipStartMs;
+    int64_t clipEndMs;
+    int64_t inTimeMs;
+    float speedFactor;
+    BOOL loop;
+    double sourceWindowMs;
+    std::vector<AMSceneCutRawTransition> transitions;
+};
+
+static float AMSceneCutBhattacharyya(const float h1[256], const float h2[256], float invCount) {
+    float bc = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+        if (h1[i] > 0.0f && h2[i] > 0.0f) {
+            bc += sqrtf((h1[i] * invCount) * (h2[i] * invCount));
+        }
+    }
+    float d = 1.0f - bc;
+    return (d > 0.0f) ? sqrtf(d) : 0.0f;
+}
+
+static void AMSceneCutDiffMetricsU8(const uint8_t *u1, const uint8_t *u2, int numPx, int pixThresh, float *outMae, float *outChangedFrac) {
+    uint64_t sumAbs = 0;
+    int changed = 0;
+    int len = numPx * 3;
+    for (int p = 0; p < len; p += 3) {
+        int dr = abs((int)u2[p]     - (int)u1[p]);
+        int dg = abs((int)u2[p + 1] - (int)u1[p + 1]);
+        int db = abs((int)u2[p + 2] - (int)u1[p + 2]);
+        sumAbs += (uint64_t)(dr + dg + db);
+        int cmax = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+        if (cmax > pixThresh) changed++;
+    }
+    *outMae = (float)((double)sumAbs / ((double)len * 255.0));
+    *outChangedFrac = (float)changed / (float)numPx;
+}
+
+static void AMSceneCutExtractStatsBGRA(const uint8_t *bgra, int w, int h,
+                                       std::vector<float> &tmpBuf,
+                                       std::vector<uint8_t> &blurOut,
+                                       AMSceneCutFrameMeta &meta) {
+    int totalPx = w * h;
+    int mid = h >> 1;
+    tmpBuf.resize((size_t)totalPx * 3);
+    blurOut.resize((size_t)totalPx * 3);
+    memset(meta.histFull, 0, sizeof(meta.histFull));
+    memset(meta.histTop, 0, sizeof(meta.histTop));
+    memset(meta.histBot, 0, sizeof(meta.histBot));
+
+    // Horizontal [0.25, 0.5, 0.25] Gaussian blur (BGRA -> RGB)
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *row4 = bgra + (size_t)y * (size_t)w * 4;
+        float *row3 = tmpBuf.data() + (size_t)y * (size_t)w * 3;
+        for (int x = 0; x < w; ++x) {
+            int xm = (x > 0) ? (x - 1) : 0;
+            int xp = (x < w - 1) ? (x + 1) : (w - 1);
+            const uint8_t *pL = row4 + (xm << 2);
+            const uint8_t *pC = row4 + (x << 2);
+            const uint8_t *pR = row4 + (xp << 2);
+            float *o = row3 + x * 3;
+            o[0] = 0.25f * pL[2] + 0.5f * pC[2] + 0.25f * pR[2];
+            o[1] = 0.25f * pL[1] + 0.5f * pC[1] + 0.25f * pR[1];
+            o[2] = 0.25f * pL[0] + 0.5f * pC[0] + 0.25f * pR[0];
+        }
+    }
+
+    // Vertical [0.25, 0.5, 0.25] Gaussian blur
+    int rowStride3 = w * 3;
+    for (int y = 0; y < h; ++y) {
+        const float *rM = tmpBuf.data() + (size_t)((y > 0) ? (y - 1) : 0) * (size_t)rowStride3;
+        const float *rC = tmpBuf.data() + (size_t)y * (size_t)rowStride3;
+        const float *rP = tmpBuf.data() + (size_t)((y < h - 1) ? (y + 1) : (h - 1)) * (size_t)rowStride3;
+        uint8_t *outRow = blurOut.data() + (size_t)y * (size_t)rowStride3;
+        for (int i = 0; i < rowStride3; ++i) {
+            int val = (int)lroundf(0.25f * rM[i] + 0.5f * rC[i] + 0.25f * rP[i]);
+            outRow[i] = (uint8_t)(val < 0 ? 0 : (val > 255 ? 255 : val));
+        }
+    }
+
+    // 16x16 HS histogram with dark V < 18 collapse + mean luma
+    double lumaSum = 0.0;
+    const uint8_t *bPtr = blurOut.data();
+    for (int y = 0; y < h; ++y) {
+        float *targetHist = (y < mid) ? meta.histTop : meta.histBot;
+        const uint8_t *row4 = bgra + (size_t)y * (size_t)w * 4;
+        const uint8_t *row3 = bPtr + (size_t)y * (size_t)rowStride3;
+        for (int x = 0; x < w; ++x) {
+            int p4 = x << 2;
+            int r = row4[p4 + 2];
+            int g = row4[p4 + 1];
+            int b = row4[p4 + 0];
+            int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            int bin = 0;
+            if (mx >= 18) {
+                int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                int delta = mx - mn;
+                int hue180 = 0;
+                if (delta > 0) {
+                    float h6 = 0.0f;
+                    if (mx == r) h6 = fmodf((float)(g - b) / (float)delta, 6.0f);
+                    else if (mx == g) h6 = (float)(b - r) / (float)delta + 2.0f;
+                    else h6 = (float)(r - g) / (float)delta + 4.0f;
+                    hue180 = (int)lroundf(h6 * 30.0f);
+                    if (hue180 < 0) hue180 += 180;
+                    if (hue180 >= 180) hue180 -= 180;
+                }
+                int sat255 = (delta * 255 + (mx >> 1)) / mx;
+                int hBin = (hue180 * 16) / 180;
+                if (hBin > 15) hBin = 15;
+                int sBin = sat255 >> 4;
+                if (sBin > 15) sBin = 15;
+                bin = (hBin << 4) | sBin;
+            }
+            meta.histFull[bin] += 1.0f;
+            targetHist[bin] += 1.0f;
+
+            int p3 = x * 3;
+            lumaSum += (double)(row3[p3] + row3[p3 + 1] + row3[p3 + 2]) / (3.0 * 255.0);
+        }
+    }
+    meta.luma = (float)(lumaSum / (double)totalPx);
+
+    // Split-seam spike detector (scaled from 180px baseline)
+    auto rowDiff = [&](int y) -> float {
+        const uint8_t *r0 = bPtr + (size_t)(y - 1) * (size_t)rowStride3;
+        const uint8_t *r1 = bPtr + (size_t)y * (size_t)rowStride3;
+        uint32_t s = 0;
+        for (int i = 0; i < rowStride3; ++i) {
+            s += (uint32_t)abs((int)r1[i] - (int)r0[i]);
+        }
+        return (float)s / ((float)rowStride3 * 255.0f);
+    };
+    int bandLo  = std::max(1, (int)lroundf(84.0f * h / 180.0f));
+    int bandHi  = std::min(h - 1, (int)lroundf(96.0f * h / 180.0f));
+    int surrALo = std::max(1, (int)lroundf(72.0f * h / 180.0f));
+    int surrAHi = std::min(h - 1, (int)lroundf(81.0f * h / 180.0f));
+    int surrBLo = std::max(1, (int)lroundf(99.0f * h / 180.0f));
+    int surrBHi = std::min(h - 1, (int)lroundf(108.0f * h / 180.0f));
+
+    float dBandMax = 0.0f;
+    for (int y = bandLo; y <= bandHi; ++y) {
+        float d = rowDiff(y);
+        if (d > dBandMax) dBandMax = d;
+    }
+    float surrA = 0.0f;
+    for (int y = surrALo; y <= surrAHi; ++y) surrA += rowDiff(y);
+    surrA /= (float)std::max(1, surrAHi - surrALo + 1);
+    float surrB = 0.0f;
+    for (int y = surrBLo; y <= surrBHi; ++y) surrB += rowDiff(y);
+    surrB /= (float)std::max(1, surrBHi - surrBLo + 1);
+    meta.seam = dBandMax / (0.5f * (surrA + surrB) + 0.006f);
+}
+
+static AMSceneCutAnalysisResult AMSceneCutAnalyzeVideo(const AMAutoBeatsAudioInfo &info,
+                                                       NSInteger accuracyLevel,
+                                                       volatile int32_t *cancelFlag,
+                                                       void (^onProgress)(float pct)) {
+    AMSceneCutAnalysisResult res;
+    res.ok = NO;
+    res.fps = 30.0;
+    res.scannedFrames = 0;
+    res.clipStartMs = info.startTimeMs;
+    res.clipEndMs = info.endTimeMs;
+    res.inTimeMs = info.inTimeMs;
+    res.speedFactor = info.speedFactor;
+    res.loop = info.loop;
+    res.sourceWindowMs = 0.0;
+
+    if (!info.valid || !info.assetURL) {
+        res.errorMessage = @"Video file not found for this layer.";
+        return res;
+    }
+
+    int W = 320, H = 180, frameStep = 1;
+    if (accuracyLevel == 0) { W = 160; H = 90;  frameStep = 2; }      // Fast
+    else if (accuracyLevel == 2) { W = 480; H = 270; frameStep = 1; } // High
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:info.assetURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+    if (tracks.count == 0) {
+        res.errorMessage = @"No video track found in this layer.";
+        return res;
+    }
+    AVAssetTrack *vTrack = tracks.firstObject;
+    double nominalFps = (vTrack.nominalFrameRate > 1.0f && vTrack.nominalFrameRate <= 240.0f) ? (double)vTrack.nominalFrameRate : 30.0;
+    res.fps = nominalFps;
+
+    double assetDurSec = CMTimeGetSeconds(asset.duration);
+    if (!isfinite(assetDurSec) || assetDurSec <= 0.05) {
+        res.errorMessage = @"Could not read video duration.";
+        return res;
+    }
+
+    double clipDurSec = (double)(info.endTimeMs - info.startTimeMs) / 1000.0;
+    double startSec = fmax(0.0, (double)info.inTimeMs / 1000.0);
+    double neededSrcSec = clipDurSec * (double)info.speedFactor;
+    if (info.outTimeMs > info.inTimeMs) {
+        double explicitWin = (double)(info.outTimeMs - info.inTimeMs) / 1000.0;
+        if (explicitWin > 0.05) neededSrcSec = fmin(neededSrcSec, explicitWin);
+    }
+    if (startSec >= assetDurSec - 0.02) startSec = 0.0;
+    double windowSec = fmin(assetDurSec - startSec, fmax(0.1, neededSrcSec + 0.1));
+    res.sourceWindowMs = windowSec * 1000.0;
+
+    NSError *rErr = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&rErr];
+    if (!reader || rErr) {
+        res.errorMessage = rErr ? rErr.localizedDescription : @"Failed to create AVAssetReader.";
+        return res;
+    }
+    reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(startSec, 60000),
+                                       CMTimeMakeWithSeconds(windowSec, 60000));
+
+    NSDictionary *outSettings = @{
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+    };
+    AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:vTrack outputSettings:outSettings];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) {
+        res.errorMessage = @"Cannot attach video reader output.";
+        return res;
+    }
+    [reader addOutput:output];
+    if (![reader startReading]) {
+        res.errorMessage = reader.error ? reader.error.localizedDescription : @"Failed to start decoding video.";
+        return res;
+    }
+
+    double effFps = nominalFps / (double)frameStep;
+    int kWin = std::max(frameStep > 1 ? 2 : 3, (int)lround(0.10 * effFps));
+    int localWin = std::max(frameStep > 1 ? 4 : 6, (int)lround(0.25 * effFps));
+    int fullPx = W * H;
+    int halfPx = (H >> 1) * W;
+    float invFullPx = 1.0f / (float)fullPx;
+    float invHalfPx = 1.0f / (float)halfPx;
+    float invBotPx  = 1.0f / (float)(fullPx - halfPx);
+
+    int ringCap = 2 * kWin + 4;
+    std::vector<std::vector<uint8_t>> pixelRing((size_t)ringCap);
+    std::vector<int> ringOwner((size_t)ringCap, -1);
+
+    std::vector<AMSceneCutFrameMeta> framesMeta;
+    framesMeta.reserve((size_t)(windowSec * effFps) + 16);
+    std::vector<float> instFullH, instTopH, instBotH, instFullL, instCFrac;
+    std::vector<float> persFullH, persTopH, persBotH, persFullL, persCFrac;
+
+    std::vector<uint8_t> scaledBGRA((size_t)W * (size_t)H * 4);
+    std::vector<float> tmpBlur;
+
+    auto medianLumaIdx = [&](int startIdx, int endIdx) -> int {
+        int cnt = endIdx - startIdx;
+        if (cnt <= 1) return startIdx;
+        std::vector<int> idxs((size_t)cnt);
+        for (int j = 0; j < cnt; ++j) idxs[(size_t)j] = startIdx + j;
+        std::sort(idxs.begin(), idxs.end(), [&](int a, int b) {
+            return framesMeta[(size_t)a].luma < framesMeta[(size_t)b].luma;
+        });
+        return idxs[(size_t)(cnt >> 1)];
+    };
+
+    auto finalizeTransition = [&](int c, int curN) {
+        int aIdx = medianLumaIdx(std::max(0, c - kWin), c);
+        int bIdx = medianLumaIdx(c, std::min(curN, c + kWin));
+        const AMSceneCutFrameMeta &ma = framesMeta[(size_t)aIdx];
+        const AMSceneCutFrameMeta &mb = framesMeta[(size_t)bIdx];
+        size_t idx = (size_t)(c - 1);
+        persFullH[idx] = AMSceneCutBhattacharyya(ma.histFull, mb.histFull, invFullPx);
+        persTopH[idx]  = AMSceneCutBhattacharyya(ma.histTop,  mb.histTop,  invHalfPx);
+        persBotH[idx]  = AMSceneCutBhattacharyya(ma.histBot,  mb.histBot,  invBotPx);
+        int aSlot = aIdx % ringCap;
+        int bSlot = bIdx % ringCap;
+        if (ringOwner[(size_t)aSlot] == aIdx && ringOwner[(size_t)bSlot] == bIdx) {
+            float mae = 0.0f, cf = 0.0f;
+            AMSceneCutDiffMetricsU8(pixelRing[(size_t)aSlot].data(), pixelRing[(size_t)bSlot].data(), fullPx, 20, &mae, &cf);
+            persFullL[idx] = mae;
+            persCFrac[idx] = cf;
+        }
+    };
+
+    int rawIdx = 0;
+    int stepIdx = 0;
+    double estTotalSteps = fmax(2.0, windowSec * effFps);
+
+    while (reader.status == AVAssetReaderStatusReading) {
+        if (cancelFlag && __atomic_load_n(cancelFlag, __ATOMIC_RELAXED)) {
+            [reader cancelReading];
+            res.errorMessage = @"Cancelled.";
+            return res;
+        }
+        @autoreleasepool {
+            CMSampleBufferRef sbuf = [output copyNextSampleBuffer];
+            if (!sbuf) break;
+            if (frameStep > 1 && (rawIdx % frameStep) != 0) {
+                rawIdx++;
+                CFRelease(sbuf);
+                continue;
+            }
+            rawIdx++;
+
+            CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sbuf);
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sbuf);
+            double ptsSec = CMTIME_IS_NUMERIC(pts) ? CMTimeGetSeconds(pts) : (startSec + (double)stepIdx / effFps);
+
+            if (imgBuf && CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+                vImage_Buffer srcV = {
+                    .data = CVPixelBufferGetBaseAddress(imgBuf),
+                    .height = (vImagePixelCount)CVPixelBufferGetHeight(imgBuf),
+                    .width = (vImagePixelCount)CVPixelBufferGetWidth(imgBuf),
+                    .rowBytes = CVPixelBufferGetBytesPerRow(imgBuf)
+                };
+                vImage_Buffer dstV = {
+                    .data = scaledBGRA.data(),
+                    .height = (vImagePixelCount)H,
+                    .width = (vImagePixelCount)W,
+                    .rowBytes = (size_t)W * 4
+                };
+                vImageScale_ARGB8888(&srcV, &dstV, NULL, kvImageNoFlags);
+                CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+
+                int slot = stepIdx % ringCap;
+                AMSceneCutFrameMeta meta;
+                meta.srcSec = ptsSec;
+                AMSceneCutExtractStatsBGRA(scaledBGRA.data(), W, H, tmpBlur, pixelRing[(size_t)slot], meta);
+                ringOwner[(size_t)slot] = stepIdx;
+                framesMeta.push_back(meta);
+
+                if (stepIdx >= 1) {
+                    const AMSceneCutFrameMeta &pm = framesMeta[(size_t)(stepIdx - 1)];
+                    const AMSceneCutFrameMeta &cm = framesMeta[(size_t)stepIdx];
+                    instFullH.push_back(AMSceneCutBhattacharyya(pm.histFull, cm.histFull, invFullPx));
+                    instTopH.push_back(AMSceneCutBhattacharyya(pm.histTop,  cm.histTop,  invHalfPx));
+                    instBotH.push_back(AMSceneCutBhattacharyya(pm.histBot,  cm.histBot,  invBotPx));
+                    float mae = 0.0f, cf = 0.0f;
+                    int prevSlot = (stepIdx - 1) % ringCap;
+                    AMSceneCutDiffMetricsU8(pixelRing[(size_t)prevSlot].data(), pixelRing[(size_t)slot].data(), fullPx, 20, &mae, &cf);
+                    instFullL.push_back(mae);
+                    instCFrac.push_back(cf);
+                    persFullH.push_back(0.0f);
+                    persTopH.push_back(0.0f);
+                    persBotH.push_back(0.0f);
+                    persFullL.push_back(0.0f);
+                    persCFrac.push_back(0.0f);
+                }
+
+                int readyC = stepIdx - kWin + 1;
+                if (readyC >= 1) {
+                    finalizeTransition(readyC, stepIdx + 1);
+                }
+
+                stepIdx++;
+                if (onProgress && (stepIdx % 6 == 0)) {
+                    float pct = (float)fmin(0.95, (double)stepIdx / estTotalSteps);
+                    onProgress(pct);
+                }
+            }
+            CFRelease(sbuf);
+        }
+    }
+
+    int totalSteps = (int)framesMeta.size();
+    res.scannedFrames = totalSteps;
+    if (totalSteps < 2) {
+        res.errorMessage = @"Video has fewer than 2 readable frames.";
+        return res;
+    }
+
+    for (int c = std::max(1, totalSteps - kWin + 1); c < totalSteps; ++c) {
+        finalizeTransition(c, totalSteps);
+    }
+
+    std::vector<uint8_t> isSplit((size_t)totalSteps, 0);
+    std::vector<float> winTmp;
+    for (int i = 0; i < totalSteps; ++i) {
+        winTmp.clear();
+        for (int j = std::max(0, i - 2); j < std::min(totalSteps, i + 3); ++j) {
+            winTmp.push_back(framesMeta[(size_t)j].seam);
+        }
+        isSplit[(size_t)i] = (AMSceneCutMedian(winTmp) > 2.1f) ? 1 : 0;
+    }
+
+    res.transitions.reserve((size_t)(totalSteps - 1));
+    std::vector<float> sbTmp, saTmp, neighTmp;
+    for (int i = 1; i < totalSteps; ++i) {
+        int idx = i - 1;
+        sbTmp.clear();
+        for (int j = std::max(0, i - kWin); j < i; ++j) sbTmp.push_back(framesMeta[(size_t)j].seam);
+        saTmp.clear();
+        for (int j = i; j < std::min(totalSteps, i + kWin); ++j) saTmp.push_back(framesMeta[(size_t)j].seam);
+        float sb = AMSceneCutMedian(sbTmp);
+        float sa = AMSceneCutMedian(saTmp);
+
+        float seamFlip  = (((sb > 2.1f) != (sa > 2.1f)) && fabsf(sa - sb) >= 0.7f) ? 1.0f : 0.0f;
+        float seamDelta = fminf(1.0f, fabsf(sa - sb) / 4.0f);
+        float seamInst  = fminf(1.0f, fabsf(framesMeta[(size_t)i].seam - framesMeta[(size_t)(i - 1)].seam) / 3.0f);
+
+        neighTmp.clear();
+        int nLo = std::max(0, idx - localWin);
+        int nHi = std::min(totalSteps - 1, idx + localWin + 1);
+        for (int j = nLo; j < idx; ++j) neighTmp.push_back(instCFrac[(size_t)j]);
+        for (int j = idx + 1; j < nHi; ++j) neighTmp.push_back(instCFrac[(size_t)j]);
+        float baseCf = fmaxf(0.02f, neighTmp.empty() ? 0.02f : AMSceneCutMedian(neighTmp));
+        float localCfRatio = fminf(1.0f, (instCFrac[(size_t)idx] / baseCf) / 8.0f);
+        float seamLevel = fminf(1.0f, framesMeta[(size_t)i].seam / 6.0f);
+
+        float feats[16] = {
+            instFullH[(size_t)idx],
+            instFullL[(size_t)idx],
+            instTopH[(size_t)idx],
+            instBotH[(size_t)idx],
+            persFullH[(size_t)idx],
+            persFullL[(size_t)idx],
+            persTopH[(size_t)idx],
+            persBotH[(size_t)idx],
+            fabsf(persTopH[(size_t)idx] - persBotH[(size_t)idx]),
+            seamFlip,
+            seamDelta,
+            seamInst,
+            instCFrac[(size_t)idx],
+            persCFrac[(size_t)idx],
+            localCfRatio,
+            seamLevel
+        };
+        float p = AMSceneCutInferProb(feats);
+        float rank = p + 0.22f * instFullH[(size_t)idx] + 0.20f * instFullL[(size_t)idx] + 0.15f * instCFrac[(size_t)idx] + 0.10f * localCfRatio;
+
+        int lookStep = std::min(totalSteps - 1, i + std::max(1, (int)lround(2.0 / (double)frameStep)));
+        AMSceneCutRawTransition tr;
+        tr.srcMs = (int64_t)llround(framesMeta[(size_t)i].srcSec * 1000.0);
+        tr.prob = p;
+        tr.rank = rank;
+        tr.isSplitAfter = (isSplit[(size_t)lookStep] != 0);
+        res.transitions.push_back(tr);
+    }
+
+    if (onProgress) onProgress(1.0f);
+    res.ok = YES;
+    return res;
+}
+
+static std::vector<AMSceneCutCandidate> AMSceneCutFilterTransitions(const AMSceneCutAnalysisResult &res,
+                                                                    float probThreshold,
+                                                                    int64_t minGapMs,
+                                                                    int64_t offsetMs) {
+    std::vector<AMSceneCutCandidate> out;
+    if (!res.ok || res.transitions.empty()) return out;
+
+    std::vector<size_t> cands;
+    for (size_t i = 0; i < res.transitions.size(); ++i) {
+        if (res.transitions[i].prob >= probThreshold) {
+            cands.push_back(i);
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
+        return res.transitions[a].rank > res.transitions[b].rank;
+    });
+
+    std::vector<AMSceneCutRawTransition> picked;
+    for (size_t idx : cands) {
+        const auto &tr = res.transitions[idx];
+        BOOL tooClose = NO;
+        for (const auto &s : picked) {
+            if (llabs(tr.srcMs - s.srcMs) < minGapMs) {
+                tooClose = YES;
+                break;
+            }
+        }
+        if (!tooClose) picked.push_back(tr);
+    }
+    std::sort(picked.begin(), picked.end(), [](const AMSceneCutRawTransition &a, const AMSceneCutRawTransition &b) {
+        return a.srcMs < b.srcMs;
+    });
+
+    double spd = (res.speedFactor > 0.05f) ? (double)res.speedFactor : 1.0;
+    for (const auto &tr : picked) {
+        double relSrcMs = (double)(tr.srcMs - res.inTimeMs);
+        if (relSrcMs < 0.0) continue;
+        int64_t tlMs = res.clipStartMs + (int64_t)llround(relSrcMs / spd) + offsetMs;
+        if (tlMs < res.clipStartMs || tlMs > res.clipEndMs) continue;
+        AMSceneCutCandidate c = { tlMs, tr.prob, tr.isSplitAfter };
+        out.push_back(c);
+    }
+
+    // Handle looped video layers
+    if (res.loop && res.sourceWindowMs > 100.0 && !out.empty()) {
+        int64_t loopStepMs = (int64_t)llround(res.sourceWindowMs / spd);
+        if (loopStepMs > 100) {
+            size_t baseCount = out.size();
+            for (int rep = 1; rep < 32; ++rep) {
+                int64_t shift = (int64_t)rep * loopStepMs;
+                if (res.clipStartMs + shift > res.clipEndMs) break;
+                for (size_t i = 0; i < baseCount; ++i) {
+                    AMSceneCutCandidate c = out[i];
+                    c.timelineMs += shift;
+                    if (c.timelineMs <= res.clipEndMs) out.push_back(c);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static UIImage *AMSceneCutsTabIcon(void) {
+    CGSize sz = CGSizeMake(28.0, 28.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor whiteColor] setStroke];
+        [[UIColor whiteColor] setFill];
+        UIBezierPath *box = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(3.0, 9.0, 22.0, 14.0) cornerRadius:3.0];
+        box.lineWidth = 1.9;
+        [box stroke];
+
+        CGContextSetLineWidth(ctx, 1.8);
+        CGContextMoveToPoint(ctx, 14.0, 9.0);
+        CGContextAddLineToPoint(ctx, 14.0, 23.0);
+        CGContextStrokePath(ctx);
+
+        UIBezierPath *d = [UIBezierPath bezierPath];
+        [d moveToPoint:CGPointMake(14.0, 1.5)];
+        [d addLineToPoint:CGPointMake(17.2, 4.7)];
+        [d addLineToPoint:CGPointMake(14.0, 7.9)];
+        [d addLineToPoint:CGPointMake(10.8, 4.7)];
+        [d closePath];
+        [d fill];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+@interface AMSceneCutTimelineView : UIView
+@property (nonatomic, copy) void (^onSeekTimeMs)(int64_t timeMs);
+- (void)updateCuts:(const std::vector<AMSceneCutCandidate> &)cuts
+       clipStartMs:(int64_t)startMs
+         clipEndMs:(int64_t)endMs;
+@end
+
+@implementation AMSceneCutTimelineView {
+    std::vector<AMSceneCutCandidate> _cuts;
+    int64_t _startMs;
+    int64_t _endMs;
+    CGFloat _scrubNorm;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = AMInputSurfaceColor();
+        self.layer.cornerRadius = 8.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = AMBorderColor().CGColor;
+        self.clipsToBounds = YES;
+        _scrubNorm = -1.0;
+    }
+    return self;
+}
+
+- (void)updateCuts:(const std::vector<AMSceneCutCandidate> &)cuts
+       clipStartMs:(int64_t)startMs
+         clipEndMs:(int64_t)endMs {
+    _cuts = cuts;
+    _startMs = startMs;
+    _endMs = endMs;
+    [self setNeedsDisplay];
+}
+
+- (void)handleTouchPoint:(CGPoint)pt {
+    if (_endMs <= _startMs || self.bounds.size.width <= 1.0) return;
+    CGFloat pad = 8.0;
+    CGFloat w = self.bounds.size.width - pad * 2.0;
+    if (w <= 1.0) return;
+    CGFloat norm = fmax(0.0, fmin(1.0, (pt.x - pad) / w));
+    _scrubNorm = norm;
+    [self setNeedsDisplay];
+    int64_t targetMs = _startMs + llround((double)norm * (double)(_endMs - _startMs));
+    if (self.onSeekTimeMs) self.onSeekTimeMs(targetMs);
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self handleTouchPoint:[[touches anyObject] locationInView:self]];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self handleTouchPoint:[[touches anyObject] locationInView:self]];
+}
+
+- (void)drawRect:(CGRect)rect {
+    (void)rect;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGFloat pad = 8.0;
+    CGFloat w = self.bounds.size.width - pad * 2.0;
+    CGFloat h = self.bounds.size.height;
+    if (w <= 1.0 || h <= 1.0) return;
+
+    CGRect band = CGRectMake(pad, 14.0, w, h - 22.0);
+    [[UIColor colorWithRed:0.24 green:0.27 blue:0.40 alpha:0.45] setFill];
+    [[UIBezierPath bezierPathWithRoundedRect:band cornerRadius:4.0] fill];
+
+    if (_endMs > _startMs && !_cuts.empty()) {
+        double dur = (double)(_endMs - _startMs);
+        for (const auto &c : _cuts) {
+            double norm = (double)(c.timelineMs - _startMs) / dur;
+            if (norm < 0.0 || norm > 1.0) continue;
+            CGFloat x = pad + (CGFloat)norm * w;
+            UIColor *col = c.isSplitAfter
+                ? [UIColor colorWithRed:0.25 green:0.84 blue:0.96 alpha:0.95]
+                : AMAccentGreenColor();
+            CGContextSetStrokeColorWithColor(ctx, col.CGColor);
+            CGContextSetLineWidth(ctx, 1.8);
+            CGContextMoveToPoint(ctx, x, 10.0);
+            CGContextAddLineToPoint(ctx, x, h - 5.0);
+            CGContextStrokePath(ctx);
+
+            CGFloat r = 3.2;
+            UIBezierPath *d = [UIBezierPath bezierPath];
+            [d moveToPoint:CGPointMake(x, 8.5 - r)];
+            [d addLineToPoint:CGPointMake(x + r, 8.5)];
+            [d addLineToPoint:CGPointMake(x, 8.5 + r)];
+            [d addLineToPoint:CGPointMake(x - r, 8.5)];
+            [d closePath];
+            [col setFill];
+            [d fill];
+        }
+    }
+
+    if (_scrubNorm >= 0.0 && _scrubNorm <= 1.0) {
+        CGFloat x = pad + _scrubNorm * w;
+        CGContextSetStrokeColorWithColor(ctx, [UIColor whiteColor].CGColor);
+        CGContextSetLineWidth(ctx, 1.5);
+        CGContextMoveToPoint(ctx, x, 2.0);
+        CGContextAddLineToPoint(ctx, x, h - 2.0);
+        CGContextStrokePath(ctx);
+    }
+}
+
+@end
+
+@interface AMSceneCutsPanelVC : UIViewController
+@property (nonatomic, assign) void *holder;
+@property (nonatomic, assign) uint64_t elementId;
+@end
+
+@implementation AMSceneCutsPanelVC {
+    AMAutoBeatsAudioInfo _videoInfo;
+    AMSceneCutAnalysisResult _analysis;
+    std::vector<AMSceneCutCandidate> _filteredCuts;
+    NSInteger _accuracy; // 0=Fast, 1=Default, 2=High
+    float _probThreshold;
+    int64_t _minGapMs;
+    int64_t _offsetMs;
+    volatile int32_t _cancelFlag;
+
+    UILabel *_countBadge;
+    UILabel *_statusLabel;
+    UIProgressView *_progressBar;
+    AMSceneCutTimelineView *_timelineView;
+    UISegmentedControl *_accSeg;
+    UISlider *_sensSlider;
+    UILabel *_sensValueLabel;
+    UILabel *_gapValueLabel;
+    UILabel *_offsetValueLabel;
+    UIButton *_applyButton;
+    UIButton *_clearButton;
+}
+
+- (void)dealloc {
+    __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = AMBgColor();
+    _accuracy = 1;
+    _probThreshold = 0.75f;
+    _minGapMs = 250;
+    _offsetMs = 0;
+    _cancelFlag = 0;
+
+    UIButton *backBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    backBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold];
+        [backBtn setImage:[UIImage systemImageNamed:@"chevron.left" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [backBtn setTitle:@"<" forState:UIControlStateNormal];
+    }
+    backBtn.tintColor = [UIColor whiteColor];
+    [backBtn addTarget:self action:@selector(onTapBack) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:backBtn];
+
+    UILabel *titleLbl = [[UILabel alloc] init];
+    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLbl.text = @"Scene Cuts";
+    titleLbl.font = AMThemeFont(15.0, UIFontWeightBold);
+    titleLbl.textColor = [UIColor whiteColor];
+    [self.view addSubview:titleLbl];
+
+    _countBadge = [[UILabel alloc] init];
+    _countBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    _countBadge.text = @"Scanning...";
+    _countBadge.font = AMThemeFont(11.5, UIFontWeightSemibold);
+    _countBadge.textColor = AMAccentGreenColor();
+    [self.view addSubview:_countBadge];
+
+    _progressBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    _progressBar.translatesAutoresizingMaskIntoConstraints = NO;
+    _progressBar.progressTintColor = AMAccentGreenColor();
+    _progressBar.trackTintColor = AMInputSurfaceColor();
+    _progressBar.progress = 0.0f;
+    [self.view addSubview:_progressBar];
+
+    _timelineView = [[AMSceneCutTimelineView alloc] init];
+    _timelineView.translatesAutoresizingMaskIntoConstraints = NO;
+    _timelineView.onSeekTimeMs = ^(int64_t targetMs) {
+        AVPlayer *player = AMResolveActivePreviewPlayer();
+        if (player) {
+            CMTime t = CMTimeMake(targetMs, 1000);
+            [player seekToTime:t toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+        }
+    };
+    [self.view addSubview:_timelineView];
+
+    _statusLabel = [[UILabel alloc] init];
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _statusLabel.text = @"ClipCutNet v3 · Analyzing video frames...";
+    _statusLabel.font = AMThemeFont(11.0, UIFontWeightRegular);
+    _statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    [self.view addSubview:_statusLabel];
+
+    _accSeg = [[UISegmentedControl alloc] initWithItems:@[@"Fast", @"Default", @"High"]];
+    _accSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    _accSeg.selectedSegmentIndex = _accuracy;
+    _accSeg.backgroundColor = AMInputSurfaceColor();
+    if (@available(iOS 13.0, *)) {
+        _accSeg.selectedSegmentTintColor = AMAccentGreenColor();
+    }
+    [_accSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85], NSFontAttributeName: AMThemeFont(11.5, UIFontWeightMedium)} forState:UIControlStateNormal];
+    [_accSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: AMSettingsTextColor(), NSFontAttributeName: AMThemeFont(11.5, UIFontWeightBold)} forState:UIControlStateSelected];
+    [_accSeg addTarget:self action:@selector(onAccuracyChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:_accSeg];
+
+    UILabel *sensTitle = [[UILabel alloc] init];
+    sensTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    sensTitle.text = @"Threshold";
+    sensTitle.font = AMThemeFont(11.5, UIFontWeightMedium);
+    sensTitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.75];
+    [self.view addSubview:sensTitle];
+
+    _sensSlider = [[UISlider alloc] init];
+    _sensSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    _sensSlider.minimumValue = 0.45f;
+    _sensSlider.maximumValue = 0.92f;
+    _sensSlider.value = _probThreshold;
+    _sensSlider.minimumTrackTintColor = AMAccentGreenColor();
+    [_sensSlider addTarget:self action:@selector(onSensChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:_sensSlider];
+
+    _sensValueLabel = [[UILabel alloc] init];
+    _sensValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _sensValueLabel.text = @"0.75";
+    _sensValueLabel.font = AMThemeFont(11.5, UIFontWeightSemibold);
+    _sensValueLabel.textColor = [UIColor whiteColor];
+    [self.view addSubview:_sensValueLabel];
+
+    UIButton *gapMinus = [self buildMiniBtn:@"−" action:@selector(onGapMinus)];
+    UIButton *gapPlus  = [self buildMiniBtn:@"+" action:@selector(onGapPlus)];
+    _gapValueLabel = [[UILabel alloc] init];
+    _gapValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _gapValueLabel.text = @"Gap 0.25s";
+    _gapValueLabel.font = AMThemeFont(11.0, UIFontWeightMedium);
+    _gapValueLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+    [self.view addSubview:gapMinus];
+    [self.view addSubview:_gapValueLabel];
+    [self.view addSubview:gapPlus];
+
+    UIButton *offMinus = [self buildMiniBtn:@"−" action:@selector(onOffsetMinus)];
+    UIButton *offPlus  = [self buildMiniBtn:@"+" action:@selector(onOffsetPlus)];
+    _offsetValueLabel = [[UILabel alloc] init];
+    _offsetValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _offsetValueLabel.text = @"Off 0ms";
+    _offsetValueLabel.font = AMThemeFont(11.0, UIFontWeightMedium);
+    _offsetValueLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+    [self.view addSubview:offMinus];
+    [self.view addSubview:_offsetValueLabel];
+    [self.view addSubview:offPlus];
+
+    _clearButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _clearButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_clearButton setTitle:@"Clear" forState:UIControlStateNormal];
+    [_clearButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _clearButton.titleLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
+    _clearButton.backgroundColor = AMSurfaceColor();
+    _clearButton.layer.cornerRadius = 8.0;
+    _clearButton.layer.borderWidth = 1.0;
+    _clearButton.layer.borderColor = AMBorderColor().CGColor;
+    [_clearButton addTarget:self action:@selector(onTapClear) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_clearButton];
+
+    _applyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _applyButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_applyButton setTitle:@"Apply Bookmarks" forState:UIControlStateNormal];
+    [_applyButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+    _applyButton.titleLabel.font = AMThemeFont(13.0, UIFontWeightBold);
+    _applyButton.backgroundColor = AMAccentGreenColor();
+    _applyButton.layer.cornerRadius = 8.0;
+    _applyButton.enabled = NO;
+    _applyButton.alpha = 0.5;
+    [_applyButton addTarget:self action:@selector(onTapApply) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_applyButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [backBtn.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:8.0],
+        [backBtn.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:10.0],
+        [backBtn.widthAnchor constraintEqualToConstant:30.0],
+        [backBtn.heightAnchor constraintEqualToConstant:28.0],
+
+        [titleLbl.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
+        [titleLbl.leadingAnchor constraintEqualToAnchor:backBtn.trailingAnchor constant:4.0],
+
+        [_countBadge.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
+        [_countBadge.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_progressBar.topAnchor constraintEqualToAnchor:backBtn.bottomAnchor constant:4.0],
+        [_progressBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_progressBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_timelineView.topAnchor constraintEqualToAnchor:_progressBar.bottomAnchor constant:6.0],
+        [_timelineView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_timelineView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [_timelineView.heightAnchor constraintEqualToConstant:44.0],
+
+        [_statusLabel.topAnchor constraintEqualToAnchor:_timelineView.bottomAnchor constant:4.0],
+        [_statusLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_statusLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_accSeg.topAnchor constraintEqualToAnchor:_statusLabel.bottomAnchor constant:6.0],
+        [_accSeg.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_accSeg.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [_accSeg.heightAnchor constraintEqualToConstant:28.0],
+
+        [sensTitle.topAnchor constraintEqualToAnchor:_accSeg.bottomAnchor constant:8.0],
+        [sensTitle.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+
+        [_sensValueLabel.centerYAnchor constraintEqualToAnchor:sensTitle.centerYAnchor],
+        [_sensValueLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [_sensValueLabel.widthAnchor constraintEqualToConstant:34.0],
+
+        [_sensSlider.centerYAnchor constraintEqualToAnchor:sensTitle.centerYAnchor],
+        [_sensSlider.leadingAnchor constraintEqualToAnchor:sensTitle.trailingAnchor constant:8.0],
+        [_sensSlider.trailingAnchor constraintEqualToAnchor:_sensValueLabel.leadingAnchor constant:-8.0],
+
+        [gapMinus.topAnchor constraintEqualToAnchor:sensTitle.bottomAnchor constant:10.0],
+        [gapMinus.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [gapMinus.widthAnchor constraintEqualToConstant:26.0],
+        [gapMinus.heightAnchor constraintEqualToConstant:24.0],
+
+        [_gapValueLabel.centerYAnchor constraintEqualToAnchor:gapMinus.centerYAnchor],
+        [_gapValueLabel.leadingAnchor constraintEqualToAnchor:gapMinus.trailingAnchor constant:6.0],
+
+        [gapPlus.centerYAnchor constraintEqualToAnchor:gapMinus.centerYAnchor],
+        [gapPlus.leadingAnchor constraintEqualToAnchor:_gapValueLabel.trailingAnchor constant:6.0],
+        [gapPlus.widthAnchor constraintEqualToConstant:26.0],
+        [gapPlus.heightAnchor constraintEqualToConstant:24.0],
+
+        [offPlus.centerYAnchor constraintEqualToAnchor:gapMinus.centerYAnchor],
+        [offPlus.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [offPlus.widthAnchor constraintEqualToConstant:26.0],
+        [offPlus.heightAnchor constraintEqualToConstant:24.0],
+
+        [_offsetValueLabel.centerYAnchor constraintEqualToAnchor:gapMinus.centerYAnchor],
+        [_offsetValueLabel.trailingAnchor constraintEqualToAnchor:offPlus.leadingAnchor constant:-6.0],
+
+        [offMinus.centerYAnchor constraintEqualToAnchor:gapMinus.centerYAnchor],
+        [offMinus.trailingAnchor constraintEqualToAnchor:_offsetValueLabel.leadingAnchor constant:-6.0],
+        [offMinus.widthAnchor constraintEqualToConstant:26.0],
+        [offMinus.heightAnchor constraintEqualToConstant:24.0],
+
+        [_clearButton.topAnchor constraintEqualToAnchor:gapMinus.bottomAnchor constant:10.0],
+        [_clearButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_clearButton.widthAnchor constraintEqualToConstant:80.0],
+        [_clearButton.heightAnchor constraintEqualToConstant:34.0],
+
+        [_applyButton.centerYAnchor constraintEqualToAnchor:_clearButton.centerYAnchor],
+        [_applyButton.leadingAnchor constraintEqualToAnchor:_clearButton.trailingAnchor constant:10.0],
+        [_applyButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [_applyButton.heightAnchor constraintEqualToConstant:34.0],
+    ]];
+
+    _videoInfo = AMReadAudioLayerInfo(self.holder, self.elementId);
+    [self startScan];
+}
+
+- (UIButton *)buildMiniBtn:(NSString *)title action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = AMThemeFont(13.0, UIFontWeightBold);
+    b.backgroundColor = AMSurfaceColor();
+    b.layer.cornerRadius = 6.0;
+    b.layer.borderWidth = 1.0;
+    b.layer.borderColor = AMBorderColor().CGColor;
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)startScan {
+    __atomic_store_n(&_cancelFlag, 0, __ATOMIC_RELAXED);
+    _progressBar.hidden = NO;
+    _progressBar.progress = 0.02f;
+    _countBadge.text = @"Scanning...";
+    _statusLabel.text = @"ClipCutNet v3 · Decoding frames...";
+    _applyButton.enabled = NO;
+    _applyButton.alpha = 0.5;
+
+    AMAutoBeatsAudioInfo infoCopy = _videoInfo;
+    NSInteger acc = _accuracy;
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AMSceneCutAnalysisResult res = AMSceneCutAnalyzeVideo(infoCopy, acc, &self->_cancelFlag, ^(float pct) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong __typeof__(weakSelf) s = weakSelf;
+                if (s) s->_progressBar.progress = pct;
+            });
+        });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) s = weakSelf;
+            if (!s) return;
+            s->_analysis = std::move(res);
+            s->_progressBar.hidden = YES;
+            if (!s->_analysis.ok) {
+                s->_countBadge.text = @"Error";
+                s->_statusLabel.text = s->_analysis.errorMessage ?: @"Scene detection failed.";
+                return;
+            }
+            s->_applyButton.enabled = YES;
+            s->_applyButton.alpha = 1.0;
+            [s refreshFilteredCuts];
+        });
+    });
+}
+
+- (void)refreshFilteredCuts {
+    _sensValueLabel.text = [NSString stringWithFormat:@"%.2f", _probThreshold];
+    _gapValueLabel.text = [NSString stringWithFormat:@"Gap %.2fs", (double)_minGapMs / 1000.0];
+    _offsetValueLabel.text = [NSString stringWithFormat:@"Off %+lldms", (long long)_offsetMs];
+
+    if (!_analysis.ok) return;
+    _filteredCuts = AMSceneCutFilterTransitions(_analysis, _probThreshold, _minGapMs, _offsetMs);
+    [_timelineView updateCuts:_filteredCuts clipStartMs:_analysis.clipStartMs clipEndMs:_analysis.clipEndMs];
+    _countBadge.text = [NSString stringWithFormat:@"%lu cuts", (unsigned long)_filteredCuts.size()];
+    _statusLabel.text = [NSString stringWithFormat:@"ClipCutNet v3 · %.1f fps · %ld frames · Tap bar to preview",
+                         _analysis.fps, (long)_analysis.scannedFrames];
+}
+
+- (void)onAccuracyChanged:(UISegmentedControl *)seg {
+    _accuracy = seg.selectedSegmentIndex;
+    _probThreshold = (_accuracy == 0) ? 0.74f : ((_accuracy == 2) ? 0.73f : 0.75f);
+    _sensSlider.value = _probThreshold;
+    [self startScan];
+}
+
+- (void)onSensChanged:(UISlider *)slider {
+    _probThreshold = slider.value;
+    [self refreshFilteredCuts];
+}
+
+- (void)onGapMinus {
+    _minGapMs = std::max<int64_t>(50, _minGapMs - 50);
+    [self refreshFilteredCuts];
+}
+
+- (void)onGapPlus {
+    _minGapMs = std::min<int64_t>(1000, _minGapMs + 50);
+    [self refreshFilteredCuts];
+}
+
+- (void)onOffsetMinus {
+    _offsetMs = std::max<int64_t>(-100, _offsetMs - 10);
+    [self refreshFilteredCuts];
+}
+
+- (void)onOffsetPlus {
+    _offsetMs = std::min<int64_t>(100, _offsetMs + 10);
+    [self refreshFilteredCuts];
+}
+
+- (void)onTapClear {
+    if (!self.holder || !_videoInfo.valid) return;
+    std::vector<int64_t> empty;
+    NSInteger removed = 0, added = 0;
+    AMAutoBeatsApplyBookmarks(self.holder, _videoInfo.startTimeMs, _videoInfo.endTimeMs, YES, empty, &removed, &added);
+    _countBadge.text = [NSString stringWithFormat:@"Cleared %ld", (long)removed];
+}
+
+- (void)onTapApply {
+    if (!self.holder || !_analysis.ok) return;
+    std::vector<int64_t> times;
+    times.reserve(_filteredCuts.size());
+    for (const auto &c : _filteredCuts) {
+        times.push_back(c.timelineMs);
+    }
+    NSInteger removed = 0, added = 0;
+    AMAutoBeatsApplyBookmarks(self.holder, _analysis.clipStartMs, _analysis.clipEndMs, YES, times, &removed, &added);
+    [_applyButton setTitle:@"Applied ✓" forState:UIControlStateNormal];
+    _countBadge.text = [NSString stringWithFormat:@"%ld markers set", (long)added];
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong __typeof__(weakSelf) s = weakSelf;
+        if (s) [s->_applyButton setTitle:@"Apply Bookmarks" forState:UIControlStateNormal];
+    });
+}
+
+- (void)onTapBack {
+    __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+@end
+
+static BOOL AMIsEditingPanelShowingVideoLayer(id panelVC, NSInteger origCount) {
+    if (!panelVC || origCount < 4) return NO;
+    intptr_t slide = AMMainBinarySlide();
+    Ivar holderIvar = class_getInstanceVariable([panelVC class], "holder");
+    void *holder = holderIvar ? *(void **)((uint8_t *)(__bridge void *)panelVC + ivar_getOffset(holderIvar)) : NULL;
+    if (!holder) return NO;
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    uint64_t targetId = 0;
+    if (AMReadHolderSelectedIds(holder, slide, &selIds, &selCount) && selCount == 1) {
+        targetId = selIds[0];
+    }
+    if (selIds) free(selIds);
+    if (targetId == 0) return NO;
+
+    static uint64_t gLastVideoCheckElId = 0;
+    static BOOL gLastVideoCheckRes = NO;
+    if (targetId == gLastVideoCheckElId) return gLastVideoCheckRes;
+
+    AMAutoBeatsAudioInfo info = AMReadAudioLayerInfo(holder, targetId);
+    BOOL isVid = (info.valid && info.isVideo);
+    gLastVideoCheckElId = targetId;
+    gLastVideoCheckRes = isVid;
+    return isVid;
+}
+
+// --- Native EditingPanelVC Hooks (Adds exact Alight Motion 'Puppet', 'Scene Cuts' & 'Auto Beats' Cards!) ---
 
 static IMP gOrigEditingPanelNumItems = NULL;
 static IMP gOrigEditingPanelCellForItem = NULL;
@@ -16530,7 +17734,9 @@ static NSInteger AMHook_editingPanelNumItems(id self, SEL _cmd, UICollectionView
     NSInteger orig = gOrigEditingPanelNumItems
         ? ((NSInteger (*)(id, SEL, UICollectionView *, NSInteger))gOrigEditingPanelNumItems)(self, _cmd, cv, section)
         : 0;
-    if (orig >= 4) return orig + 1; // Puppet
+    if (orig >= 4) {
+        return orig + (AMIsEditingPanelShowingVideoLayer(self, orig) ? 2 : 1); // Puppet (+ Scene Cuts on video)
+    }
     if (AMIsEditingPanelShowingAudioLayer(self, orig)) return orig + 1;
     return orig;
 }
@@ -16538,6 +17744,7 @@ static NSInteger AMHook_editingPanelNumItems(id self, SEL _cmd, UICollectionView
 static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *indexPath) {
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
     BOOL isAudio = (orig < 4) && AMIsEditingPanelShowingAudioLayer(self, orig);
+    BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
     if (orig < 4 && !isAudio) {
         if (gOrigEditingPanelSizeForItem) {
             return ((CGSize (*)(id, SEL, UICollectionView *, UICollectionViewLayout *, NSIndexPath *))gOrigEditingPanelSizeForItem)(
@@ -16545,7 +17752,7 @@ static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView
         }
         return CGSizeMake(80.0, 64.0);
     }
-    NSInteger total = orig + 1;
+    NSInteger total = orig + (isVideo ? 2 : 1);
     NSInteger rows = (total >= 4) ? 2 : 1;
     NSInteger cols = total;
     if (rows == 2) {
@@ -16573,8 +17780,9 @@ static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView
 static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *indexPath) {
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
     BOOL isPuppet = (orig >= 4 && indexPath.row == orig);
-    BOOL isAutoBeats = (!isPuppet && orig < 4 && indexPath.row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
-    if (isPuppet || isAutoBeats) {
+    BOOL isSceneCuts = (orig >= 4 && indexPath.row == orig + 1 && AMIsEditingPanelShowingVideoLayer(self, orig));
+    BOOL isAutoBeats = (!isPuppet && !isSceneCuts && orig < 4 && indexPath.row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
+    if (isPuppet || isSceneCuts || isAutoBeats) {
         UICollectionViewCell *cell = [cv dequeueReusableCellWithReuseIdentifier:@"EditingPanelCell" forIndexPath:indexPath];
         cell.layer.cornerRadius = 5.3;
         cell.layer.masksToBounds = YES;
@@ -16582,14 +17790,14 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
         if ([cell respondsToSelector:labelSel]) {
             UILabel *lbl = ((UILabel *(*)(id, SEL))objc_msgSend)(cell, labelSel);
             if ([lbl isKindOfClass:[UILabel class]]) {
-                lbl.text = isAutoBeats ? @"Auto Beats" : @"Puppet";
+                lbl.text = isAutoBeats ? @"Auto Beats" : (isSceneCuts ? @"Scene Cuts" : @"Puppet");
             }
         }
         SEL imgSel = NSSelectorFromString(@"imageView");
         if ([cell respondsToSelector:imgSel]) {
             UIImageView *iv = ((UIImageView *(*)(id, SEL))objc_msgSend)(cell, imgSel);
             if ([iv isKindOfClass:[UIImageView class]]) {
-                iv.image = isAutoBeats ? AMAutoBeatsTabIcon() : AMPuppetTabIcon();
+                iv.image = isAutoBeats ? AMAutoBeatsTabIcon() : (isSceneCuts ? AMSceneCutsTabIcon() : AMPuppetTabIcon());
                 iv.tintColor = [UIColor whiteColor];
                 iv.contentMode = UIViewContentModeScaleAspectFit;
             }
@@ -16625,8 +17833,9 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
     }
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
     BOOL isPuppet = (orig >= 4 && indexPath.row == orig);
-    BOOL isAutoBeats = (!isPuppet && orig < 4 && indexPath.row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
-    if (isPuppet || isAutoBeats) {
+    BOOL isSceneCuts = (orig >= 4 && indexPath.row == orig + 1 && AMIsEditingPanelShowingVideoLayer(self, orig));
+    BOOL isAutoBeats = (!isPuppet && !isSceneCuts && orig < 4 && indexPath.row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
+    if (isPuppet || isSceneCuts || isAutoBeats) {
         [cv deselectItemAtIndexPath:indexPath animated:YES];
         intptr_t slide = AMMainBinarySlide();
         Ivar holderIvar = class_getInstanceVariable([self class], "holder");
@@ -16649,6 +17858,11 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
                 abvc.holder = holder;
                 abvc.elementId = targetId;
                 [vc.navigationController pushViewController:abvc animated:YES];
+            } else if (isSceneCuts) {
+                AMSceneCutsPanelVC *scvc = [[AMSceneCutsPanelVC alloc] init];
+                scvc.holder = holder;
+                scvc.elementId = targetId;
+                [vc.navigationController pushViewController:scvc animated:YES];
             } else {
                 AMPuppetPanelVC *pvc = [[AMPuppetPanelVC alloc] init];
                 pvc.holder = holder;
@@ -21355,11 +22569,11 @@ static NSString *const kAMExportColorChangedNotif = @"AMExportColorSettingsDidCh
 static AMExportColorProfile AMExportCurrentColorProfile(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if ([ud objectForKey:kAMExportColorProfileKey] == nil) {
-        return AMExportColorProfileRec709;
+        return AMExportColorProfileSRGB;
     }
     NSInteger v = [ud integerForKey:kAMExportColorProfileKey];
     if (v < AMExportColorProfileRec709 || v > AMExportColorProfileOriginal) {
-        return AMExportColorProfileRec709;
+        return AMExportColorProfileSRGB;
     }
     return (AMExportColorProfile)v;
 }
@@ -21462,22 +22676,90 @@ static void AMExportResolveCVColorTags(AMExportColorProfile profile,
     if (outMatrix)    *outMatrix    = mat;
 }
 
+static CGColorSpaceRef AMExportCGColorSpaceForProfile(AMExportColorProfile profile) {
+    static CGColorSpaceRef sRGBSpace = NULL;
+    static CGColorSpaceRef rec709Space = NULL;
+    static CGColorSpaceRef p3Space = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sRGBSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        rec709Space = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
+        p3Space = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+    });
+    switch (profile) {
+        case AMExportColorProfileSRGB:      return sRGBSpace;
+        case AMExportColorProfileRec709:    return rec709Space;
+        case AMExportColorProfileDisplayP3: return p3Space;
+        default:                            return NULL;
+    }
+}
+
+static BOOL AMExportPixelFormatIsRGB(OSType fmt) {
+    return (fmt == kCVPixelFormatType_32BGRA ||
+            fmt == kCVPixelFormatType_32RGBA ||
+            fmt == kCVPixelFormatType_32ARGB ||
+            fmt == kCVPixelFormatType_64RGBAHalf ||
+            fmt == kCVPixelFormatType_128RGBAFloat);
+}
+
+static void AMTagExportFrameColorIfNeeded(CVPixelBufferRef frame) {
+    if (!frame) return;
+    AMExportColorProfile profile = AMExportCurrentColorProfile();
+    if (profile == AMExportColorProfileOriginal) return;
+
+    CFStringRef cPrim = NULL, cXfer = NULL, cMat = NULL;
+    AMExportResolveCVColorTags(profile, &cPrim, &cXfer, &cMat);
+    if (!cPrim || !cXfer) return;
+
+    OSType fmt = CVPixelBufferGetPixelFormatType(frame);
+    BOOL isRGB = AMExportPixelFormatIsRGB(fmt);
+    CVBufferSetAttachment(frame, kCVImageBufferColorPrimariesKey, cPrim, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(frame, kCVImageBufferTransferFunctionKey, cXfer, kCVAttachmentMode_ShouldPropagate);
+    if (isRGB) {
+        CGColorSpaceRef cs = AMExportCGColorSpaceForProfile(profile);
+        if (cs) {
+            CVBufferSetAttachment(frame, kCVImageBufferCGColorSpaceKey, cs, kCVAttachmentMode_ShouldPropagate);
+        }
+    } else if (cMat) {
+        CVBufferSetAttachment(frame, kCVImageBufferYCbCrMatrixKey, cMat, kCVAttachmentMode_ShouldPropagate);
+    }
+}
+
 static NSDictionary *AMExportColorApplyVideoSettings(AVMediaType mediaType, NSDictionary *settings) {
     if (!settings || ![mediaType isEqualToString:AVMediaTypeVideo]) return settings;
-    AMExportColorProfile profile = AMExportCurrentColorProfile();
-    if (profile == AMExportColorProfileOriginal) return settings;
 
     @try {
-        NSString *prim = nil, *xfer = nil, *mat = nil;
-        AMExportResolveColorTags(profile, &prim, &xfer, &mat);
-        if (!prim || !xfer || !mat) return settings;
-
         NSMutableDictionary *newSettings = [settings mutableCopy];
-        newSettings[AVVideoColorPropertiesKey] = @{
-            AVVideoColorPrimariesKey: prim,
-            AVVideoTransferFunctionKey: xfer,
-            AVVideoYCbCrMatrixKey: mat,
-        };
+        AMExportColorProfile profile = AMExportCurrentColorProfile();
+        if (profile != AMExportColorProfileOriginal) {
+            NSString *prim = nil, *xfer = nil, *mat = nil;
+            AMExportResolveColorTags(profile, &prim, &xfer, &mat);
+            if (prim && xfer && mat) {
+                newSettings[AVVideoColorPropertiesKey] = @{
+                    AVVideoColorPrimariesKey: prim,
+                    AVVideoTransferFunctionKey: xfer,
+                    AVVideoYCbCrMatrixKey: mat,
+                };
+            }
+        }
+
+        // Smoothness tuning: H.264 High Auto Level + 1.0s max keyframe interval for crisp, stutter-free playback
+        NSDictionary *origComp = [newSettings[AVVideoCompressionPropertiesKey] isKindOfClass:[NSDictionary class]]
+            ? newSettings[AVVideoCompressionPropertiesKey] : nil;
+        NSMutableDictionary *comp = origComp ? [origComp mutableCopy] : [NSMutableDictionary dictionary];
+        NSString *codec = [newSettings[AVVideoCodecKey] isKindOfClass:[NSString class]] ? newSettings[AVVideoCodecKey] : nil;
+        if (!codec || [codec isEqualToString:AVVideoCodecTypeH264]) {
+            NSString *lvl = [comp[AVVideoProfileLevelKey] isKindOfClass:[NSString class]] ? comp[AVVideoProfileLevelKey] : nil;
+            if (!lvl || [lvl containsString:@"Baseline"] || [lvl containsString:@"Main"]) {
+                comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel;
+            }
+        }
+        NSNumber *kfDur = [comp[AVVideoMaxKeyFrameIntervalDurationKey] isKindOfClass:[NSNumber class]]
+            ? comp[AVVideoMaxKeyFrameIntervalDurationKey] : nil;
+        if (!kfDur || kfDur.doubleValue <= 0.0 || kfDur.doubleValue > 1.5) {
+            comp[AVVideoMaxKeyFrameIntervalDurationKey] = @(1.0);
+        }
+        newSettings[AVVideoCompressionPropertiesKey] = [comp copy];
         return [newSettings copy];
     } @catch (__unused NSException *ex) {
         return settings;
@@ -21567,6 +22849,12 @@ static void *AMHook_readerVideoCompOutputInit(void *selfPtr, SEL _cmd, NSArray<A
 @property (nonatomic, assign) NSUInteger videoFrameCount;
 @property (nonatomic, assign) CMTime lastAudioEnd;
 @property (nonatomic, assign) BOOL endSessionCalled;
+@property (nonatomic, assign) NSUInteger deltaSampleCount;
+@property (nonatomic, assign) int64_t deltaSamples60k0;
+@property (nonatomic, assign) int64_t deltaSamples60k1;
+@property (nonatomic, assign) int64_t deltaSamples60k2;
+@property (nonatomic, assign) int64_t deltaSamples60k3;
+@property (nonatomic, assign) int64_t deltaSamples60k4;
 @end
 
 @implementation AMExportWriterState
@@ -21582,10 +22870,46 @@ static void *AMHook_readerVideoCompOutputInit(void *selfPtr, SEL _cmd, NSArray<A
         _videoFrameCount = 0;
         _lastAudioEnd = kCMTimeInvalid;
         _endSessionCalled = NO;
+        _deltaSampleCount = 0;
     }
     return self;
 }
 @end
+
+static CMTime AMExportSnapStandardFrameDur(int64_t ticks60k) {
+    static const int64_t kStdTicks[] = { 500, 1000, 1200, 1250, 2000, 2400, 2500 }; // 120, 60, 50, 48, 30, 25, 24 fps
+    for (size_t i = 0; i < sizeof(kStdTicks) / sizeof(kStdTicks[0]); ++i) {
+        int64_t s = kStdTicks[i];
+        if (llabs(ticks60k - s) <= (s / 64 + 2)) {
+            return CMTimeMake(s, 60000);
+        }
+    }
+    return CMTimeMake(ticks60k, 60000);
+}
+
+static void AMExportRecordFrameDeltaLocked(AMExportWriterState *st, CMTime delta) {
+    if (!st || !CMTIME_IS_NUMERIC(delta) || CMTimeCompare(delta, kCMTimeZero) <= 0) return;
+    CMTime d60k = CMTimeConvertScale(delta, 60000, kCMTimeRoundingMethod_Default);
+    double dSec = CMTimeGetSeconds(d60k);
+    if (dSec < 0.004 || dSec > 0.25) return;
+
+    if (st.deltaSampleCount < 5) {
+        int64_t v = d60k.value;
+        switch (st.deltaSampleCount) {
+            case 0: st.deltaSamples60k0 = v; break;
+            case 1: st.deltaSamples60k1 = v; break;
+            case 2: st.deltaSamples60k2 = v; break;
+            case 3: st.deltaSamples60k3 = v; break;
+            case 4: st.deltaSamples60k4 = v; break;
+            default: break;
+        }
+        st.deltaSampleCount += 1;
+        int64_t arr[5] = { st.deltaSamples60k0, st.deltaSamples60k1, st.deltaSamples60k2, st.deltaSamples60k3, st.deltaSamples60k4 };
+        NSUInteger n = st.deltaSampleCount;
+        std::sort(arr, arr + n);
+        st.inferredFrameDur = AMExportSnapStandardFrameDur(arr[n / 2]);
+    }
+}
 
 static os_unfair_lock gAMExportStateLock = OS_UNFAIR_LOCK_INIT;
 static NSMapTable<AVAssetWriter *, AMExportWriterState *> *gAMWriterStates = nil;
@@ -21660,6 +22984,14 @@ static CMTime AMExportComputeTargetEndTime(AMExportWriterState *st) {
 
 static IMP gOrigAVWriterAddInput = NULL;
 static void AMHook_avWriterAddInput(id self, SEL _cmd, AVAssetWriterInput *input) {
+    if ([input isKindOfClass:[AVAssetWriterInput class]]) {
+        // Offline export must never drop frames under real-time pressure
+        @try {
+            if (input.expectsMediaDataInRealTime) {
+                input.expectsMediaDataInRealTime = NO;
+            }
+        } @catch (__unused NSException *ex) {}
+    }
     if (gOrigAVWriterAddInput) {
         ((void (*)(id, SEL, AVAssetWriterInput *))gOrigAVWriterAddInput)(self, _cmd, input);
     }
@@ -21764,20 +23096,14 @@ static BOOL AMHook_avWriterInputAppendSampleBuffer(id self, SEL _cmd, CMSampleBu
 
         // 1. Tag video pixel buffer with active color profile so VideoToolbox matches AVVideoColorPropertiesKey
         if ([mt isEqualToString:AVMediaTypeVideo]) {
-            AMExportColorProfile profile = AMExportCurrentColorProfile();
-            if (profile != AMExportColorProfileOriginal) {
-                CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
-                if (imgBuf) {
-                    CFStringRef cPrim = NULL, cXfer = NULL, cMat = NULL;
-                    AMExportResolveCVColorTags(profile, &cPrim, &cXfer, &cMat);
-                    if (cPrim) CVBufferSetAttachment(imgBuf, kCVImageBufferColorPrimariesKey, cPrim, kCVAttachmentMode_ShouldPropagate);
-                    if (cXfer) CVBufferSetAttachment(imgBuf, kCVImageBufferTransferFunctionKey, cXfer, kCVAttachmentMode_ShouldPropagate);
-                    if (cMat)  CVBufferSetAttachment(imgBuf, kCVImageBufferYCbCrMatrixKey, cMat, kCVAttachmentMode_ShouldPropagate);
-                }
+            CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+            if (imgBuf) {
+                AMTagExportFrameColorIfNeeded(imgBuf);
             }
         }
 
-        // 2. Track exact PTS & frame duration for -1 ms export duration fix
+        // 2. Monotonic PTS guard + exact PTS & frame duration tracking for smooth, exact-length export
+        BOOL dropDuplicateVideoFrame = NO;
         os_unfair_lock_lock(&gAMExportStateLock);
         AVAssetWriter *writer = gAMInputToWriter ? [gAMInputToWriter objectForKey:inp] : nil;
         AMExportWriterState *st = (writer && gAMWriterStates) ? [gAMWriterStates objectForKey:writer] : nil;
@@ -21786,22 +23112,19 @@ static BOOL AMHook_avWriterInputAppendSampleBuffer(id self, SEL _cmd, CMSampleBu
             CMTime dur = CMSampleBufferGetDuration(sampleBuffer);
             if ([mt isEqualToString:AVMediaTypeVideo] && CMTIME_IS_NUMERIC(pts)) {
                 if (CMTIME_IS_NUMERIC(st.lastVideoPTS)) {
-                    CMTime delta = CMTimeSubtract(pts, st.lastVideoPTS);
-                    if (CMTIME_IS_NUMERIC(delta) && CMTimeCompare(delta, kCMTimeZero) > 0) {
-                        CMTime d60k = CMTimeConvertScale(delta, 60000, kCMTimeRoundingMethod_Default);
-                        // Capture steady frame interval (ignore abnormally tiny/huge outliers)
-                        double dSec = CMTimeGetSeconds(d60k);
-                        if (dSec >= 0.004 && dSec <= 0.25) {
-                            if (!CMTIME_IS_NUMERIC(st.inferredFrameDur)) {
-                                st.inferredFrameDur = d60k;
-                            }
-                        }
+                    if (CMTimeCompare(pts, st.lastVideoPTS) <= 0) {
+                        dropDuplicateVideoFrame = YES;
+                    } else {
+                        CMTime delta = CMTimeSubtract(pts, st.lastVideoPTS);
+                        AMExportRecordFrameDeltaLocked(st, delta);
                     }
                 }
-                st.prevVideoPTS = st.lastVideoPTS;
-                st.lastVideoPTS = pts;
-                st.lastVideoSampleDur = dur;
-                st.videoFrameCount += 1;
+                if (!dropDuplicateVideoFrame) {
+                    st.prevVideoPTS = st.lastVideoPTS;
+                    st.lastVideoPTS = pts;
+                    st.lastVideoSampleDur = dur;
+                    st.videoFrameCount += 1;
+                }
             } else if ([mt isEqualToString:AVMediaTypeAudio] && CMTIME_IS_NUMERIC(pts) && CMTIME_IS_NUMERIC(dur) && CMTimeCompare(dur, kCMTimeZero) > 0) {
                 CMTime aEnd = CMTimeAdd(pts, dur);
                 if (!CMTIME_IS_NUMERIC(st.lastAudioEnd) || CMTimeCompare(aEnd, st.lastAudioEnd) > 0) {
@@ -21810,10 +23133,52 @@ static BOOL AMHook_avWriterInputAppendSampleBuffer(id self, SEL _cmd, CMSampleBu
             }
         }
         os_unfair_lock_unlock(&gAMExportStateLock);
+        if (dropDuplicateVideoFrame) {
+            return YES;
+        }
     }
 
     if (gOrigAVWriterInputAppendSampleBuffer) {
         return ((BOOL (*)(id, SEL, CMSampleBufferRef))gOrigAVWriterInputAppendSampleBuffer)(self, _cmd, sampleBuffer);
+    }
+    return NO;
+}
+
+static IMP gOrigAVAdaptorAppendPixelBuffer = NULL;
+static BOOL AMHook_avAdaptorAppendPixelBuffer(id self, SEL _cmd, CVPixelBufferRef pixelBuffer, CMTime presentationTime) {
+    if (__builtin_expect(__atomic_load_n(&gAMBgExportGpuGatePaused, __ATOMIC_RELAXED), 0)) {
+        if (![NSThread isMainThread]) {
+            AMBackgroundExportWaitForGPU();
+        }
+    }
+    if (pixelBuffer) {
+        AMTagExportFrameColorIfNeeded(pixelBuffer);
+    }
+    if ([self isKindOfClass:[AVAssetWriterInputPixelBufferAdaptor class]] && CMTIME_IS_NUMERIC(presentationTime)) {
+        AVAssetWriterInput *inp = ((AVAssetWriterInputPixelBufferAdaptor *)self).assetWriterInput;
+        BOOL dropDup = NO;
+        os_unfair_lock_lock(&gAMExportStateLock);
+        AVAssetWriter *writer = (inp && gAMInputToWriter) ? [gAMInputToWriter objectForKey:inp] : nil;
+        AMExportWriterState *st = (writer && gAMWriterStates) ? [gAMWriterStates objectForKey:writer] : nil;
+        if (st) {
+            if (CMTIME_IS_NUMERIC(st.lastVideoPTS)) {
+                if (CMTimeCompare(presentationTime, st.lastVideoPTS) <= 0) {
+                    dropDup = YES;
+                } else {
+                    AMExportRecordFrameDeltaLocked(st, CMTimeSubtract(presentationTime, st.lastVideoPTS));
+                }
+            }
+            if (!dropDup) {
+                st.prevVideoPTS = st.lastVideoPTS;
+                st.lastVideoPTS = presentationTime;
+                st.videoFrameCount += 1;
+            }
+        }
+        os_unfair_lock_unlock(&gAMExportStateLock);
+        if (dropDup) return YES;
+    }
+    if (gOrigAVAdaptorAppendPixelBuffer) {
+        return ((BOOL (*)(id, SEL, CVPixelBufferRef, CMTime))gOrigAVAdaptorAppendPixelBuffer)(self, _cmd, pixelBuffer, presentationTime);
     }
     return NO;
 }
@@ -22005,12 +23370,12 @@ static BOOL AMHook_avWriterInputAppendSampleBuffer(id self, SEL _cmd, CMSampleBu
     secColor.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
     [stack addArrangedSubview:secColor];
 
-    [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileRec709
-                                               title:@"Rec. 709 (Recommended)"
-                                            subtitle:@"Fixes AM's BT.601 matrix mismatch with true BT.709 primaries, transfer & matrix so blacks stay deep instead of greyish."]];
     [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileSRGB
-                                               title:@"sRGB (True 2.2 Gamma)"
-                                            subtitle:@"Tags exports with IEC sRGB transfer to match iPhone preview gamma 1:1 and prevent QuickTime/Photos washout."]];
+                                               title:@"sRGB (Preview Match — Recommended)"
+                                            subtitle:@"Matches editing preview gamma 1:1 (IEC sRGB 2.2 + BT.709 primaries/matrix) so exported colors look identical to the editor."]];
+    [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileRec709
+                                               title:@"Rec. 709 (Broadcast)"
+                                            subtitle:@"Fixes AM's BT.601 matrix mismatch with BT.709 primaries, transfer & matrix."]];
     [stack addArrangedSubview:[self buildProfileCard:AMExportColorProfileDisplayP3
                                                title:@"Display P3 (Wide Color)"
                                             subtitle:@"Preserves wide-gamut colors for iPhone OLED playback (uses BT.709 matrix + P3 primaries)."]];
@@ -22372,6 +23737,10 @@ static void AMInstallExportColorAndDurationModule(void) {
                         @"appendSampleBuffer:",
                         (IMP)AMHook_avWriterInputAppendSampleBuffer,
                         &gOrigAVWriterInputAppendSampleBuffer);
+        AMSwizzleMethod(@"AVAssetWriterInputPixelBufferAdaptor",
+                        @"appendPixelBuffer:withPresentationTime:",
+                        (IMP)AMHook_avAdaptorAppendPixelBuffer,
+                        &gOrigAVAdaptorAppendPixelBuffer);
 
         // 4. Native row inside ShareVideoVC (subclass-only swizzle so UIViewController is untouched)
         AMSwizzleMethodSubclassOnly(@"_TtC12AlightMotion12ShareVideoVC",
@@ -24432,7 +25801,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-21";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
