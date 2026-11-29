@@ -14223,11 +14223,15 @@ struct AMAutoBeatsAnalysisResult {
     BOOL ok;
     NSString * __strong errorMessage;
     double estimatedBPM;
+    double capcutBPM1;
+    double capcutBPM2;
     int64_t clipStartMs;
     int64_t clipEndMs;
     std::vector<float> waveformPeaks;
     std::vector<AMAutoBeatCandidate> gridBeats;
     std::vector<AMAutoBeatCandidate> percussiveHits;
+    std::vector<AMAutoBeatCandidate> capcutBeats1;
+    std::vector<AMAutoBeatCandidate> capcutBeats2;
 };
 
 static NSURL *AMResolveExistingAudioURL(NSURL *rawURL) {
@@ -14533,6 +14537,8 @@ static AMAutoBeatsAnalysisResult AMAutoBeatsAnalyzeAudio(const AMAutoBeatsAudioI
     AMAutoBeatsAnalysisResult res;
     res.ok = NO;
     res.estimatedBPM = 120.0;
+    res.capcutBPM1 = 120.0;
+    res.capcutBPM2 = 120.0;
     res.clipStartMs = info.startTimeMs;
     res.clipEndMs = info.endTimeMs;
 
@@ -15199,12 +15205,506 @@ static AMAutoBeatsAnalysisResult AMAutoBeatsAnalyzeAudio(const AMAutoBeatsAudioI
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Stage 4: Capcut Method (Waveform Spike Prominence + Consistency Tracking)
+    // Produces 2 distinct beat tracks: Beats 1 (main/slower) & Beats 2 (fast/full)
+    // ------------------------------------------------------------------------
+    res.capcutBPM1 = res.estimatedBPM;
+    res.capcutBPM2 = res.estimatedBPM;
+    {
+        const size_t kEnvStep = 110; // ~4.9887 ms @ 22050 Hz
+        const double envDt = (double)kEnvStep / kSampleRate;
+        const size_t nEnv = pcm.size() / kEnvStep;
+        if (nEnv >= 40) {
+            std::vector<float> peakEnv(nEnv, 0.0f);
+            std::vector<float> rmsEnv(nEnv, 0.0f);
+            std::vector<float> lowEnv(nEnv, 0.0f);
+
+            // 2-pole cascaded 180 Hz low-pass for sub-bass spike separation
+            const float lpAlpha = (float)(1.0 - exp(-2.0 * 3.14159265358979323846 * 180.0 / kSampleRate));
+            float lp1 = 0.0f, lp2 = 0.0f;
+            for (size_t k = 0; k < nEnv; ++k) {
+                const float *p = pcm.data() + k * kEnvStep;
+                float pk = 0.0f;
+                float s2 = 0.0f;
+                vDSP_maxmgv(p, 1, &pk, kEnvStep);
+                vDSP_svesq(p, 1, &s2, kEnvStep);
+                peakEnv[k] = pk;
+                rmsEnv[k] = sqrtf(s2 / (float)kEnvStep);
+
+                float lowS2 = 0.0f;
+                for (size_t j = 0; j < kEnvStep; ++j) {
+                    lp1 += lpAlpha * (p[j] - lp1);
+                    lp2 += lpAlpha * (lp1 - lp2);
+                    lowS2 += lp2 * lp2;
+                }
+                lowEnv[k] = sqrtf(lowS2 / (float)kEnvStep);
+            }
+
+            // Light 3-tap [0.25, 0.50, 0.25] smoothing preserves visual spikes while removing single-cycle jitter
+            auto smooth3 = [](const std::vector<float> &in) -> std::vector<float> {
+                std::vector<float> out = in;
+                if (in.size() >= 3) {
+                    for (size_t i = 1; i + 1 < in.size(); ++i) {
+                        out[i] = 0.25f * in[i - 1] + 0.50f * in[i] + 0.25f * in[i + 1];
+                    }
+                }
+                return out;
+            };
+            std::vector<float> peakS = smooth3(peakEnv);
+            std::vector<float> rmsS = smooth3(rmsEnv);
+            std::vector<float> lowS = smooth3(lowEnv);
+
+            // O(1) surround-excluding (donut) baseline so a sharp spike in the middle of a sustained waveform pops cleanly
+            auto donutBaseline = [](const std::vector<float> &arr, size_t guard, size_t win) -> std::vector<float> {
+                size_t m = arr.size();
+                std::vector<double> ps(m + 1, 0.0);
+                for (size_t i = 0; i < m; ++i) ps[i + 1] = ps[i] + (double)arr[i];
+                std::vector<float> base(m, 0.0f);
+                for (size_t i = 0; i < m; ++i) {
+                    size_t l0 = (i > win) ? (i - win) : 0;
+                    size_t l1 = (i > guard) ? (i - guard) : 0;
+                    size_t r0 = std::min(m, i + guard + 1);
+                    size_t r1 = std::min(m, i + win + 1);
+                    size_t lc = (l1 > l0) ? (l1 - l0) : 0;
+                    size_t rc = (r1 > r0) ? (r1 - r0) : 0;
+                    double lMean = (lc > 0) ? ((ps[l1] - ps[l0]) / (double)lc) : 0.0;
+                    double rMean = (rc > 0) ? ((ps[r1] - ps[r0]) / (double)rc) : 0.0;
+                    if (lc > 0 && rc > 0) {
+                        double avg = 0.5 * (lMean + rMean);
+                        double mn = (lMean < rMean) ? lMean : rMean;
+                        base[i] = (float)(0.65 * avg + 0.35 * mn);
+                    } else if (lc > 0) {
+                        base[i] = (float)lMean;
+                    } else if (rc > 0) {
+                        base[i] = (float)rMean;
+                    } else {
+                        base[i] = arr[i];
+                    }
+                }
+                return base;
+            };
+
+            // Long donut (+/-35ms guard, +/-240ms outer) catches isolated middle spikes in sustained audio
+            // Short donut (+/-15ms guard, +/-80ms outer) catches rapid periodic waveform pulses
+            std::vector<float> basePkL = donutBaseline(peakS, 7, 48);
+            std::vector<float> basePkS = donutBaseline(peakS, 3, 16);
+            std::vector<float> baseRmsL = donutBaseline(rmsS, 7, 48);
+            std::vector<float> baseRmsS = donutBaseline(rmsS, 3, 16);
+            std::vector<float> baseLowL = donutBaseline(lowS, 7, 48);
+            std::vector<float> baseLowS = donutBaseline(lowS, 3, 16);
+
+            std::vector<float> sortedPk = peakS;
+            std::sort(sortedPk.begin(), sortedPk.end());
+            float p95Pk = fmaxf(1e-4f, sortedPk[(size_t)(sortedPk.size() * 0.95)]);
+
+            std::vector<float> promPk(nEnv, 0.0f);
+            std::vector<float> promRms(nEnv, 0.0f);
+            std::vector<float> promLow(nEnv, 0.0f);
+            std::vector<float> relPk(nEnv, 0.0f);
+            for (size_t i = 0; i < nEnv; ++i) {
+                float dp = fmaxf(0.0f, fmaxf(peakS[i] - basePkL[i], peakS[i] - basePkS[i]));
+                float dr = fmaxf(0.0f, fmaxf(rmsS[i] - baseRmsL[i], rmsS[i] - baseRmsS[i]));
+                float dl = fmaxf(0.0f, fmaxf(lowS[i] - baseLowL[i], lowS[i] - baseLowS[i]));
+                promPk[i] = dp;
+                promRms[i] = dr;
+                promLow[i] = dl;
+                float minBase = fminf(basePkL[i], basePkS[i]);
+                relPk[i] = dp / (minBase + 0.08f * p95Pk + 1e-5f);
+            }
+
+            auto norm98 = [](std::vector<float> &v) {
+                std::vector<float> s = v;
+                std::sort(s.begin(), s.end());
+                float p = s[(size_t)(s.size() * 0.98)];
+                if (p < 1e-5f) {
+                    std::fill(v.begin(), v.end(), 0.0f);
+                    return;
+                }
+                float inv = 1.0f / p;
+                for (float &x : v) x = fminf(1.8f, x * inv);
+            };
+            norm98(promPk);
+            norm98(promRms);
+            norm98(promLow);
+            norm98(relPk);
+
+            // Blend waveform spike prominence with subtle spectral onset reinforcement
+            std::vector<float> spikeCurve(nEnv, 0.0f);
+            for (size_t i = 0; i < nEnv; ++i) {
+                double tSec = ((double)i + 0.5) * envDt;
+                double fPos = (tSec - pcmAttackShiftSec) / hopSec;
+                float specVal = 0.0f;
+                if (fPos >= 0.0 && fPos + 1.0 < (double)numFrames) {
+                    size_t fi = (size_t)fPos;
+                    float fr = (float)(fPos - (double)fi);
+                    specVal = onset[fi] * (1.0f - fr) + onset[fi + 1] * fr;
+                }
+                float baseComb = 0.44f * promPk[i] + 0.26f * promRms[i] + 0.18f * promLow[i] + 0.12f * specVal;
+                spikeCurve[i] = baseComb * (0.72f + 0.35f * fminf(1.5f, relPk[i]));
+            }
+            norm98(spikeCurve);
+
+            // Local adaptive mean/std of spikeCurve (+/- 0.75s = 150 frames)
+            std::vector<double> scPs1(nEnv + 1, 0.0);
+            std::vector<double> scPs2(nEnv + 1, 0.0);
+            for (size_t i = 0; i < nEnv; ++i) {
+                scPs1[i + 1] = scPs1[i] + (double)spikeCurve[i];
+                scPs2[i + 1] = scPs2[i] + (double)spikeCurve[i] * (double)spikeCurve[i];
+            }
+
+            struct AMRawSpike {
+                double timeSec;
+                size_t envIdx;
+                float prom;
+                float ratio;
+                float peakNorm;
+                float lowProm;
+            };
+            std::vector<AMRawSpike> rawSpikes;
+            const int kMinSpikeGap = 18; // ~90 ms
+            int lastSpikeK = -kMinSpikeGap;
+
+            for (size_t k = 6; k + 6 < nEnv; ++k) {
+                float v = spikeCurve[k];
+                if (v < 0.16f || peakS[k] < 0.06f * p95Pk) continue;
+                if (v <= spikeCurve[k - 1]) continue;
+                bool isMax = true;
+                for (size_t j = k - 6; j <= k + 6; ++j) {
+                    if (spikeCurve[j] > v) { isMax = false; break; }
+                }
+                if (!isMax) continue;
+
+                size_t a = (k > 150) ? (k - 150) : 0;
+                size_t b = std::min(nEnv, k + 151);
+                double cnt = (double)(b - a);
+                double mu = (scPs1[b] - scPs1[a]) / cnt;
+                double var = std::max(0.0, (scPs2[b] - scPs2[a]) / cnt - mu * mu);
+                float thresh = fmaxf(0.16f, (float)(mu + 0.35 * sqrt(var)));
+                if (v < thresh) continue;
+
+                // Snap directly onto the visible waveform peak apex within +/- 15 ms (3 frames)
+                size_t pkK = k;
+                float bestPkVal = peakEnv[k];
+                for (size_t j = k - 3; j <= k + 3; ++j) {
+                    if (peakEnv[j] > bestPkVal) {
+                        bestPkVal = peakEnv[j];
+                        pkK = j;
+                    }
+                }
+                double tSec = ((double)k + 0.5) * envDt;
+                size_t refK = k;
+                if (pkK >= 1 && pkK + 1 < nEnv && peakEnv[pkK] >= peakEnv[pkK - 1] && peakEnv[pkK] >= peakEnv[pkK + 1]) {
+                    float y0 = peakEnv[pkK - 1], y1 = peakEnv[pkK], y2 = peakEnv[pkK + 1];
+                    float denom = y0 - 2.0f * y1 + y2;
+                    float delta = (fabsf(denom) > 1e-6f) ? fmaxf(-0.5f, fminf(0.5f, 0.5f * (y0 - y2) / denom)) : 0.0f;
+                    tSec = ((double)pkK + 0.5 + (double)delta) * envDt;
+                    refK = pkK;
+                } else {
+                    float y0 = spikeCurve[k - 1], y1 = spikeCurve[k], y2 = spikeCurve[k + 1];
+                    float denom = y0 - 2.0f * y1 + y2;
+                    float delta = (fabsf(denom) > 1e-6f) ? fmaxf(-0.5f, fminf(0.5f, 0.5f * (y0 - y2) / denom)) : 0.0f;
+                    tSec = ((double)k + 0.5 + (double)delta) * envDt;
+                }
+
+                float baseLocal = fminf(basePkL[refK], basePkS[refK]);
+                float ratio = peakEnv[refK] / (baseLocal + 0.05f * p95Pk + 1e-5f);
+                AMRawSpike sp = { tSec, refK, v, ratio, fminf(1.5f, peakEnv[refK] / p95Pk), promLow[refK] };
+
+                if ((int)k - lastSpikeK < kMinSpikeGap) {
+                    if (!rawSpikes.empty() && v > rawSpikes.back().prom) {
+                        rawSpikes.back() = sp;
+                        lastSpikeK = (int)k;
+                    }
+                    continue;
+                }
+                lastSpikeK = (int)k;
+                rawSpikes.push_back(sp);
+            }
+
+            // Dilated spike curve for robust consistency DP
+            std::vector<float> scDil = spikeCurve;
+            for (size_t i = 0; i < nEnv; ++i) {
+                float mx = spikeCurve[i];
+                if (i >= 1) mx = fmaxf(mx, 0.85f * spikeCurve[i - 1]);
+                if (i + 1 < nEnv) mx = fmaxf(mx, 0.85f * spikeCurve[i + 1]);
+                if (i >= 2) mx = fmaxf(mx, 0.55f * spikeCurve[i - 2]);
+                if (i + 2 < nEnv) mx = fmaxf(mx, 0.55f * spikeCurve[i + 2]);
+                scDil[i] = mx;
+            }
+
+            // Inter-spike consistency interval histogram (240 ms .. 1350 ms = 44.4 .. 250 BPM)
+            const int kPMinMs = 240, kPMaxMs = 1350, kPStepMs = 5;
+            const int kNBins = (kPMaxMs - kPMinMs) / kPStepMs + 1;
+            std::vector<double> ioiHist(kNBins, 0.0);
+
+            for (size_t i = 0; i < rawSpikes.size(); ++i) {
+                double ti = rawSpikes[i].timeSec;
+                float pi = rawSpikes[i].prom;
+                size_t jMax = std::min(rawSpikes.size(), i + 5);
+                for (size_t j = i + 1; j < jMax; ++j) {
+                    double dtMs = (rawSpikes[j].timeSec - ti) * 1000.0;
+                    if (dtMs < kPMinMs - 30.0 || dtMs > kPMaxMs + 30.0) continue;
+                    double w = ((double)pi * (double)rawSpikes[j].prom) / (1.0 + 0.35 * (double)(j - i - 1));
+                    double sigma = std::max(14.0, 0.035 * dtMs);
+                    int b0 = std::max(0, (int)floor((dtMs - 3.0 * sigma - kPMinMs) / kPStepMs));
+                    int b1 = std::min(kNBins - 1, (int)ceil((dtMs + 3.0 * sigma - kPMinMs) / kPStepMs));
+                    for (int bi = b0; bi <= b1; ++bi) {
+                        double pm = (double)(kPMinMs + bi * kPStepMs);
+                        double d = (pm - dtMs) / sigma;
+                        ioiHist[bi] += w * exp(-0.5 * d * d);
+                    }
+                }
+            }
+
+            double maxIoi = 0.0;
+            for (double h : ioiHist) if (h > maxIoi) maxIoi = h;
+
+            double bestPeriodSec = (bestBPM > 40.0) ? (60.0 / bestBPM) : 0.5;
+            if (maxIoi > 1e-6) {
+                double bestSc = -1.0;
+                for (int bi = 0; bi < kNBins; ++bi) {
+                    double pSec = (double)(kPMinMs + bi * kPStepMs) / 1000.0;
+                    double bpm = 60.0 / pSec;
+                    double lr = log(bpm / 120.0);
+                    double prior = 0.85 + 0.15 * exp(-0.5 * (lr / 0.65) * (lr / 0.65));
+                    double sc = (ioiHist[bi] / maxIoi) * prior;
+                    if (sc > bestSc) {
+                        bestSc = sc;
+                        bestPeriodSec = pSec;
+                    }
+                }
+
+                // Fine-refine period (+/- 15 ms in 1 ms steps) on exact inter-spike alignment
+                double refBestP = bestPeriodSec;
+                double refBestSc = -1.0;
+                for (int dms = -15; dms <= 15; ++dms) {
+                    double cand = bestPeriodSec + (double)dms * 0.001;
+                    if (cand < 0.22 || cand > 1.40) continue;
+                    double tot = 0.0;
+                    for (size_t i = 0; i < rawSpikes.size(); ++i) {
+                        size_t jMax = std::min(rawSpikes.size(), i + 4);
+                        for (size_t j = i + 1; j < jMax; ++j) {
+                            double dt = rawSpikes[j].timeSec - rawSpikes[i].timeSec;
+                            if (fabs(dt - cand) < 0.045) {
+                                double d = (dt - cand) / 0.015;
+                                tot += (double)rawSpikes[i].prom * (double)rawSpikes[j].prom * exp(-0.5 * d * d);
+                            }
+                        }
+                    }
+                    if (tot > refBestSc) {
+                        refBestSc = tot;
+                        refBestP = cand;
+                    }
+                }
+                bestPeriodSec = refBestP;
+            }
+
+            struct AMCapcutTrackPt {
+                double timeSec;
+                float prom;
+                bool matchedSpike;
+                float peakNorm;
+                float lowProm;
+            };
+
+            auto trackConsistentSpikes = [&](double periodSec,
+                                             bool includeBridges,
+                                             float isoPromThresh,
+                                             float isoRatioThresh,
+                                             double minIsoGapRatio) -> std::vector<AMCapcutTrackPt> {
+                std::vector<AMCapcutTrackPt> matched;
+                if (rawSpikes.size() <= 3) {
+                    for (const auto &sp : rawSpikes) {
+                        if (sp.prom >= isoPromThresh * 0.7f) {
+                            matched.push_back({ sp.timeSec, sp.prom, true, sp.peakNorm, sp.lowProm });
+                        }
+                    }
+                    return matched;
+                }
+
+                double periodF = periodSec / envDt;
+                if (periodF < 10.0) return matched;
+
+                int dMin = std::max(12, (int)llround(periodF * 0.72));
+                int dMax = std::min(420, std::max(dMin + 1, (int)llround(periodF * 1.32)));
+                if (dMax <= dMin) dMax = dMin + 1;
+
+                std::vector<float> dp(nEnv, 0.0f);
+                std::vector<int> bl(nEnv, -1);
+                std::vector<float> pen(dMax + 1, 0.0f);
+                for (int d = dMin; d <= dMax; ++d) {
+                    float lr = logf((float)d / (float)periodF);
+                    pen[d] = -32.0f * lr * lr;
+                }
+
+                for (size_t t = 0; t < nEnv; ++t) {
+                    float obs = scDil[t];
+                    float bestPrev = 0.0f;
+                    int bestIdx = -1;
+                    if ((int)t >= dMin) {
+                        int hi = std::min((int)t, dMax);
+                        bestPrev = -1e9f;
+                        for (int d = dMin; d <= hi; ++d) {
+                            float cand = dp[t - (size_t)d] + pen[d];
+                            if (cand > bestPrev) {
+                                bestPrev = cand;
+                                bestIdx = (int)t - d;
+                            }
+                        }
+                        if (bestPrev < 0.0f) { bestPrev = 0.0f; bestIdx = -1; }
+                    }
+                    dp[t] = obs + bestPrev;
+                    bl[t] = bestIdx;
+                }
+
+                int endW = std::min((int)nEnv, std::max(1, (int)llround(periodF * 1.5)));
+                int cur = (int)nEnv - 1;
+                float maxEnd = -1e9f;
+                for (int t = (int)nEnv - endW; t < (int)nEnv; ++t) {
+                    if (t >= 0 && dp[t] > maxEnd) { maxEnd = dp[t]; cur = t; }
+                }
+                std::vector<int> seq;
+                while (cur >= 0) { seq.push_back(cur); cur = bl[cur]; }
+                std::reverse(seq.begin(), seq.end());
+
+                // Snap each consistent slot onto the real waveform spike apex within tolerance
+                double snapTol = fmin(0.065, 0.26 * periodSec);
+                for (int idx : seq) {
+                    double tGrid = ((double)idx + 0.5) * envDt;
+                    int bestSpIdx = -1;
+                    double bestDist = snapTol;
+                    for (size_t si = 0; si < rawSpikes.size(); ++si) {
+                        double dist = fabs(rawSpikes[si].timeSec - tGrid);
+                        if (dist <= bestDist) {
+                            bestDist = dist;
+                            bestSpIdx = (int)si;
+                        }
+                    }
+                    if (bestSpIdx >= 0) {
+                        const auto &sp = rawSpikes[(size_t)bestSpIdx];
+                        matched.push_back({ sp.timeSec, sp.prom, true, sp.peakNorm, sp.lowProm });
+                    } else if (includeBridges && spikeCurve[(size_t)idx] >= 0.14f && peakS[(size_t)idx] >= 0.10f * p95Pk) {
+                        matched.push_back({ tGrid, spikeCurve[(size_t)idx], false, fminf(1.5f, peakS[(size_t)idx] / p95Pk), promLow[(size_t)idx] });
+                    }
+                }
+
+                // Rescue truly isolated prominent middle spikes (e.g. drop spike in flat sustained pad),
+                // without re-injecting sub-beats inside an already-consistent beat interval.
+                auto isInsideConsistentSpan = [&](double tSp) -> bool {
+                    for (size_t ki = 0; ki + 1 < matched.size(); ++ki) {
+                        if (matched[ki].timeSec <= tSp && tSp <= matched[ki + 1].timeSec) {
+                            if ((matched[ki + 1].timeSec - matched[ki].timeSec) <= 1.45 * periodSec) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                };
+
+                double minIsoGap = fmax(0.11, minIsoGapRatio * periodSec);
+                std::vector<AMCapcutTrackPt> isoAdds;
+                for (const auto &sp : rawSpikes) {
+                    if (sp.prom >= isoPromThresh && sp.ratio >= isoRatioThresh) {
+                        bool tooClose = false;
+                        for (const auto &m : matched) {
+                            if (fabs(sp.timeSec - m.timeSec) < minIsoGap) { tooClose = true; break; }
+                        }
+                        if (!tooClose && !isInsideConsistentSpan(sp.timeSec)) {
+                            isoAdds.push_back({ sp.timeSec, sp.prom, true, sp.peakNorm, sp.lowProm });
+                        }
+                    }
+                }
+                for (const auto &ia : isoAdds) matched.push_back(ia);
+
+                std::sort(matched.begin(), matched.end(), [](const AMCapcutTrackPt &a, const AMCapcutTrackPt &b) {
+                    return a.timeSec < b.timeSec;
+                });
+                std::vector<AMCapcutTrackPt> dedup;
+                dedup.reserve(matched.size());
+                for (const auto &m : matched) {
+                    if (!dedup.empty() && (m.timeSec - dedup.back().timeSec) < 0.085) {
+                        if (m.prom > dedup.back().prom) dedup.back() = m;
+                    } else {
+                        dedup.push_back(m);
+                    }
+                }
+                return dedup;
+            };
+
+            std::vector<AMCapcutTrackPt> primary = trackConsistentSpikes(bestPeriodSec, false, 0.55f, 1.30f, 0.35);
+
+            // Check whether real consistent sub-spikes exist at half-period (0.5 * bestPeriodSec)
+            int subHits = 0, subTotal = 0;
+            if (bestPeriodSec >= 0.44 && primary.size() >= 3) {
+                double tolSub = fmin(0.055, 0.22 * (0.5 * bestPeriodSec));
+                for (size_t i = 0; i + 1 < primary.size(); ++i) {
+                    double dt = primary[i + 1].timeSec - primary[i].timeSec;
+                    if (dt >= 0.75 * bestPeriodSec && dt <= 1.25 * bestPeriodSec) {
+                        subTotal++;
+                        double tMid = 0.5 * (primary[i].timeSec + primary[i + 1].timeSec);
+                        for (const auto &sp : rawSpikes) {
+                            if (fabs(sp.timeSec - tMid) <= tolSub) { subHits++; break; }
+                        }
+                    }
+                }
+            }
+            bool hasSubSpikes = (subTotal >= 3 && ((double)subHits / (double)subTotal) >= 0.35);
+
+            std::vector<AMCapcutTrackPt> b1Pts, b2Pts;
+            if (hasSubSpikes) {
+                b1Pts = primary;
+                b2Pts = trackConsistentSpikes(0.5 * bestPeriodSec, true, 0.38f, 1.20f, 0.32);
+                res.capcutBPM1 = (60.0 / bestPeriodSec) * speed;
+                res.capcutBPM2 = (60.0 / (0.5 * bestPeriodSec)) * speed;
+            } else {
+                b2Pts = primary;
+                b1Pts = trackConsistentSpikes(2.0 * bestPeriodSec, false, 0.58f, 1.32f, 0.55);
+                res.capcutBPM1 = (60.0 / (2.0 * bestPeriodSec)) * speed;
+                res.capcutBPM2 = (60.0 / bestPeriodSec) * speed;
+            }
+
+            auto emitCapcutCandidates = [&](const std::vector<AMCapcutTrackPt> &pts,
+                                            std::vector<AMAutoBeatCandidate> &dst,
+                                            bool isBeats1) {
+                dst.reserve(pts.size());
+                for (const auto &pt : pts) {
+                    int64_t tMs = srcSecToTimelineMs(pt.timeSec);
+                    if (tMs < info.startTimeMs || tMs > info.endTimeMs) continue;
+                    float str = fminf(1.0f, fmaxf(0.20f, 0.52f * fminf(1.0f, pt.prom) + 0.28f * fminf(1.0f, pt.peakNorm) + 0.20f * fminf(1.0f, pt.lowProm)));
+                    uint8_t tier = 2;
+                    if (pt.matchedSpike && (str >= 0.74f || (isBeats1 && str >= 0.62f))) tier = 4;
+                    else if (pt.matchedSpike && str >= 0.46f) tier = 3;
+                    else if (pt.matchedSpike) tier = 2;
+                    else tier = 1;
+
+                    AMAutoBeatCandidate c;
+                    c.timelineMs = tMs;
+                    c.strength = str;
+                    c.lowEnergy = pt.lowProm;
+                    c.midEnergy = pt.prom;
+                    c.highEnergy = pt.peakNorm;
+                    c.tier = tier;
+                    c.isGridBeat = false;
+                    c.isHalfNote = isBeats1;
+                    c.isHalfBeat = !isBeats1;
+                    c.isPercussiveHit = pt.matchedSpike;
+                    dst.push_back(c);
+                }
+            };
+            emitCapcutCandidates(b1Pts, res.capcutBeats1, true);
+            emitCapcutCandidates(b2Pts, res.capcutBeats2, false);
+        }
+    }
+
     // If the audio layer loops beyond the decoded source length, tile beats seamlessly across the loop!
     double decodedClipDurMs = ((double)pcm.size() / kSampleRate) * 1000.0 / speed;
     if (info.loop && decodedClipDurMs > 300.0 && (double)clipDurMs > decodedClipDurMs + 50.0) {
         int64_t loopSpanMs = llround(decodedClipDurMs);
         size_t origGrid = res.gridBeats.size();
         size_t origHits = res.percussiveHits.size();
+        size_t origCc1 = res.capcutBeats1.size();
+        size_t origCc2 = res.capcutBeats2.size();
         for (int64_t shift = loopSpanMs; info.startTimeMs + shift < info.endTimeMs; shift += loopSpanMs) {
             for (size_t i = 0; i < origGrid; ++i) {
                 AMAutoBeatCandidate c = res.gridBeats[i];
@@ -15216,6 +15716,16 @@ static AMAutoBeatsAnalysisResult AMAutoBeatsAnalyzeAudio(const AMAutoBeatsAudioI
                 c.timelineMs += shift;
                 if (c.timelineMs <= info.endTimeMs) res.percussiveHits.push_back(c);
             }
+            for (size_t i = 0; i < origCc1; ++i) {
+                AMAutoBeatCandidate c = res.capcutBeats1[i];
+                c.timelineMs += shift;
+                if (c.timelineMs <= info.endTimeMs) res.capcutBeats1.push_back(c);
+            }
+            for (size_t i = 0; i < origCc2; ++i) {
+                AMAutoBeatCandidate c = res.capcutBeats2[i];
+                c.timelineMs += shift;
+                if (c.timelineMs <= info.endTimeMs) res.capcutBeats2.push_back(c);
+            }
         }
     }
 
@@ -15223,8 +15733,10 @@ static AMAutoBeatsAnalysisResult AMAutoBeatsAnalyzeAudio(const AMAutoBeatsAudioI
     return res;
 }
 
-// Mode: 0 = 1/2 Half Notes, 1 = 1/4 Quarter Notes, 2 = 1/8 Eighth Notes, 3 = Hits Only
+// Method 0 (Grid):   mode 0 = 1/2 Half, 1 = 1/4 Quarter, 2 = 1/8 Eighth, 3 = Hits
+// Method 1 (Capcut): mode 0 = Beats 1 (main/slower consistent spikes), 1 = Beats 2 (fast/full consistent spikes)
 static std::vector<AMAutoBeatCandidate> AMAutoBeatsFilterCandidates(const AMAutoBeatsAnalysisResult &res,
+                                                                    NSInteger method,
                                                                     NSInteger mode,
                                                                     float density,
                                                                     int64_t offsetMs) {
@@ -15232,10 +15744,20 @@ static std::vector<AMAutoBeatCandidate> AMAutoBeatsFilterCandidates(const AMAuto
     if (!res.ok) return out;
     density = fmaxf(0.0f, fminf(1.0f, density));
 
-    const std::vector<AMAutoBeatCandidate> &src = (mode == 3) ? res.percussiveHits : res.gridBeats;
+    const std::vector<AMAutoBeatCandidate> &src = (method == 1)
+        ? ((mode == 0) ? res.capcutBeats1 : res.capcutBeats2)
+        : ((mode == 3) ? res.percussiveHits : res.gridBeats);
+
     for (const auto &c : src) {
         bool keep = false;
-        if (mode == 0) {
+        if (method == 1) {
+            if (density >= 0.85f) {
+                keep = true; // 100% consistent Capcut spike beats
+            } else {
+                float minStrength = ((mode == 0) ? 0.80f : 0.78f) - (density / 0.85f) * 0.72f;
+                keep = (c.tier == 4 && density >= 0.10f) || (c.strength >= minStrength);
+            }
+        } else if (mode == 0) {
             // 1/2 Half Notes: rock-solid consistent beats 1 & 3 of every bar
             if (!c.isHalfBeat && c.isHalfNote) {
                 if (density >= 0.85f) {
@@ -15519,9 +16041,11 @@ static UIImage *AMAutoBeatsTabIcon(void) {
     AMAutoBeatsAnalysisResult _analysis;
     std::vector<AMAutoBeatCandidate> _filteredBeats;
 
-    NSInteger _mode;      // 0 = Beats I, 1 = Beats II, 2 = Hits Only
-    float _density;       // 0.0 .. 1.0
-    int64_t _offsetMs;    // -100 .. +100
+    NSInteger _method;     // 0 = Grid (1/2, 1/4, 1/8, Hits), 1 = Capcut (Beats 1, Beats 2)
+    NSInteger _gridMode;   // 0 = 1/2 Half, 1 = 1/4 Quarter, 2 = 1/8 Eighth, 3 = Hits
+    NSInteger _capcutMode; // 0 = Beats 1, 1 = Beats 2
+    float _density;        // 0.0 .. 1.0
+    int64_t _offsetMs;     // -100 .. +100
     NSUInteger _analysisGen;
 
     UILabel *_bpmBadge;
@@ -15529,6 +16053,7 @@ static UIImage *AMAutoBeatsTabIcon(void) {
     UILabel *_statusLabel;
     UIActivityIndicatorView *_spinner;
     AMAutoBeatsWaveformView *_waveformView;
+    UISegmentedControl *_methodControl;
     UISegmentedControl *_modeControl;
     UISlider *_densitySlider;
     UILabel *_densityValueLabel;
@@ -15540,8 +16065,10 @@ static UIImage *AMAutoBeatsTabIcon(void) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _mode = 1;       // Default: 1/4 Quarter Notes (rock-solid consistent beat grid)
-        _density = 1.0f; // Default: 100% consistent grid (no dropped beats)
+        _method = 0;      // 0 = Grid, 1 = Capcut
+        _gridMode = 1;    // Default Grid: 1/4 Quarter Notes
+        _capcutMode = 0;  // Default Capcut: Beats 1
+        _density = 1.0f;  // Default: 100% consistent beats
         _offsetMs = 0;
     }
     return self;
@@ -15635,16 +16162,42 @@ static UIImage *AMAutoBeatsTabIcon(void) {
 
     _statusLabel = [[UILabel alloc] init];
     _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _statusLabel.text = @"Analyzing spectral flux & rhythm...";
+    _statusLabel.text = @"Analyzing spectral flux & spikes...";
     _statusLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
     _statusLabel.font = AMThemeFont(11.0, UIFontWeightMedium);
     _statusLabel.textAlignment = NSTextAlignmentCenter;
     [_waveformView addSubview:_statusLabel];
 
-    // Mode Segmented Control (1/2 Half | 1/4 Quarter | 1/8 Eighth | Hits)
+    // Detection Method Row: Method | [ Grid | Capcut ]
+    UIView *methodRow = [[UIView alloc] init];
+    methodRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:methodRow];
+
+    UILabel *methodLbl = [[UILabel alloc] init];
+    methodLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    methodLbl.text = @"Method";
+    methodLbl.textColor = [UIColor colorWithWhite:0.80 alpha:1.0];
+    methodLbl.font = AMThemeFont(11.0, UIFontWeightMedium);
+    [methodRow addSubview:methodLbl];
+
+    _methodControl = [[UISegmentedControl alloc] initWithItems:@[@"Grid", @"Capcut"]];
+    _methodControl.translatesAutoresizingMaskIntoConstraints = NO;
+    _methodControl.selectedSegmentIndex = _method;
+    _methodControl.backgroundColor = AMInputSurfaceColor();
+    _methodControl.selectedSegmentTintColor = AMSurfaceColor();
+    [_methodControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.70 alpha:1.0],
+                                             NSFontAttributeName: AMThemeFont(11.5, UIFontWeightMedium)}
+                                  forState:UIControlStateNormal];
+    [_methodControl setTitleTextAttributes:@{NSForegroundColorAttributeName: AMAccentGreenColor(),
+                                             NSFontAttributeName: AMThemeFont(11.5, UIFontWeightBold)}
+                                  forState:UIControlStateSelected];
+    [_methodControl addTarget:self action:@selector(onMethodChanged:) forControlEvents:UIControlEventValueChanged];
+    [methodRow addSubview:_methodControl];
+
+    // Mode Segmented Control (Grid: 1/2 Half | 1/4 Quarter | 1/8 Eighth | Hits  /  Capcut: Beats 1 | Beats 2)
     _modeControl = [[UISegmentedControl alloc] initWithItems:@[@"1/2 Half", @"1/4 Quarter", @"1/8 Eighth", @"Hits"]];
     _modeControl.translatesAutoresizingMaskIntoConstraints = NO;
-    _modeControl.selectedSegmentIndex = _mode;
+    _modeControl.selectedSegmentIndex = _gridMode;
     _modeControl.backgroundColor = AMInputSurfaceColor();
     _modeControl.selectedSegmentTintColor = AMSurfaceColor();
     [_modeControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.70 alpha:1.0],
@@ -15714,20 +16267,20 @@ static UIImage *AMAutoBeatsTabIcon(void) {
     [offPlus addTarget:self action:@selector(onOffsetPlus) forControlEvents:UIControlEventTouchUpInside];
     [controlsRow addSubview:offPlus];
 
-    // Legend Row (Green = Heavy Drop, Amber = Strong, Slate = Light)
+    // Legend Row (Green = Heavy Drop/Spike, Amber = Strong, Slate = Light)
     UILabel *legendLbl = [[UILabel alloc] init];
     legendLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    legendLbl.text = @"● Downbeat/Kick   ● Strong/Snare   ● Light/Grid   • Scrub waveform to preview";
+    legendLbl.text = @"● Heavy/Spike   ● Strong   ● Light   • Scrub waveform to preview";
     legendLbl.textColor = [UIColor colorWithWhite:0.58 alpha:1.0];
     legendLbl.font = AMThemeFont(9.5, UIFontWeightRegular);
     legendLbl.textAlignment = NSTextAlignmentCenter;
     [self.view addSubview:legendLbl];
 
     [NSLayoutConstraint activateConstraints:@[
-        [header.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:8.0],
+        [header.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:6.0],
         [header.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12.0],
         [header.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12.0],
-        [header.heightAnchor constraintEqualToConstant:30.0],
+        [header.heightAnchor constraintEqualToConstant:28.0],
 
         [backBtn.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
         [backBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
@@ -15753,27 +16306,41 @@ static UIImage *AMAutoBeatsTabIcon(void) {
         [_clearButton.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
         [_clearButton.heightAnchor constraintEqualToConstant:26.0],
 
-        [_waveformView.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:8.0],
+        [_waveformView.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:6.0],
         [_waveformView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12.0],
         [_waveformView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12.0],
-        [_waveformView.heightAnchor constraintEqualToConstant:62.0],
+        [_waveformView.heightAnchor constraintEqualToConstant:50.0],
 
         [_spinner.centerXAnchor constraintEqualToAnchor:_waveformView.centerXAnchor],
-        [_spinner.centerYAnchor constraintEqualToAnchor:_waveformView.centerYAnchor constant:-8.0],
+        [_spinner.centerYAnchor constraintEqualToAnchor:_waveformView.centerYAnchor constant:-7.0],
         [_statusLabel.centerXAnchor constraintEqualToAnchor:_waveformView.centerXAnchor],
-        [_statusLabel.topAnchor constraintEqualToAnchor:_spinner.bottomAnchor constant:3.0],
+        [_statusLabel.topAnchor constraintEqualToAnchor:_spinner.bottomAnchor constant:2.0],
         [_statusLabel.leadingAnchor constraintEqualToAnchor:_waveformView.leadingAnchor constant:8.0],
         [_statusLabel.trailingAnchor constraintEqualToAnchor:_waveformView.trailingAnchor constant:-8.0],
 
-        [_modeControl.topAnchor constraintEqualToAnchor:_waveformView.bottomAnchor constant:8.0],
+        [methodRow.topAnchor constraintEqualToAnchor:_waveformView.bottomAnchor constant:6.0],
+        [methodRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12.0],
+        [methodRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12.0],
+        [methodRow.heightAnchor constraintEqualToConstant:26.0],
+
+        [methodLbl.leadingAnchor constraintEqualToAnchor:methodRow.leadingAnchor],
+        [methodLbl.centerYAnchor constraintEqualToAnchor:methodRow.centerYAnchor],
+        [methodLbl.widthAnchor constraintEqualToConstant:48.0],
+
+        [_methodControl.leadingAnchor constraintEqualToAnchor:methodLbl.trailingAnchor constant:8.0],
+        [_methodControl.trailingAnchor constraintEqualToAnchor:methodRow.trailingAnchor],
+        [_methodControl.topAnchor constraintEqualToAnchor:methodRow.topAnchor],
+        [_methodControl.bottomAnchor constraintEqualToAnchor:methodRow.bottomAnchor],
+
+        [_modeControl.topAnchor constraintEqualToAnchor:methodRow.bottomAnchor constant:6.0],
         [_modeControl.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12.0],
         [_modeControl.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12.0],
-        [_modeControl.heightAnchor constraintEqualToConstant:28.0],
+        [_modeControl.heightAnchor constraintEqualToConstant:26.0],
 
-        [controlsRow.topAnchor constraintEqualToAnchor:_modeControl.bottomAnchor constant:8.0],
+        [controlsRow.topAnchor constraintEqualToAnchor:_modeControl.bottomAnchor constant:6.0],
         [controlsRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12.0],
         [controlsRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12.0],
-        [controlsRow.heightAnchor constraintEqualToConstant:28.0],
+        [controlsRow.heightAnchor constraintEqualToConstant:26.0],
 
         [densLbl.leadingAnchor constraintEqualToAnchor:controlsRow.leadingAnchor],
         [densLbl.centerYAnchor constraintEqualToAnchor:controlsRow.centerYAnchor],
@@ -15800,12 +16367,25 @@ static UIImage *AMAutoBeatsTabIcon(void) {
         [offPlus.widthAnchor constraintEqualToConstant:40.0],
         [offPlus.heightAnchor constraintEqualToConstant:22.0],
 
-        [legendLbl.topAnchor constraintEqualToAnchor:controlsRow.bottomAnchor constant:5.0],
+        [legendLbl.topAnchor constraintEqualToAnchor:controlsRow.bottomAnchor constant:4.0],
         [legendLbl.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12.0],
         [legendLbl.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12.0],
     ]];
 
     [self startAudioAnalysis];
+}
+
+- (void)rebuildModeSegmentsForCurrentMethod {
+    [_modeControl removeAllSegments];
+    NSArray<NSString *> *titles = (_method == 1)
+        ? @[@"Beats 1", @"Beats 2"]
+        : @[@"1/2 Half", @"1/4 Quarter", @"1/8 Eighth", @"Hits"];
+    for (NSUInteger i = 0; i < titles.count; ++i) {
+        [_modeControl insertSegmentWithTitle:titles[i] atIndex:i animated:NO];
+    }
+    NSInteger sel = (_method == 1) ? _capcutMode : _gridMode;
+    if (sel < 0 || sel >= (NSInteger)titles.count) sel = 0;
+    _modeControl.selectedSegmentIndex = sel;
 }
 
 - (void)startAudioAnalysis {
@@ -15820,7 +16400,7 @@ static UIImage *AMAutoBeatsTabIcon(void) {
 
     [_spinner startAnimating];
     _statusLabel.hidden = NO;
-    _statusLabel.text = @"Analyzing spectral flux & tempo...";
+    _statusLabel.text = @"Analyzing spectral flux & spikes...";
     _applyButton.enabled = NO;
     _applyButton.alpha = 0.5;
 
@@ -15839,7 +16419,6 @@ static UIImage *AMAutoBeatsTabIcon(void) {
                 return;
             }
             strongSelf->_statusLabel.hidden = YES;
-            strongSelf->_bpmBadge.text = [NSString stringWithFormat:@"%.1f BPM", result.estimatedBPM];
             strongSelf->_applyButton.enabled = YES;
             strongSelf->_applyButton.alpha = 1.0;
             [strongSelf refreshFilteredPreview];
@@ -15849,7 +16428,12 @@ static UIImage *AMAutoBeatsTabIcon(void) {
 
 - (void)refreshFilteredPreview {
     if (!_analysis.ok) return;
-    _filteredBeats = AMAutoBeatsFilterCandidates(_analysis, _mode, _density, _offsetMs);
+    NSInteger activeMode = (_method == 1) ? _capcutMode : _gridMode;
+    double displayBPM = (_method == 1)
+        ? ((activeMode == 0) ? _analysis.capcutBPM1 : _analysis.capcutBPM2)
+        : _analysis.estimatedBPM;
+    _bpmBadge.text = [NSString stringWithFormat:@"%.1f BPM", displayBPM];
+    _filteredBeats = AMAutoBeatsFilterCandidates(_analysis, _method, activeMode, _density, _offsetMs);
     _countBadge.text = [NSString stringWithFormat:@"%lu beats", (unsigned long)_filteredBeats.size()];
     _densityValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(_density * 100.0f)];
     _offsetValueLabel.text = [NSString stringWithFormat:@"%@%lldms", (_offsetMs > 0 ? @"+" : @""), _offsetMs];
@@ -15859,8 +16443,18 @@ static UIImage *AMAutoBeatsTabIcon(void) {
                         clipEndMs:_analysis.clipEndMs];
 }
 
+- (void)onMethodChanged:(UISegmentedControl *)seg {
+    _method = seg.selectedSegmentIndex;
+    [self rebuildModeSegmentsForCurrentMethod];
+    [self refreshFilteredPreview];
+}
+
 - (void)onModeChanged:(UISegmentedControl *)seg {
-    _mode = seg.selectedSegmentIndex;
+    if (_method == 1) {
+        _capcutMode = seg.selectedSegmentIndex;
+    } else {
+        _gridMode = seg.selectedSegmentIndex;
+    }
     [self refreshFilteredPreview];
 }
 
@@ -23838,7 +24432,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-19";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-20";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
