@@ -72,12 +72,12 @@ struct ShaderEnv {
 
         vec2 tileL2S(vec2 v) {
             vec4 p = vec4(v, 0.0, 1.0) * acLayerToScreen;
-            return (abs(_acP.w) > 1e-4) ? (_acP.xy / _acP.w) : _acP.xy;
+            return (abs(p.w) > 1e-4) ? (p.xy / p.w) : p.xy;
         }
 
         vec2 tileS2L(vec2 v) {
             vec4 p = vec4(v, 0.0, 1.0) * acScreenToLayer;
-            return (abs(_acP.w) > 1e-4) ? (_acP.xy / _acP.w) : _acP.xy;
+            return (abs(p.w) > 1e-4) ? (p.xy / p.w) : p.xy;
         }
 
         vec2 tileTransform(vec2 coord, vec2 invScale, bool doRot, mat2 rot, float aspect, float invAspect) {
