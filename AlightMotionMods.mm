@@ -10443,7 +10443,7 @@ static void AMHandleGroupAction(id self, SEL _cmd, id sender, IMP origImp) {
                                               style:UIAlertActionStyleCancel
                                             handler:nil]];
 
-    UIViewController *presenter = [(UIViewController *)self presentedViewController] ? AMTopViewController() : (UIViewController *)self;
+    UIViewController *presenter = [(UIViewController *)self presentedViewController] ? AMTopMostViewController() : (UIViewController *)self;
     if (presenter) {
         [presenter presentViewController:alert animated:YES completion:nil];
     } else {
