@@ -10449,15 +10449,30 @@ static UIImage *AMBuildTextParentIcon(void) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+static void *AMLoadInspectorHolder(id inspectorVC, intptr_t slide) {
+    if (!inspectorVC) return NULL;
+    void *holder = AMSwiftWeakLoadHolder(inspectorVC, slide);
+    if (holder) return holder;
+    Ivar iv = class_getInstanceVariable([inspectorVC class], "holder");
+    if (!iv) return NULL;
+    void *raw = *(void **)((uint8_t *)(__bridge void *)inspectorVC + ivar_getOffset(iv));
+    if (raw && ((uintptr_t)raw > 0x100000000ULL) && (((uintptr_t)raw & 7) == 0)) {
+        AMSwiftRetain(raw, slide);
+        return raw;
+    }
+    return NULL;
+}
+
 static void AMUpdateTextParentButtonForInspector(id inspectorVC) {
     if (!inspectorVC) return;
-    Ivar pIv = class_getInstanceVariable([inspectorVC class], "parentButton");
-    if (!pIv) return;
-    UIButton *parentBtn = object_getIvar(inspectorVC, pIv);
+    UIButton *parentBtn = nil;
+    if ([inspectorVC respondsToSelector:@selector(parentButton)]) {
+        parentBtn = ((UIButton *(*)(id, SEL))objc_msgSend)(inspectorVC, @selector(parentButton));
+    }
     if (![parentBtn isKindOfClass:[UIButton class]] || !parentBtn.superview) return;
 
     intptr_t slide = AMMainBinarySlide();
-    void *holder = AMSwiftWeakLoadHolder(inspectorVC, slide);
+    void *holder = AMLoadInspectorHolder(inspectorVC, slide);
     BOOL isText = NO;
     uint64_t selId = 0;
     if (holder) {
@@ -10499,19 +10514,17 @@ static void AMUpdateTextParentButtonForInspector(id inspectorVC) {
 
     if (![container isKindOfClass:[UIStackView class]] && !CGRectIsEmpty(parentBtn.frame)) {
         CGRect pFrame = parentBtn.frame;
-        CGFloat gap = 6.0;
-        UIButton *leftAnchorBtn = parentBtn;
-        Ivar dIv = class_getInstanceVariable([inspectorVC class], "deleteButton");
-        if (dIv) {
-            UIButton *delBtn = object_getIvar(inspectorVC, dIv);
+        CGFloat gap = 8.0;
+        if ([inspectorVC respondsToSelector:@selector(deleteButton)]) {
+            UIButton *delBtn = ((UIButton *(*)(id, SEL))objc_msgSend)(inspectorVC, @selector(deleteButton));
             if ([delBtn isKindOfClass:[UIButton class]] && delBtn.superview == container && !CGRectIsEmpty(delBtn.frame)) {
-                if (CGRectGetMaxX(delBtn.frame) <= pFrame.origin.x + 2.0) {
-                    gap = MAX(4.0, pFrame.origin.x - CGRectGetMaxX(delBtn.frame));
-                    leftAnchorBtn = delBtn;
+                CGFloat rightGap = CGRectGetMinX(delBtn.frame) - CGRectGetMaxX(pFrame);
+                if (rightGap >= 2.0 && rightGap <= 32.0) {
+                    gap = rightGap;
                 }
             }
         }
-        btn.frame = CGRectMake(leftAnchorBtn.frame.origin.x - pFrame.size.width - gap,
+        btn.frame = CGRectMake(pFrame.origin.x - pFrame.size.width - gap,
                                pFrame.origin.y,
                                pFrame.size.width,
                                pFrame.size.height);
@@ -10530,7 +10543,7 @@ static void AMTriggerTextParentSyncForCurrentSelection(void) {
     UIViewController *inspector = gAMActiveEditingInspectorVC;
     if (!inspector) return;
     intptr_t slide = AMMainBinarySlide();
-    void *holder = AMSwiftWeakLoadHolder(inspector, slide);
+    void *holder = AMLoadInspectorHolder(inspector, slide);
     if (!holder) return;
     uint64_t *selIds = NULL;
     NSUInteger selCount = 0;
@@ -10547,7 +10560,7 @@ static void AMTriggerTextParentSyncForCurrentSelection(void) {
 static void AMOnTapTextParent(id self, SEL _cmd, UIButton *sender) {
     (void)_cmd;
     intptr_t slide = AMMainBinarySlide();
-    void *holder = AMSwiftWeakLoadHolder(self, slide);
+    void *holder = AMLoadInspectorHolder(self, slide);
     if (!holder) return;
 
     uint64_t selId = 0;
@@ -10761,7 +10774,7 @@ static void AMHook_layerParentingDidSelectRow(id self, SEL _cmd, UITableView *ta
                         return;
                     }
                     AMTextParentSetParent(selId, targetParentId);
-                    void *holder = AMSwiftWeakLoadHolder(textInspector, slide);
+                    void *holder = AMLoadInspectorHolder(textInspector, slide);
                     if (holder) {
                         AMSyncTextGroupFromSource(holder, targetParentId);
                         AMSwiftRelease(holder, slide);
@@ -30307,7 +30320,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-12";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-13";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
