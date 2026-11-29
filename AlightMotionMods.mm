@@ -28371,7 +28371,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
         _graphView = [[AMTimeRemapGraphView alloc] initWithFrame:CGRectZero];
         _graphView.translatesAutoresizingMaskIntoConstraints = NO;
 
-        __weak typeof(self) weakSelf = self;
+        __weak AMTimeRemapPanelController *weakSelf = self;
         _graphView.onCurveChanged = ^(BOOL finished) {
             [weakSelf commitCurrentEntryAndRedraw:finished];
         };
@@ -28438,7 +28438,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
 
 - (void)startTimerIfNeeded {
     if (_playheadTimer) return;
-    __weak typeof(self) weakSelf = self;
+    __weak AMTimeRemapPanelController *weakSelf = self;
     _playheadTimer = [NSTimer scheduledTimerWithTimeInterval:0.06
                                                      repeats:YES
                                                        block:^(NSTimer * _Nonnull timer) {
@@ -28679,7 +28679,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Time Remap Curve"
                                                                    message:@"After Effects Value Graph presets (fixed layer length)"
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;
+    __weak AMTimeRemapPanelController *weakSelf = self;
     [sheet addAction:[UIAlertAction actionWithTitle:@"Smooth Ramp (S-Curve / Easy Ease)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         (void)a;
         [weakSelf applyBezierPresetOutX:0.70 outY:0.0 inX:0.30 inY:1.0];
@@ -28694,7 +28694,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Freeze Mid (Hold Frame)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         (void)a;
-        __strong typeof(weakSelf) s = weakSelf;
+        AMTimeRemapPanelController *s = weakSelf;
         if (!s || !s.currentEntry) return;
         double dur = fmax(0.05, s.currentEntry.srcDurSec);
         double mid = dur * 0.5;
@@ -28710,7 +28710,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Reverse Playback" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         (void)a;
-        __strong typeof(weakSelf) s = weakSelf;
+        AMTimeRemapPanelController *s = weakSelf;
         if (!s || !s.currentEntry) return;
         double dur = fmax(0.05, s.currentEntry.srcDurSec);
         s.currentEntry.keyframes = [NSMutableArray arrayWithObjects:
@@ -28723,7 +28723,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Linear (Reset)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         (void)a;
-        __strong typeof(weakSelf) s = weakSelf;
+        AMTimeRemapPanelController *s = weakSelf;
         if (!s || !s.currentEntry) return;
         double layerDur = fmax(0.05, (double)(s.currentEntry.endTimeMs - s.currentEntry.startTimeMs) / 1000.0);
         double endSrc = fmin(layerDur, fmax(0.05, s.currentEntry.srcDurSec));
