@@ -28503,7 +28503,10 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 @interface AMTimeRemapPanelController : NSObject
 @property (nonatomic, weak) UIViewController *speedVC;
 @property (nonatomic, weak) UIView *hostDockView;
-@property (nonatomic, strong) UISegmentedControl *modeSegment;
+@property (nonatomic, strong) UIView *modeBar;
+@property (nonatomic, strong) UIButton *speedTabButton;
+@property (nonatomic, strong) UIButton *remapTabButton;
+@property (nonatomic, assign) NSInteger selectedMode;
 @property (nonatomic, strong) UIView *remapContainer;
 @property (nonatomic, strong) UIButton *backButton;
 @property (nonatomic, strong) UIButton *enableButton;
@@ -28587,22 +28590,42 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _modeSegment = [[UISegmentedControl alloc] initWithItems:@[@"Speed", @"Time Remap"]];
-        _modeSegment.translatesAutoresizingMaskIntoConstraints = NO;
-        _modeSegment.selectedSegmentIndex = 0;
-        _modeSegment.backgroundColor = AMInputSurfaceColor();
-        if (@available(iOS 13.0, *)) {
-            _modeSegment.selectedSegmentTintColor = AMAccentGreenColor();
-        }
-        [_modeSegment setTitleTextAttributes:@{
-            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.82 alpha:1.0],
-            NSFontAttributeName: AMThemeFont(11.0, UIFontWeightMedium)
-        } forState:UIControlStateNormal];
-        [_modeSegment setTitleTextAttributes:@{
-            NSForegroundColorAttributeName: [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0],
-            NSFontAttributeName: AMThemeFont(11.0, UIFontWeightBold)
-        } forState:UIControlStateSelected];
-        [_modeSegment addTarget:self action:@selector(onModeChanged:) forControlEvents:UIControlEventValueChanged];
+        _selectedMode = 0;
+        _modeBar = [[UIView alloc] init];
+        _modeBar.translatesAutoresizingMaskIntoConstraints = NO;
+        _modeBar.backgroundColor = AMBgColor();
+        _modeBar.layer.cornerRadius = 7.0;
+        _modeBar.layer.borderWidth = 0.75;
+        _modeBar.layer.borderColor = AMBorderColor().CGColor;
+        _modeBar.clipsToBounds = YES;
+
+        _speedTabButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _speedTabButton.translatesAutoresizingMaskIntoConstraints = NO;
+        _speedTabButton.layer.cornerRadius = 5.5;
+        _speedTabButton.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+        [_speedTabButton setTitle:@"Speed" forState:UIControlStateNormal];
+        [_speedTabButton addTarget:self action:@selector(onSpeedTabTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+        _remapTabButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _remapTabButton.translatesAutoresizingMaskIntoConstraints = NO;
+        _remapTabButton.layer.cornerRadius = 5.5;
+        _remapTabButton.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+        [_remapTabButton setTitle:@"Time Remap" forState:UIControlStateNormal];
+        [_remapTabButton addTarget:self action:@selector(onRemapTabTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+        [_modeBar addSubview:_speedTabButton];
+        [_modeBar addSubview:_remapTabButton];
+        [NSLayoutConstraint activateConstraints:@[
+            [_speedTabButton.leadingAnchor constraintEqualToAnchor:_modeBar.leadingAnchor constant:2.0],
+            [_speedTabButton.topAnchor constraintEqualToAnchor:_modeBar.topAnchor constant:2.0],
+            [_speedTabButton.bottomAnchor constraintEqualToAnchor:_modeBar.bottomAnchor constant:-2.0],
+
+            [_remapTabButton.leadingAnchor constraintEqualToAnchor:_speedTabButton.trailingAnchor constant:2.0],
+            [_remapTabButton.trailingAnchor constraintEqualToAnchor:_modeBar.trailingAnchor constant:-2.0],
+            [_remapTabButton.topAnchor constraintEqualToAnchor:_modeBar.topAnchor constant:2.0],
+            [_remapTabButton.bottomAnchor constraintEqualToAnchor:_modeBar.bottomAnchor constant:-2.0],
+            [_remapTabButton.widthAnchor constraintEqualToAnchor:_speedTabButton.widthAnchor multiplier:1.25]
+        ]];
 
         _remapContainer = [[UIView alloc] init];
         _remapContainer.translatesAutoresizingMaskIntoConstraints = NO;
@@ -28821,32 +28844,24 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
     UIView *dockView = (panelVC && panelVC.view) ? panelVC.view : vc.view;
     self.hostDockView = dockView;
 
-    if (_modeSegment.superview != dockView) {
-        [_modeSegment removeFromSuperview];
+    if (_modeBar.superview != dockView) {
+        [_modeBar removeFromSuperview];
         [_remapContainer removeFromSuperview];
 
-        UIView *cueView = nil;
-        @try {
-            if (panelVC && [panelVC respondsToSelector:@selector(cueView)]) {
-                id cv = [panelVC valueForKey:@"cueView"];
-                if ([cv isKindOfClass:[UIView class]]) cueView = (UIView *)cv;
-            }
-        } @catch (__unused NSException *ex) {}
-
-        [dockView addSubview:_modeSegment];
+        [dockView addSubview:_modeBar];
         [dockView addSubview:_remapContainer];
 
         NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray array];
-        if (cueView && cueView.superview == dockView) {
-            // Place cleanly in the empty top header bar aligned with the speedometer icon
-            [c addObject:[_modeSegment.centerYAnchor constraintEqualToAnchor:cueView.centerYAnchor]];
+        if (dockView != vc.view && [vc.view isDescendantOfView:dockView]) {
+            // Sit cleanly centered inside the ~38pt header bar directly above EditSpeedVC.view
+            [c addObject:[_modeBar.bottomAnchor constraintEqualToAnchor:vc.view.topAnchor constant:-7.0]];
         } else {
-            [c addObject:[_modeSegment.topAnchor constraintEqualToAnchor:dockView.topAnchor constant:8.0]];
+            [c addObject:[_modeBar.topAnchor constraintEqualToAnchor:dockView.topAnchor constant:6.0]];
         }
         [c addObjectsFromArray:@[
-            [_modeSegment.centerXAnchor constraintEqualToAnchor:dockView.centerXAnchor],
-            [_modeSegment.widthAnchor constraintEqualToConstant:192.0],
-            [_modeSegment.heightAnchor constraintEqualToConstant:26.0],
+            [_modeBar.centerXAnchor constraintEqualToAnchor:dockView.centerXAnchor],
+            [_modeBar.widthAnchor constraintEqualToConstant:178.0],
+            [_modeBar.heightAnchor constraintEqualToConstant:24.0],
 
             [_remapContainer.topAnchor constraintEqualToAnchor:dockView.topAnchor],
             [_remapContainer.leadingAnchor constraintEqualToAnchor:dockView.leadingAnchor],
@@ -28857,11 +28872,26 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
     }
 }
 
+- (void)updateModeBarVisualState {
+    BOOL speedSel = (_selectedMode == 0);
+    UIColor *darkText = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0];
+    UIColor *lightText = [UIColor colorWithWhite:0.82 alpha:1.0];
+
+    _speedTabButton.backgroundColor = speedSel ? AMAccentGreenColor() : [UIColor clearColor];
+    [_speedTabButton setTitleColor:(speedSel ? darkText : lightText) forState:UIControlStateNormal];
+    _speedTabButton.titleLabel.font = AMThemeFont(11.0, speedSel ? UIFontWeightBold : UIFontWeightMedium);
+
+    _remapTabButton.backgroundColor = !speedSel ? AMAccentGreenColor() : [UIColor clearColor];
+    [_remapTabButton setTitleColor:(!speedSel ? darkText : lightText) forState:UIControlStateNormal];
+    _remapTabButton.titleLabel.font = AMThemeFont(11.0, !speedSel ? UIFontWeightBold : UIFontWeightMedium);
+}
+
 - (void)applyModeVisibility {
     UIViewController *vc = self.speedVC;
     if (!vc) return;
 
-    BOOL showRemap = (_eligible && _modeSegment.selectedSegmentIndex == 1);
+    [self updateModeBarVisualState];
+    BOOL showRemap = (_eligible && _selectedMode == 1);
     _remapContainer.hidden = !showRemap;
     if (_remapContainer.superview && showRemap) {
         [_remapContainer.superview bringSubviewToFront:_remapContainer];
@@ -28883,13 +28913,13 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
         [_enableButton setTitleColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
         _enableButton.backgroundColor = AMAccentGreenColor();
         _enableButton.layer.borderColor = AMAccentGreenColor().CGColor;
-        [_modeSegment setTitle:@"● Time Remap" forSegmentAtIndex:1];
+        [_remapTabButton setTitle:@"● Time Remap" forState:UIControlStateNormal];
     } else {
         [_enableButton setTitle:@"○ OFF" forState:UIControlStateNormal];
         [_enableButton setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
         _enableButton.backgroundColor = AMInputSurfaceColor();
         _enableButton.layer.borderColor = AMBorderColor().CGColor;
-        [_modeSegment setTitle:@"Time Remap" forSegmentAtIndex:1];
+        [_remapTabButton setTitle:@"Time Remap" forState:UIControlStateNormal];
     }
     _prevKfButton.enabled = on;
     _kfToggleButton.enabled = on;
@@ -28946,14 +28976,21 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
     AMRequestCoalescedPreviewRedraw();
 }
 
-- (void)onModeChanged:(UISegmentedControl *)sender {
+- (void)onSpeedTabTapped:(UIButton *)sender {
     (void)sender;
+    _selectedMode = 0;
+    [self applyModeVisibility];
+}
+
+- (void)onRemapTabTapped:(UIButton *)sender {
+    (void)sender;
+    _selectedMode = 1;
     [self applyModeVisibility];
 }
 
 - (void)onBackTapped:(UIButton *)sender {
     (void)sender;
-    _modeSegment.selectedSegmentIndex = 0;
+    _selectedMode = 0;
     [self applyModeVisibility];
 }
 
@@ -29147,14 +29184,14 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
     self.eligible = eligible;
 
     if (!eligible) {
-        _modeSegment.hidden = YES;
+        _modeBar.hidden = YES;
         _remapContainer.hidden = YES;
         self.currentEntry = nil;
         [self stopTimer];
         return;
     }
 
-    _modeSegment.hidden = NO;
+    _modeBar.hidden = NO;
     AMTimeRemapEntry *saved = [[AMTimeRemapStore shared] entryForElementId:info.elementId];
     if (saved) {
         saved.isGroup = info.isGroup;
@@ -29547,7 +29584,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-8";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-9";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
