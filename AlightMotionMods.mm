@@ -22761,9 +22761,21 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
     return nil;
 }
 
+static volatile int gAMBgExportActive = 0;
+static volatile int gAMBgExportGpuGatePaused = 0;
+static void AMBackgroundExportWaitForGPU(void);
+static void AMBackgroundExportNoteCommandBufferNotPermitted(void);
+
 static IMP gOrigMTLCmdBufCommit = NULL;
 static void AMHook_mtlCmdBufCommit(id self, SEL _cmd) {
+    // Pause background export worker before submitting Metal work when iOS forbids background GPU
+    if (__builtin_expect(__atomic_load_n(&gAMBgExportGpuGatePaused, __ATOMIC_RELAXED), 0)) {
+        if (![NSThread isMainThread]) {
+            AMBackgroundExportWaitForGPU();
+        }
+    }
     BOOL capOn = (gAMPerfInFlightSem != nil && AMPerfFlagEnabled(@"inFlightCap", NO));
+    BOOL watchBgExport = (__atomic_load_n(&gAMBgExportActive, __ATOMIC_RELAXED) != 0 && ![NSThread isMainThread]);
     BOOL acquired = NO;
     if (capOn) {
         // Bounded 150ms wait prevents any deadlock or 0x8badf00d watchdog
@@ -22771,7 +22783,11 @@ static void AMHook_mtlCmdBufCommit(id self, SEL _cmd) {
         acquired = (res == 0);
         if (acquired) {
             @try {
-                [(id<MTLCommandBuffer>)self addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+                [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                    if (watchBgExport && cb.status == MTLCommandBufferStatusError &&
+                        cb.error && cb.error.code == MTLCommandBufferErrorNotPermitted) {
+                        AMBackgroundExportNoteCommandBufferNotPermitted();
+                    }
                     dispatch_semaphore_signal(gAMPerfInFlightSem);
                 }];
             } @catch (__unused NSException *ex) {
@@ -22779,6 +22795,15 @@ static void AMHook_mtlCmdBufCommit(id self, SEL _cmd) {
                 acquired = NO;
             }
         }
+    } else if (watchBgExport) {
+        @try {
+            [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                if (cb.status == MTLCommandBufferStatusError &&
+                    cb.error && cb.error.code == MTLCommandBufferErrorNotPermitted) {
+                    AMBackgroundExportNoteCommandBufferNotPermitted();
+                }
+            }];
+        } @catch (__unused NSException *ex) {}
     }
     if (gOrigMTLCmdBufCommit) {
         ((void (*)(id, SEL))gOrigMTLCmdBufCommit)(self, _cmd);
@@ -23233,6 +23258,8 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
 - (void)exportDidComplete;
 - (void)exportDidCancel;
 - (BOOL)isExporting;
+- (void)waitForForegroundGPU;
+- (void)noteCommandBufferNotPermitted;
 @end
 
 @implementation AMBackgroundExportManager {
@@ -23241,6 +23268,11 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     BOOL _didRegisterBG;
     BOOL _bridgeLoaded;
     BOOL _hasContinuedTask;
+    BOOL _bgGpuSupported;
+    BOOL _bgGpuDenied;
+    BOOL _gpuGatePaused;
+    BOOL _sentBgPauseNotif;
+    NSCondition *_gpuGateCond;
     __weak UIViewController *_activeExportVC;
     NSString *_projectTitle;
     double _lastProgress;
@@ -23267,6 +23299,11 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     if (self) {
         _bgTaskId = UIBackgroundTaskInvalid;
         _projectTitle = @"Alight Motion Project";
+        _gpuGateCond = [[NSCondition alloc] init];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleWillResignActive:)
+                                                     name:UIApplicationWillResignActiveNotification
+                                                   object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(handleDidEnterBackground:)
                                                      name:UIApplicationDidEnterBackgroundNotification
@@ -23275,12 +23312,50 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
                                                  selector:@selector(handleWillEnterForeground:)
                                                      name:UIApplicationWillEnterForegroundNotification
                                                    object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleDidBecomeActive:)
+                                                     name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
     }
     return self;
 }
 
 - (BOOL)isExporting {
     return _exporting;
+}
+
+- (BOOL)isBackgroundGPUPermitted {
+    return (_hasContinuedTask && _bgGpuSupported && !_bgGpuDenied);
+}
+
+- (void)setGpuGatePaused:(BOOL)paused {
+    [_gpuGateCond lock];
+    _gpuGatePaused = paused;
+    __atomic_store_n(&gAMBgExportGpuGatePaused, paused ? 1 : 0, __ATOMIC_RELEASE);
+    if (!paused) {
+        [_gpuGateCond broadcast];
+    }
+    [_gpuGateCond unlock];
+}
+
+- (void)waitForForegroundGPU {
+    if ([NSThread isMainThread]) return;
+    [_gpuGateCond lock];
+    while (_gpuGatePaused) {
+        [_gpuGateCond wait];
+    }
+    [_gpuGateCond unlock];
+}
+
+- (void)noteCommandBufferNotPermitted {
+    if (!_exporting) return;
+    _bgGpuDenied = YES;
+    [self setGpuGatePaused:YES];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_exporting) return;
+        [self updateWarningLabelOnVC:self->_activeExportVC];
+        [self bridgeUpdateProgress:self->_lastProgress etaSeconds:-1 status:@"Paused — Return to App"];
+    });
 }
 
 - (id)liveActivityBridge {
@@ -23374,6 +23449,10 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
             }
             strongSelf->_continuedTask = task;
             strongSelf->_hasContinuedTask = YES;
+            if ([strongSelf isBackgroundGPUPermitted] && strongSelf->_gpuGatePaused) {
+                [strongSelf setGpuGatePaused:NO];
+            }
+            [strongSelf updateWarningLabelOnVC:strongSelf->_activeExportVC];
             SEL progressSel = NSSelectorFromString(@"progress");
             if ([task respondsToSelector:progressSel]) {
                 NSProgress *prog = ((id (*)(id, SEL))objc_msgSend)(task, progressSel);
@@ -23384,15 +23463,19 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
             }
             task.expirationHandler = ^{
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    BGTask *t = strongSelf->_continuedTask;
+                    strongSelf->_continuedTask = nil;
+                    strongSelf->_hasContinuedTask = NO;
                     if (strongSelf->_exporting && !strongSelf->_didComplete) {
+                        if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+                            [strongSelf setGpuGatePaused:YES];
+                        }
+                        [strongSelf updateWarningLabelOnVC:strongSelf->_activeExportVC];
                         [strongSelf bridgeUpdateProgress:strongSelf->_lastProgress etaSeconds:-1 status:@"Paused — Return to App"];
                         [strongSelf sendLocalNotificationTitle:@"Export Paused"
                                                           body:[NSString stringWithFormat:@"%@ paused by iOS. Tap to return to Alight Motion and finish.", strongSelf->_projectTitle]
                                                     identifier:@"am.export.paused"];
                     }
-                    BGTask *t = strongSelf->_continuedTask;
-                    strongSelf->_continuedTask = nil;
-                    strongSelf->_hasContinuedTask = NO;
                     [t setTaskCompletedWithSuccess:strongSelf->_didComplete];
                 });
             };
@@ -23401,6 +23484,7 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
 }
 
 - (void)submitContinuedProcessingTaskIfSupported {
+    _bgGpuSupported = NO;
     if (@available(iOS 13.0, *)) {
         Class reqCls = NSClassFromString(@"BGContinuedProcessingTaskRequest");
         if (!reqCls) return;
@@ -23426,19 +23510,23 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
             ((void (*)(id, SEL, NSInteger))objc_msgSend)(req, setStrategySel, 0);
         }
 
-        // Request GPU resource if device supports it (BGContinuedProcessingTaskRequestResourcesGPU = 1 << 0)
+        // Request GPU resource if device + entitlements support it (BGContinuedProcessingTaskRequestResourcesGPU = 1 << 0)
+        BOOL requestedGpu = NO;
         SEL supResSel = NSSelectorFromString(@"supportedResources");
         SEL setReqResSel = NSSelectorFromString(@"setRequiredResources:");
         if ([BGTaskScheduler respondsToSelector:supResSel] && [req respondsToSelector:setReqResSel]) {
             NSUInteger supported = ((NSUInteger (*)(id, SEL))objc_msgSend)([BGTaskScheduler class], supResSel);
             if ((supported & 1UL) != 0) {
                 ((void (*)(id, SEL, NSUInteger))objc_msgSend)(req, setReqResSel, 1UL);
+                requestedGpu = YES;
             }
         }
 
         NSError *err = nil;
-        [[BGTaskScheduler sharedScheduler] submitTaskRequest:(BGTaskRequest *)req error:&err];
-        if (err) {
+        BOOL submitted = [[BGTaskScheduler sharedScheduler] submitTaskRequest:(BGTaskRequest *)req error:&err];
+        if (submitted && !err && requestedGpu) {
+            _bgGpuSupported = YES;
+        } else if (err) {
             NSLog(@"[AMBackgroundExport] BGContinuedProcessingTask submit error: %@", err.localizedDescription);
         }
     }
@@ -23450,13 +23538,9 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     _bgTaskId = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"AMBackgroundExport" expirationHandler:^{
         __strong AMBackgroundExportManager *strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (strongSelf->_exporting && !strongSelf->_didComplete && !strongSelf->_hasContinuedTask) {
+        if (strongSelf->_exporting && !strongSelf->_didComplete && ![strongSelf isBackgroundGPUPermitted]) {
+            [strongSelf setGpuGatePaused:YES];
             [strongSelf bridgeUpdateProgress:strongSelf->_lastProgress etaSeconds:-1 status:@"Paused — Return to App"];
-            [strongSelf sendLocalNotificationTitle:@"Export Needs Foreground"
-                                              body:[NSString stringWithFormat:@"Return to Alight Motion to finish exporting %@ (%d%%).",
-                                                    strongSelf->_projectTitle,
-                                                    (int)llround(strongSelf->_lastProgress * 100.0)]
-                                        identifier:@"am.export.return"];
         }
         if (strongSelf->_bgTaskId != UIBackgroundTaskInvalid) {
             UIBackgroundTaskIdentifier tid = strongSelf->_bgTaskId;
@@ -23474,17 +23558,52 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     }
 }
 
+- (void)handleWillResignActive:(NSNotification *)note {
+    (void)note;
+    if (!_exporting) return;
+    if (![self isBackgroundGPUPermitted]) {
+        [self setGpuGatePaused:YES];
+        [self bridgeUpdateProgress:_lastProgress etaSeconds:-1 status:@"Paused — Return to App"];
+    }
+}
+
 - (void)handleDidEnterBackground:(NSNotification *)note {
     (void)note;
     if (!_exporting) return;
-    [self beginLegacyBackgroundTask];
-    NSString *status = _hasContinuedTask ? @"Exporting in Background" : @"Finalizing in Background";
-    [self bridgeUpdateProgress:_lastProgress etaSeconds:-1 status:status];
+    if ([self isBackgroundGPUPermitted]) {
+        [self beginLegacyBackgroundTask];
+        [self bridgeUpdateProgress:_lastProgress etaSeconds:-1 status:@"Exporting in Background"];
+    } else {
+        [self setGpuGatePaused:YES];
+        [self beginLegacyBackgroundTask];
+        [self bridgeUpdateProgress:_lastProgress etaSeconds:-1 status:@"Paused — Return to App"];
+        if (!_sentBgPauseNotif) {
+            _sentBgPauseNotif = YES;
+            [self sendLocalNotificationTitle:@"Export Paused"
+                                        body:[NSString stringWithFormat:@"Return to Alight Motion to resume rendering %@ cleanly (%d%%).",
+                                              _projectTitle,
+                                              (int)llround(_lastProgress * 100.0)]
+                                  identifier:@"am.export.return"];
+        }
+    }
 }
 
 - (void)handleWillEnterForeground:(NSNotification *)note {
     (void)note;
     if (!_exporting) return;
+    [self bridgeUpdateProgress:_lastProgress etaSeconds:-1 status:@"Resuming..."];
+}
+
+- (void)handleDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    _sentBgPauseNotif = NO;
+    if (_gpuGatePaused) {
+        _lastSampleTime = CACurrentMediaTime();
+        _lastSampleProgress = _lastProgress;
+        [self setGpuGatePaused:NO];
+    }
+    if (!_exporting) return;
+    [self updateWarningLabelOnVC:_activeExportVC];
     [self bridgeUpdateProgress:_lastProgress etaSeconds:-1 status:@"Exporting"];
 }
 
@@ -23539,10 +23658,9 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     if ([vc respondsToSelector:warnSel]) {
         id lbl = ((id (*)(id, SEL))objc_msgSend)(vc, warnSel);
         if ([lbl isKindOfClass:[UILabel class]]) {
-            BOOL hasIOS26BG = (NSClassFromString(@"BGContinuedProcessingTaskRequest") != nil);
-            ((UILabel *)lbl).text = hasIOS26BG
+            ((UILabel *)lbl).text = [self isBackgroundGPUPermitted]
                 ? @"Background export enabled — you can switch apps."
-                : @"Live Activity active — background grace window enabled.";
+                : @"Keep app open to render — auto-pauses cleanly if you switch apps.";
         }
     }
 }
@@ -23551,6 +23669,9 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     _activeExportVC = exportVC;
     _exporting = YES;
     _didComplete = NO;
+    _bgGpuSupported = NO;
+    _bgGpuDenied = NO;
+    _sentBgPauseNotif = NO;
     _lastProgress = 0.0;
     _emaRatePerSec = 0.0;
     _startTime = CACurrentMediaTime();
@@ -23558,11 +23679,15 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     _lastSampleProgress = 0.0;
     _projectTitle = [self readProjectTitleFromVC:exportVC];
 
+    __atomic_store_n(&gAMBgExportActive, 1, __ATOMIC_RELEASE);
+    BOOL isActive = ([UIApplication sharedApplication].applicationState == UIApplicationStateActive);
+    [self setGpuGatePaused:!isActive];
+
     [UIApplication sharedApplication].idleTimerDisabled = YES;
     [self requestNotificationPermissionIfNeeded];
-    [self updateWarningLabelOnVC:exportVC];
     [self beginLegacyBackgroundTask];
     [self submitContinuedProcessingTaskIfSupported];
+    [self updateWarningLabelOnVC:exportVC];
     [self bridgeStartWithTitle:_projectTitle];
 
     [_pollTimer invalidate];
@@ -23596,6 +23721,14 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     if (p > 1.0) p = 1.0;
 
     CFTimeInterval now = CACurrentMediaTime();
+    if (_gpuGatePaused) {
+        _lastSampleTime = now;
+        _lastSampleProgress = p;
+        _lastProgress = p;
+        [self bridgeUpdateProgress:p etaSeconds:-1 status:@"Paused — Return to App"];
+        return;
+    }
+
     double dt = now - _lastSampleTime;
     double dp = p - _lastSampleProgress;
     if (dp > 0.001 && dt > 0.1) {
@@ -23652,6 +23785,9 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
     _didComplete = success;
     _activeExportVC = nil;
 
+    __atomic_store_n(&gAMBgExportActive, 0, __ATOMIC_RELEASE);
+    [self setGpuGatePaused:NO];
+
     [_pollTimer invalidate];
     _pollTimer = nil;
     [UIApplication sharedApplication].idleTimerDisabled = NO;
@@ -23683,6 +23819,14 @@ static IMP gOrigExportPreviewVCViewWillAppear = NULL;
 }
 
 @end
+
+static void AMBackgroundExportWaitForGPU(void) {
+    [[AMBackgroundExportManager shared] waitForForegroundGPU];
+}
+
+static void AMBackgroundExportNoteCommandBufferNotPermitted(void) {
+    [[AMBackgroundExportManager shared] noteCommandBufferNotPermitted];
+}
 
 static void AMHook_exportVCViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (gOrigExportVCViewDidAppear) {
@@ -24187,6 +24331,11 @@ static void AMHook_avWriterFinishWriting(id self, SEL _cmd, void (^handler)(void
 
 static IMP gOrigAVWriterInputAppendSampleBuffer = NULL;
 static BOOL AMHook_avWriterInputAppendSampleBuffer(id self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
+    if (__builtin_expect(__atomic_load_n(&gAMBgExportGpuGatePaused, __ATOMIC_RELAXED), 0)) {
+        if (![NSThread isMainThread]) {
+            AMBackgroundExportWaitForGPU();
+        }
+    }
     if (sampleBuffer && [self isKindOfClass:[AVAssetWriterInput class]]) {
         AVAssetWriterInput *inp = (AVAssetWriterInput *)self;
         AVMediaType mt = inp.mediaType;
@@ -25096,7 +25245,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-12";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-13";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
