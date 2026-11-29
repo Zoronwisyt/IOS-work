@@ -21796,6 +21796,7 @@ static NSString *const kAMMPServerURLKey = @"AMMP.serverURL";
 static NSString *const kAMMPRoomCodeKey = @"AMMP.roomCode";
 static NSString *const kAMMPDisplayNameKey = @"AMMP.displayName";
 static NSString *const kAMMPAuthTokenKey = @"AMMP.authToken";
+static NSString *const kAMMPSyncIntervalMsKey = @"AMMP.syncIntervalMs";
 
 static NSString *AMMPHexSHA256OfData(NSData *data) {
     if (!data) return @"";
@@ -21976,11 +21977,16 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 @property (nonatomic, copy, nullable) NSString *activeProjectTitle;
 @property (nonatomic, assign) BOOL isPushing;
 @property (nonatomic, assign) BOOL isPulling;
+@property (nonatomic, assign) BOOL isSyncingMedia;
+@property (nonatomic, copy, nullable) NSString *hostPeerId;
+@property (nonatomic, assign) NSInteger syncIntervalMs;
 + (instancetype)shared;
+- (BOOL)isHost;
 - (BOOL)isInsideEditor;
 - (void)noteEnteredEditorControlBar:(UIViewController *)controlBarVC;
 - (void)connect;
 - (void)disconnect;
+- (void)setSyncIntervalMs:(NSInteger)ms broadcast:(BOOL)broadcast;
 - (void)acquireLockForLayer:(uint64_t)layerId;
 - (void)releaseMyLock;
 - (void)jumpToPlayheadSeconds:(double)sec;
@@ -21990,6 +21996,8 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 - (void)pullLatestRevisionFromVC:(UIViewController * _Nullable)fromVC
                         progress:(void (^ _Nullable)(NSString *status))progress
                       completion:(void (^)(BOOL ok, NSString *message))completion;
+- (void)syncProjectMediaWithProgress:(void (^ _Nullable)(NSString *status))progress
+                          completion:(void (^)(BOOL ok, NSString *message))completion;
 @end
 
 @implementation AMMultiplayerClient
@@ -22016,8 +22024,28 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         _peers = [NSMutableArray array];
         _locks = [NSMutableDictionary dictionary];
         _lastSentPlayhead = -1.0;
+        NSInteger savedMs = [ud integerForKey:kAMMPSyncIntervalMsKey];
+        _syncIntervalMs = (savedMs >= 50 && savedMs <= 2000) ? savedMs : 1000;
     }
     return self;
+}
+
+- (BOOL)isHost {
+    if (!self.isConnected || self.hostPeerId.length == 0 || self.peerId.length == 0) return YES;
+    return [self.hostPeerId isEqualToString:self.peerId];
+}
+
+- (void)setSyncIntervalMs:(NSInteger)ms broadcast:(BOOL)broadcast {
+    NSInteger clamped = MAX(50, MIN(2000, ms));
+    self.syncIntervalMs = clamped;
+    [[NSUserDefaults standardUserDefaults] setInteger:clamped forKey:kAMMPSyncIntervalMsKey];
+    if (self.isConnected) {
+        [self startTimers];
+        if (broadcast) {
+            [self sendJSON:@{@"type": @"set_sync_delay", @"syncIntervalMs": @(clamped)}];
+        }
+    }
+    [self postStateChanged];
 }
 
 - (void)saveConfig {
@@ -22129,7 +22157,8 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
     [self.presenceTimer invalidate];
     [self.pingTimer invalidate];
     __weak AMMultiplayerClient *weakSelf = self;
-    self.presenceTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer * _Nonnull t) {
+    NSTimeInterval interval = MAX(0.05, MIN(2.0, (double)self.syncIntervalMs / 1000.0));
+    self.presenceTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES block:^(NSTimer * _Nonnull t) {
         (void)t;
         AMMultiplayerClient *s = weakSelf;
         if (!s || !s.isConnected) return;
@@ -22142,7 +22171,8 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
                 if (isfinite(v) && v >= 0.0) sec = v;
             }
         }
-        BOOL moved = (fabs(sec - s.lastSentPlayhead) >= 0.05) || (s.localSelectedLayerId != s.lastSentLayerId);
+        double threshold = (s.syncIntervalMs <= 150) ? 0.02 : 0.05;
+        BOOL moved = (fabs(sec - s.lastSentPlayhead) >= threshold) || (s.localSelectedLayerId != s.lastSentLayerId);
         if (moved) {
             s.lastSentPlayhead = sec;
             s.lastSentLayerId = s.localSelectedLayerId;
@@ -22215,10 +22245,34 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         self.peers = [peers mutableCopy];
         NSDictionary *locks = [msg[@"locks"] isKindOfClass:[NSDictionary class]] ? msg[@"locks"] : @{};
         self.locks = [locks mutableCopy];
+        if ([msg[@"hostPeerId"] isKindOfClass:[NSString class]]) {
+            self.hostPeerId = msg[@"hostPeerId"];
+        }
+        if ([msg[@"syncIntervalMs"] isKindOfClass:[NSNumber class]]) {
+            NSInteger ms = [msg[@"syncIntervalMs"] integerValue];
+            if (ms >= 50 && ms <= 2000 && ms != self.syncIntervalMs) {
+                self.syncIntervalMs = ms;
+                if (self.isConnected) [self startTimers];
+            }
+        }
         if ([msg[@"latestRevision"] isKindOfClass:[NSDictionary class]]) {
             self.latestRevision = msg[@"latestRevision"];
             NSInteger rev = [self.latestRevision[@"rev"] integerValue];
             if (rev > self.lastPulledRev) self.hasPendingUpdate = YES;
+        }
+        [self postStateChanged];
+    } else if ([type isEqualToString:@"sync_delay_updated"]) {
+        if ([msg[@"hostPeerId"] isKindOfClass:[NSString class]]) {
+            self.hostPeerId = msg[@"hostPeerId"];
+        }
+        if ([msg[@"syncIntervalMs"] isKindOfClass:[NSNumber class]]) {
+            NSInteger ms = [msg[@"syncIntervalMs"] integerValue];
+            if (ms >= 50 && ms <= 2000) {
+                self.syncIntervalMs = ms;
+                if (self.isConnected) [self startTimers];
+                NSString *label = (ms <= 150) ? @"Instant (~80ms)" : [NSString stringWithFormat:@"%.1fs Delay", (double)ms / 1000.0];
+                AMMPShowToast([NSString stringWithFormat:@"Sync speed: %@", label], AMAccentGreenColor());
+            }
         }
         [self postStateChanged];
     } else if ([type isEqualToString:@"peer_joined"]) {
@@ -22231,6 +22285,9 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         }
     } else if ([type isEqualToString:@"peer_left"]) {
         NSString *pid = [msg[@"peerId"] isKindOfClass:[NSString class]] ? msg[@"peerId"] : @"";
+        if ([msg[@"hostPeerId"] isKindOfClass:[NSString class]]) {
+            self.hostPeerId = msg[@"hostPeerId"];
+        }
         for (NSInteger i = (NSInteger)self.peers.count - 1; i >= 0; --i) {
             if ([self.peers[(NSUInteger)i][@"peerId"] isEqualToString:pid]) {
                 [self.peers removeObjectAtIndex:(NSUInteger)i];
@@ -22666,6 +22723,105 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
     });
 }
 
+- (void)syncProjectMediaWithProgress:(void (^ _Nullable)(NSString *status))progress
+                          completion:(void (^)(BOOL ok, NSString *message))completion {
+    NSString *base = [self normalizedHTTPBaseURL];
+    if (base.length == 0 || self.roomCode.length == 0) {
+        completion(NO, @"Set Server URL and Room Code first.");
+        return;
+    }
+    if (self.isSyncingMedia) {
+        completion(NO, @"Media sync already in progress...");
+        return;
+    }
+    self.isSyncingMedia = YES;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto finish = ^(BOOL ok, NSString *msg) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.isSyncingMedia = NO;
+                completion(ok, msg);
+            });
+        };
+        auto report = ^(NSString *s) {
+            if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(s); });
+        };
+        report(@"Fetching project media list...");
+        NSString *revPath = [NSString stringWithFormat:@"/api/rooms/%@/revision/latest", self.roomCode];
+        NSMutableURLRequest *getReq = [self apiRequestForPath:revPath method:@"GET"];
+        NSInteger code = 0; NSError *err = nil;
+        NSData *data = [self syncHTTPRequest:getReq statusCode:&code error:&err];
+        if (err || code != 200 || !data) {
+            finish(NO, code == 404 ? @"No hosted project media in this room yet." :
+                   [NSString stringWithFormat:@"Media fetch failed (HTTP %ld)", (long)code]);
+            return;
+        }
+        NSDictionary *doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSDictionary *mediaMap = [doc[@"mediaMap"] isKindOfClass:[NSDictionary class]] ? doc[@"mediaMap"] : @{};
+        NSDictionary *fontMap = [doc[@"fontMap"] isKindOfClass:[NSDictionary class]] ? doc[@"fontMap"] : @{};
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *libDir = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *mediaDir = [libDir stringByAppendingPathComponent:@"media"];
+        NSString *fontsDir = [libDir stringByAppendingPathComponent:@"fonts"];
+        [fm createDirectoryAtPath:mediaDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtPath:fontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSUInteger totalMedia = mediaMap.count;
+        NSUInteger idx = 0;
+        NSUInteger dlCount = 0;
+        for (NSString *fname in mediaMap) {
+            idx++;
+            NSString *sha = mediaMap[fname];
+            if (![sha isKindOfClass:[NSString class]] || sha.length < 16) continue;
+            NSString *hashedName = [NSString stringWithFormat:@"%@_%@", [sha substringToIndex:12], fname];
+            NSString *destHashed = [mediaDir stringByAppendingPathComponent:hashedName];
+            NSString *destOrig = [mediaDir stringByAppendingPathComponent:fname];
+            BOOL needHashed = ![fm fileExistsAtPath:destHashed];
+            BOOL needOrig = ![fm fileExistsAtPath:destOrig];
+            if (needHashed || needOrig) {
+                NSData *blob = nil;
+                if (!needHashed) {
+                    blob = [NSData dataWithContentsOfFile:destHashed options:NSDataReadingMappedIfSafe error:nil];
+                } else if (!needOrig) {
+                    blob = [NSData dataWithContentsOfFile:destOrig options:NSDataReadingMappedIfSafe error:nil];
+                } else {
+                    dlCount++;
+                    report([NSString stringWithFormat:@"Downloading %lu/%lu: %@...", (unsigned long)idx, (unsigned long)totalMedia, fname]);
+                    NSMutableURLRequest *bReq = [self apiRequestForPath:[NSString stringWithFormat:@"/api/media/%@", sha] method:@"GET"];
+                    NSInteger bCode = 0; NSError *bErr = nil;
+                    blob = [self syncHTTPRequest:bReq statusCode:&bCode error:&bErr];
+                    if (bErr || bCode != 200 || blob.length == 0) continue;
+                }
+                if (blob.length > 0) {
+                    if (needHashed) [blob writeToFile:destHashed atomically:YES];
+                    if (needOrig) [blob writeToFile:destOrig atomically:YES];
+                }
+            }
+        }
+
+        NSUInteger dlFonts = 0;
+        for (NSString *fontName in fontMap) {
+            NSString *sha = fontMap[fontName];
+            if (![sha isKindOfClass:[NSString class]] || sha.length < 16) continue;
+            NSString *destPath = [fontsDir stringByAppendingPathComponent:fontName];
+            if (![fm fileExistsAtPath:destPath]) {
+                report([NSString stringWithFormat:@"Downloading font %@...", fontName]);
+                NSMutableURLRequest *bReq = [self apiRequestForPath:[NSString stringWithFormat:@"/api/media/%@", sha] method:@"GET"];
+                NSInteger bCode = 0; NSError *bErr = nil;
+                NSData *blob = [self syncHTTPRequest:bReq statusCode:&bCode error:&bErr];
+                if (!bErr && bCode == 200 && blob.length > 0) {
+                    [blob writeToFile:destPath atomically:YES];
+                    dlFonts++;
+                }
+            }
+        }
+
+        finish(YES, [NSString stringWithFormat:@"Media ready (%lu files, %lu new, %lu fonts)",
+                     (unsigned long)totalMedia, (unsigned long)dlCount, (unsigned long)dlFonts]);
+    });
+}
+
 @end
 
 // --- Multiplayer Settings Sheet (Room Config, Connect, Push/Pull) ---
@@ -22973,6 +23129,9 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIButton *pullBtn;
+@property (nonatomic, strong) UIButton *getMediaBtn;
+@property (nonatomic, strong) UISegmentedControl *delaySegment;
+@property (nonatomic, strong) UILabel *delayHintLabel;
 @end
 
 @implementation AMMultiplayerHUDVC
@@ -23041,6 +23200,48 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
     [btnRow addArrangedSubview:self.pullBtn];
     [btnRow addArrangedSubview:unlockBtn];
 
+    // Row 2: Get Project Media button + Host Sync Speed control (Instant vs 1s Delay)
+    UIStackView *toolsRow = [[UIStackView alloc] init];
+    toolsRow.translatesAutoresizingMaskIntoConstraints = NO;
+    toolsRow.axis = UILayoutConstraintAxisHorizontal;
+    toolsRow.distribution = UIStackViewDistributionFill;
+    toolsRow.spacing = 8.0;
+    [self.view addSubview:toolsRow];
+
+    self.getMediaBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.getMediaBtn.backgroundColor = AMSurfaceColor();
+    self.getMediaBtn.layer.cornerRadius = 10.0;
+    self.getMediaBtn.layer.borderWidth = 1.0;
+    self.getMediaBtn.layer.borderColor = AMAccentGreenColor().CGColor;
+    self.getMediaBtn.titleLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
+    [self.getMediaBtn setTitle:@"Get Media" forState:UIControlStateNormal];
+    [self.getMediaBtn setTitleColor:AMAccentGreenColor() forState:UIControlStateNormal];
+    [self.getMediaBtn addTarget:self action:@selector(onTapGetMedia) forControlEvents:UIControlEventTouchUpInside];
+    [self.getMediaBtn.widthAnchor constraintEqualToConstant:104.0].active = YES;
+
+    self.delaySegment = [[UISegmentedControl alloc] initWithItems:@[@"Instant", @"1s Delay"]];
+    self.delaySegment.backgroundColor = AMSurfaceColor();
+    if (@available(iOS 13.0, *)) {
+        self.delaySegment.selectedSegmentTintColor = AMAccentGreenColor();
+    }
+    [self.delaySegment setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.75],
+                                                NSFontAttributeName: AMThemeFont(12.0, UIFontWeightMedium)}
+                                     forState:UIControlStateNormal];
+    [self.delaySegment setTitleTextAttributes:@{NSForegroundColorAttributeName: AMSettingsTextColor(),
+                                                NSFontAttributeName: AMThemeFont(12.0, UIFontWeightSemibold)}
+                                     forState:UIControlStateSelected];
+    [self.delaySegment addTarget:self action:@selector(onDelayChanged:) forControlEvents:UIControlEventValueChanged];
+
+    [toolsRow addArrangedSubview:self.getMediaBtn];
+    [toolsRow addArrangedSubview:self.delaySegment];
+
+    self.delayHintLabel = [[UILabel alloc] init];
+    self.delayHintLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.delayHintLabel.font = AMThemeFont(11.0, UIFontWeightRegular);
+    self.delayHintLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.5];
+    self.delayHintLabel.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:self.delayHintLabel];
+
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     self.tableView.backgroundColor = AMBgColor();
@@ -23056,7 +23257,14 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         [btnRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
         [btnRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
         [btnRow.heightAnchor constraintEqualToConstant:38.0],
-        [self.tableView.topAnchor constraintEqualToAnchor:btnRow.bottomAnchor constant:8.0],
+        [toolsRow.topAnchor constraintEqualToAnchor:btnRow.bottomAnchor constant:8.0],
+        [toolsRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [toolsRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [toolsRow.heightAnchor constraintEqualToConstant:34.0],
+        [self.delayHintLabel.topAnchor constraintEqualToAnchor:toolsRow.bottomAnchor constant:4.0],
+        [self.delayHintLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [self.delayHintLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [self.tableView.topAnchor constraintEqualToAnchor:self.delayHintLabel.bottomAnchor constant:6.0],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
@@ -23086,6 +23294,13 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
     self.pullBtn.layer.borderColor = mp.hasPendingUpdate
         ? [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0].CGColor
         : AMBorderColor().CGColor;
+    BOOL isHost = [mp isHost];
+    self.delaySegment.selectedSegmentIndex = (mp.syncIntervalMs <= 150) ? 0 : 1;
+    self.delaySegment.enabled = isHost;
+    self.delaySegment.alpha = isHost ? 1.0 : 0.55;
+    self.delayHintLabel.text = isHost
+        ? (mp.syncIntervalMs <= 150 ? @"Sync: Instant (~80ms) • Host" : @"Sync: 1s Delay (Performance) • Host")
+        : (mp.syncIntervalMs <= 150 ? @"Sync: Instant (~80ms) • Controlled by Host" : @"Sync: 1s Delay • Controlled by Host");
     [self.tableView reloadData];
 }
 
@@ -23183,6 +23398,21 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 - (void)onTapUnlock {
     [[AMMultiplayerClient shared] releaseMyLock];
     AMMPShowToast(@"Released layer lock", AMAccentGreenColor());
+}
+
+- (void)onTapGetMedia {
+    self.statusLabel.text = @"Syncing project media...";
+    [[AMMultiplayerClient shared] syncProjectMediaWithProgress:^(NSString *s) {
+        self.statusLabel.text = s;
+    } completion:^(BOOL ok, NSString *msg) {
+        self.statusLabel.text = msg;
+        AMMPShowToast(msg, ok ? AMAccentGreenColor() : [UIColor systemRedColor]);
+    }];
+}
+
+- (void)onDelayChanged:(UISegmentedControl *)seg {
+    NSInteger ms = (seg.selectedSegmentIndex == 0) ? 80 : 1000;
+    [[AMMultiplayerClient shared] setSyncIntervalMs:ms broadcast:YES];
 }
 
 - (void)onTapRoomConfig {
@@ -23608,7 +23838,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-18";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-19";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
