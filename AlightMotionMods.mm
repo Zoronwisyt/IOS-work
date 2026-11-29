@@ -10072,7 +10072,623 @@ static void AMHook_multiSelectorNavViewDidLoad(id self, SEL _cmd) {
     }
 }
 
+static const NSInteger kAMTextParentBtnTag = 0x414D5450; // 'AMTP'
+static const void *kAMTextParentInspectorKey = &kAMTextParentInspectorKey;
+static const void *kAMTextParentSelectedIdKey = &kAMTextParentSelectedIdKey;
+static NSString *const kAMTextParentDefaultsKey = @"AMTextParentLinkMap";
+
+static __weak UIViewController *gAMActiveEditingInspectorVC = nil;
+static NSMutableDictionary<NSString *, NSString *> *gAMTextParentMap = nil;
+static BOOL gAMTextParentSyncInFlight = NO;
+static uint64_t gAMTextParentDebounceSeq = 0;
+
+static IMP gOrigEditingInspectorViewDidLoad = NULL;
+static IMP gOrigEditingInspectorViewWillAppear = NULL;
+static IMP gOrigEditingInspectorViewDidLayoutSubviews = NULL;
+static IMP gOrigEditTextPanelViewWillDisappear = NULL;
+static IMP gOrigEditTextInspectorViewWillDisappear = NULL;
+
+static void AMTextParentEnsureLoaded(void) {
+    if (gAMTextParentMap) return;
+    NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kAMTextParentDefaultsKey];
+    gAMTextParentMap = [saved isKindOfClass:[NSDictionary class]] ? [saved mutableCopy] : [NSMutableDictionary dictionary];
+}
+
+static void AMTextParentSaveMap(void) {
+    if (!gAMTextParentMap) return;
+    [[NSUserDefaults standardUserDefaults] setObject:[gAMTextParentMap copy] forKey:kAMTextParentDefaultsKey];
+}
+
+static uint64_t AMTextParentGetParent(uint64_t childId) {
+    AMTextParentEnsureLoaded();
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)childId];
+    NSString *val = gAMTextParentMap[key];
+    return val.length ? strtoull(val.UTF8String, NULL, 10) : 0;
+}
+
+static BOOL AMTextParentHasChildren(uint64_t parentId) {
+    AMTextParentEnsureLoaded();
+    NSString *target = [NSString stringWithFormat:@"%llu", (unsigned long long)parentId];
+    for (NSString *k in gAMTextParentMap) {
+        if ([gAMTextParentMap[k] isEqualToString:target]) return YES;
+    }
+    return NO;
+}
+
+static BOOL AMTextParentWouldCreateCycle(uint64_t childId, uint64_t targetParentId) {
+    if (childId == targetParentId) return YES;
+    uint64_t cur = targetParentId;
+    for (int hop = 0; hop < 128 && cur != 0; hop++) {
+        if (cur == childId) return YES;
+        cur = AMTextParentGetParent(cur);
+    }
+    return NO;
+}
+
+static void AMTextParentSetParent(uint64_t childId, uint64_t parentId) {
+    AMTextParentEnsureLoaded();
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)childId];
+    if (parentId == 0 || parentId == childId) {
+        [gAMTextParentMap removeObjectForKey:key];
+    } else {
+        gAMTextParentMap[key] = [NSString stringWithFormat:@"%llu", (unsigned long long)parentId];
+    }
+    AMTextParentSaveMap();
+}
+
+static NSUInteger AMTextParentCollectGroup(uint64_t seedId, uint64_t **outIds) {
+    if (outIds) *outIds = NULL;
+    AMTextParentEnsureLoaded();
+    if (gAMTextParentMap.count == 0) return 0;
+
+    NSMutableSet<NSNumber *> *visited = [NSMutableSet setWithObject:@(seedId)];
+    NSMutableArray<NSNumber *> *queue = [NSMutableArray arrayWithObject:@(seedId)];
+    NSUInteger qIdx = 0;
+    while (qIdx < queue.count) {
+        uint64_t cur = [queue[qIdx++] unsignedLongLongValue];
+        NSString *curStr = [NSString stringWithFormat:@"%llu", (unsigned long long)cur];
+        NSString *pStr = gAMTextParentMap[curStr];
+        if (pStr.length) {
+            uint64_t pid = strtoull(pStr.UTF8String, NULL, 10);
+            if (pid != 0 && ![visited containsObject:@(pid)]) {
+                [visited addObject:@(pid)];
+                [queue addObject:@(pid)];
+            }
+        }
+        for (NSString *k in gAMTextParentMap) {
+            if ([gAMTextParentMap[k] isEqualToString:curStr]) {
+                uint64_t cid = strtoull(k.UTF8String, NULL, 10);
+                if (cid != 0 && ![visited containsObject:@(cid)]) {
+                    [visited addObject:@(cid)];
+                    [queue addObject:@(cid)];
+                }
+            }
+        }
+    }
+    if (visited.count <= 1) return 0;
+    uint64_t *buf = (uint64_t *)malloc(sizeof(uint64_t) * visited.count);
+    if (!buf) return 0;
+    NSUInteger idx = 0;
+    for (NSNumber *n in visited) {
+        buf[idx++] = [n unsignedLongLongValue];
+    }
+    if (outIds) *outIds = buf;
+    else free(buf);
+    return idx;
+}
+
+static NSString *AMBridgeSwiftStringToNSString(const void *swiftStrPtr) {
+    if (!swiftStrPtr) return nil;
+    static void *bridgeFn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        bridgeFn = dlsym(RTLD_DEFAULT, "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+    });
+    if (!bridgeFn) return nil;
+    uint64_t w0 = ((const uint64_t *)swiftStrPtr)[0];
+    uint64_t w1 = ((const uint64_t *)swiftStrPtr)[1];
+    typedef void *(*BridgeFn)(uint64_t, uint64_t);
+    void *nsRaw = ((BridgeFn)bridgeFn)(w0, w1);
+    if (!nsRaw) return nil;
+    return (__bridge_transfer NSString *)nsRaw;
+}
+
+static void AMCopySwiftStringAssign(void *destStrPtr, const void *srcStrPtr) {
+    if (!destStrPtr || !srcStrPtr || destStrPtr == srcStrPtr) return;
+    static void *strMeta = NULL;
+    static void *(*assignWithCopyFn)(void *, const void *, void *) = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        strMeta = dlsym(RTLD_DEFAULT, "$sSSN");
+        if (strMeta) {
+            void *vwt = *(void **)((uint8_t *)strMeta - 8);
+            if (vwt) {
+                assignWithCopyFn = *(void *(**)(void *, const void *, void *))((uint8_t *)vwt + 0x18);
+            }
+        }
+    });
+    if (assignWithCopyFn && strMeta) {
+        assignWithCopyFn(destStrPtr, srcStrPtr, strMeta);
+    }
+}
+
+typedef struct {
+    uint64_t sourceId;
+    uint64_t *groupIds;
+    NSUInteger groupCount;
+    BOOL didMutate;
+} AMTextSyncEditContext;
+
+static AMTextSyncEditContext gAMTextSyncCtx;
+
+static void AMTextSyncEditCallback(void *scenePtr) {
+    if (!scenePtr || !gAMTextSyncCtx.groupIds || gAMTextSyncCtx.groupCount <= 1) return;
+    intptr_t slide = AMMainBinarySlide();
+
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t textOff = *(int32_t *)((uint8_t *)elMeta + 0x60);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    void **elementsField = (void **)((uint8_t *)scenePtr + elementsOff);
+    void *arrStorage = *elementsField;
+    if (!arrStorage) return;
+
+    // First pass (read-only): locate source text and check if any peer actually differs
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t headerOffset = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + headerOffset;
+
+    int64_t srcIndex = -1;
+    NSString *srcStr = nil;
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint64_t *)(elPtr + idOff) == gAMTextSyncCtx.sourceId) {
+            if (*(uint8_t *)(elPtr + typeOff) == 1) {
+                srcIndex = i;
+                srcStr = AMBridgeSwiftStringToNSString(elPtr + textOff);
+            }
+            break;
+        }
+    }
+    if (srcIndex < 0 || !srcStr) return;
+
+    BOOL anyDiff = NO;
+    for (int64_t i = 0; i < count; i++) {
+        if (i == srcIndex) continue;
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint8_t *)(elPtr + typeOff) != 1) continue;
+        uint64_t eid = *(uint64_t *)(elPtr + idOff);
+        if (!AMIsIdInList(eid, gAMTextSyncCtx.groupIds, gAMTextSyncCtx.groupCount)) continue;
+        NSString *dstStr = AMBridgeSwiftStringToNSString(elPtr + textOff);
+        if (!dstStr || ![dstStr isEqualToString:srcStr]) {
+            anyDiff = YES;
+            break;
+        }
+    }
+    if (!anyDiff) return;
+
+    // Ensure COW uniqueness on scene.elements before mutating elements in-place
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    arrStorage = *elementsField;
+    if (!arrStorage) return;
+    count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    if (srcIndex >= count) return;
+    basePtr = (uint8_t *)arrStorage + headerOffset;
+    uint8_t *srcElPtr = basePtr + (size_t)srcIndex * elStride;
+
+    for (int64_t i = 0; i < count; i++) {
+        if (i == srcIndex) continue;
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint8_t *)(elPtr + typeOff) != 1) continue;
+        uint64_t eid = *(uint64_t *)(elPtr + idOff);
+        if (!AMIsIdInList(eid, gAMTextSyncCtx.groupIds, gAMTextSyncCtx.groupCount)) continue;
+        NSString *dstStr = AMBridgeSwiftStringToNSString(elPtr + textOff);
+        if (!dstStr || ![dstStr isEqualToString:srcStr]) {
+            AMCopySwiftStringAssign(elPtr + textOff, srcElPtr + textOff);
+            *(int64_t *)(elPtr + modSerialOff) += 1;
+            gAMTextSyncCtx.didMutate = YES;
+        }
+    }
+}
+
+static void AMSyncTextGroupFromSource(void *holder, uint64_t sourceId) {
+    if (!holder || sourceId == 0 || gAMTextParentSyncInFlight) return;
+    uint64_t *groupIds = NULL;
+    NSUInteger groupCount = AMTextParentCollectGroup(sourceId, &groupIds);
+    if (groupCount <= 1 || !groupIds) {
+        if (groupIds) free(groupIds);
+        return;
+    }
+
+    gAMTextParentSyncInFlight = YES;
+    gAMTextSyncCtx.sourceId = sourceId;
+    gAMTextSyncCtx.groupIds = groupIds;
+    gAMTextSyncCtx.groupCount = groupCount;
+    gAMTextSyncCtx.didMutate = NO;
+
+    intptr_t slide = AMMainBinarySlide();
+    struct { uint64_t cb, holderPtr, fn; } peArgs = {
+        (uint64_t)AMTextSyncEditCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&peArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+
+    gAMTextSyncCtx.groupIds = NULL;
+    gAMTextSyncCtx.groupCount = 0;
+    free(groupIds);
+    gAMTextParentSyncInFlight = NO;
+}
+
+typedef struct {
+    uint64_t targetId;
+    BOOL isText;
+} AMCheckTextTypeContext;
+
+static AMCheckTextTypeContext gAMCheckTextCtx;
+
+static void AMCheckTextTypeCallback(void *scenePtr) {
+    if (!scenePtr || gAMCheckTextCtx.targetId == 0) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+
+    void *arrStorage = *(void **)((uint8_t *)scenePtr + elementsOff);
+    if (!arrStorage) return;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t headerOffset = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + headerOffset;
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint64_t *)(elPtr + idOff) == gAMCheckTextCtx.targetId) {
+            gAMCheckTextCtx.isText = (*(uint8_t *)(elPtr + typeOff) == 1);
+            return;
+        }
+    }
+}
+
+static BOOL AMIsElementTextLayer(void *holder, uint64_t targetId, intptr_t slide) {
+    if (!holder || targetId == 0) return NO;
+    gAMCheckTextCtx.targetId = targetId;
+    gAMCheckTextCtx.isText = NO;
+    struct { uint64_t cb, holderPtr, fn; } peArgs = {
+        (uint64_t)AMCheckTextTypeCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&peArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    return gAMCheckTextCtx.isText;
+}
+
+static UIImage *AMBuildTextParentIcon(void) {
+    UIImage *base = [UIImage imageNamed:@"ic_parent_of_layer"];
+    CGSize sz = base ? base.size : CGSizeMake(24.0, 24.0);
+    if (sz.width < 16.0 || sz.height < 16.0) sz = CGSizeMake(24.0, 24.0);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+    UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        if (base) {
+            [base drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+        }
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:floor(sz.height * 0.42)],
+            NSForegroundColorAttributeName: [UIColor whiteColor]
+        };
+        NSString *badge = @"T";
+        CGSize tsz = [badge sizeWithAttributes:attrs];
+        CGRect tRect = CGRectMake(sz.width - tsz.width - 0.5, sz.height - tsz.height + 1.0, tsz.width, tsz.height);
+        [badge drawInRect:tRect withAttributes:attrs];
+    }];
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static void AMUpdateTextParentButtonForInspector(id inspectorVC) {
+    if (!inspectorVC) return;
+    Ivar pIv = class_getInstanceVariable([inspectorVC class], "parentButton");
+    if (!pIv) return;
+    UIButton *parentBtn = object_getIvar(inspectorVC, pIv);
+    if (![parentBtn isKindOfClass:[UIButton class]] || !parentBtn.superview) return;
+
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(inspectorVC, slide);
+    BOOL isText = NO;
+    uint64_t selId = 0;
+    if (holder) {
+        uint64_t *selIds = NULL;
+        NSUInteger selCount = 0;
+        if (AMReadHolderSelectedIds(holder, slide, &selIds, &selCount) && selCount == 1) {
+            selId = selIds[0];
+            isText = AMIsElementTextLayer(holder, selId, slide);
+        }
+        if (selIds) free(selIds);
+        AMSwiftRelease(holder, slide);
+    }
+
+    UIView *container = parentBtn.superview;
+    UIButton *btn = (UIButton *)[container viewWithTag:kAMTextParentBtnTag];
+    if (!btn) {
+        btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.tag = kAMTextParentBtnTag;
+        UIImage *icon = AMBuildTextParentIcon();
+        if (icon) [btn setImage:icon forState:UIControlStateNormal];
+        btn.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        [btn addTarget:inspectorVC action:@selector(am_onTapTextParent:) forControlEvents:UIControlEventTouchUpInside];
+
+        if ([container isKindOfClass:[UIStackView class]]) {
+            UIStackView *stack = (UIStackView *)container;
+            btn.translatesAutoresizingMaskIntoConstraints = NO;
+            NSUInteger idx = [stack.arrangedSubviews indexOfObject:parentBtn];
+            if (idx == NSNotFound) idx = 0;
+            [stack insertArrangedSubview:btn atIndex:idx];
+            [NSLayoutConstraint activateConstraints:@[
+                [btn.widthAnchor constraintEqualToAnchor:parentBtn.widthAnchor],
+                [btn.heightAnchor constraintEqualToAnchor:parentBtn.heightAnchor]
+            ]];
+        } else {
+            btn.translatesAutoresizingMaskIntoConstraints = YES;
+            [container addSubview:btn];
+        }
+    }
+
+    if (![container isKindOfClass:[UIStackView class]] && !CGRectIsEmpty(parentBtn.frame)) {
+        CGRect pFrame = parentBtn.frame;
+        CGFloat gap = 6.0;
+        UIButton *leftAnchorBtn = parentBtn;
+        Ivar dIv = class_getInstanceVariable([inspectorVC class], "deleteButton");
+        if (dIv) {
+            UIButton *delBtn = object_getIvar(inspectorVC, dIv);
+            if ([delBtn isKindOfClass:[UIButton class]] && delBtn.superview == container && !CGRectIsEmpty(delBtn.frame)) {
+                if (CGRectGetMaxX(delBtn.frame) <= pFrame.origin.x + 2.0) {
+                    gap = MAX(4.0, pFrame.origin.x - CGRectGetMaxX(delBtn.frame));
+                    leftAnchorBtn = delBtn;
+                }
+            }
+        }
+        btn.frame = CGRectMake(leftAnchorBtn.frame.origin.x - pFrame.size.width - gap,
+                               pFrame.origin.y,
+                               pFrame.size.width,
+                               pFrame.size.height);
+    }
+
+    btn.hidden = !isText;
+    if (isText) {
+        BOOL linked = (AMTextParentGetParent(selId) != 0) || AMTextParentHasChildren(selId);
+        btn.tintColor = linked
+            ? [UIColor colorWithRed:0.18 green:0.82 blue:0.48 alpha:1.0]
+            : (parentBtn.tintColor ?: [UIColor whiteColor]);
+    }
+}
+
+static void AMTriggerTextParentSyncForCurrentSelection(void) {
+    UIViewController *inspector = gAMActiveEditingInspectorVC;
+    if (!inspector) return;
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(inspector, slide);
+    if (!holder) return;
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    if (AMReadHolderSelectedIds(holder, slide, &selIds, &selCount) && selCount == 1) {
+        uint64_t selId = selIds[0];
+        if (AMTextParentGetParent(selId) != 0 || AMTextParentHasChildren(selId)) {
+            AMSyncTextGroupFromSource(holder, selId);
+        }
+    }
+    if (selIds) free(selIds);
+    AMSwiftRelease(holder, slide);
+}
+
+static void AMOnTapTextParent(id self, SEL _cmd, UIButton *sender) {
+    (void)_cmd;
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(self, slide);
+    if (!holder) return;
+
+    uint64_t selId = 0;
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    if (AMReadHolderSelectedIds(holder, slide, &selIds, &selCount) && selCount == 1) {
+        selId = selIds[0];
+    }
+    if (selIds) free(selIds);
+    if (selId == 0) {
+        AMSwiftRelease(holder, slide);
+        return;
+    }
+
+    typedef void *(*MetaFn)(uintptr_t);
+    void *lpMeta = ((MetaFn)(0x10085e230ULL + slide))(0);
+    void *lpvcRaw = NULL;
+    if (lpMeta) {
+        AMSwiftRetain(holder, slide);
+        struct { uint64_t a0, a20, fn, ret; } fArgs = {
+            (uint64_t)holder, (uint64_t)lpMeta, (uint64_t)(0x10099e2c0ULL + slide), 0
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x0,  [x9, #0]\n"
+            "ldr x20, [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            "mov x9, %0\n"
+            "str x0,  [x9, #24]\n"
+            :
+            : "r"(&fArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+        lpvcRaw = (void *)fArgs.ret;
+        AMSwiftRelease(holder, slide);
+    }
+    AMSwiftRelease(holder, slide);
+
+    if (!lpvcRaw) return;
+    UIViewController *lpvc = (__bridge_transfer UIViewController *)lpvcRaw;
+    objc_setAssociatedObject(lpvc, kAMTextParentInspectorKey, self, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(lpvc, kAMTextParentSelectedIdKey, @(selId), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    lpvc.modalPresentationStyle = UIModalPresentationPopover;
+    lpvc.preferredContentSize = CGSizeMake(280.0, 340.0);
+    UIPopoverPresentationController *pop = lpvc.popoverPresentationController;
+    if (pop && sender) {
+        pop.sourceView = sender;
+        pop.sourceRect = sender.bounds;
+        pop.permittedArrowDirections = UIPopoverArrowDirectionUp | UIPopoverArrowDirectionAny;
+        pop.delegate = [AMMultiParentPopoverDelegate shared];
+    }
+    [(UIViewController *)self presentViewController:lpvc animated:YES completion:nil];
+}
+
+static void AMHook_editingInspectorViewDidLoad(id self, SEL _cmd) {
+    if (gOrigEditingInspectorViewDidLoad) {
+        ((void (*)(id, SEL))gOrigEditingInspectorViewDidLoad)(self, _cmd);
+    }
+    gAMActiveEditingInspectorVC = (UIViewController *)self;
+    AMUpdateTextParentButtonForInspector(self);
+}
+
+static void AMHook_editingInspectorViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditingInspectorViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditingInspectorViewWillAppear)(self, _cmd, animated);
+    }
+    gAMActiveEditingInspectorVC = (UIViewController *)self;
+    AMUpdateTextParentButtonForInspector(self);
+}
+
+static void AMHook_editingInspectorViewDidLayoutSubviews(id self, SEL _cmd) {
+    if (gOrigEditingInspectorViewDidLayoutSubviews) {
+        ((void (*)(id, SEL))gOrigEditingInspectorViewDidLayoutSubviews)(self, _cmd);
+    }
+    gAMActiveEditingInspectorVC = (UIViewController *)self;
+    AMUpdateTextParentButtonForInspector(self);
+}
+
+static void AMHook_editTextPanelViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    AMTriggerTextParentSyncForCurrentSelection();
+    if (gOrigEditTextPanelViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditTextPanelViewWillDisappear)(self, _cmd, animated);
+    }
+}
+
+static void AMHook_editTextInspectorViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    AMTriggerTextParentSyncForCurrentSelection();
+    if (gOrigEditTextInspectorViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditTextInspectorViewWillDisappear)(self, _cmd, animated);
+    }
+}
+
 static void AMHook_layerParentingWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell, NSIndexPath *indexPath) {
+    id textInspector = objc_getAssociatedObject(self, kAMTextParentInspectorKey);
+    NSNumber *textSelNum = objc_getAssociatedObject(self, kAMTextParentSelectedIdKey);
+    if (textInspector && textSelNum) {
+        if (gOrigLayerParentingWillDisplayCell) {
+            ((void (*)(id, SEL, UITableView *, UITableViewCell *, NSIndexPath *))gOrigLayerParentingWillDisplayCell)(self, _cmd, tableView, cell, indexPath);
+        }
+        uint64_t selId = [textSelNum unsignedLongLongValue];
+        uint64_t curParentId = AMTextParentGetParent(selId);
+        if (indexPath.section == 0) {
+            cell.userInteractionEnabled = YES;
+            cell.contentView.alpha = 1.0;
+            cell.accessoryType = (curParentId == 0) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+            return;
+        }
+        BOOL enabled = NO;
+        BOOL isCurrent = NO;
+        void *elementsStorage = AMSwiftArrayStorageForObj(self, "elements");
+        if (elementsStorage) {
+            intptr_t slide = AMMainBinarySlide();
+            typedef void *(*MetaFn)(uintptr_t);
+            void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+            void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+            uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+            size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+            int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+            int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+            int64_t count = *(int64_t *)((uint8_t *)elementsStorage + 0x10);
+            if (indexPath.row >= 0 && indexPath.row < count) {
+                size_t headerOffset = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+                const uint8_t *elPtr = (const uint8_t *)elementsStorage + headerOffset + (size_t)indexPath.row * elStride;
+                uint8_t elType = *(const uint8_t *)(elPtr + typeOff);
+                uint64_t eid = *(const uint64_t *)(elPtr + idOff);
+                if (elType == 1 && eid != selId) {
+                    enabled = YES;
+                    isCurrent = (eid == curParentId);
+                }
+            }
+        }
+        cell.userInteractionEnabled = enabled;
+        cell.contentView.alpha = enabled ? 1.0 : 0.30;
+        cell.accessoryType = isCurrent ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        return;
+    }
+
     id navVC = objc_getAssociatedObject(self, kAMMultiParentNavKey);
     NSNumber *firstIdNum = objc_getAssociatedObject(self, kAMMultiParentFirstIdKey);
     if (!navVC || !firstIdNum) {
@@ -10113,6 +10729,53 @@ static void AMHook_layerParentingWillDisplayCell(id self, SEL _cmd, UITableView 
 }
 
 static void AMHook_layerParentingDidSelectRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
+    id textInspector = objc_getAssociatedObject(self, kAMTextParentInspectorKey);
+    NSNumber *textSelNum = objc_getAssociatedObject(self, kAMTextParentSelectedIdKey);
+    if (textInspector && textSelNum) {
+        uint64_t selId = [textSelNum unsignedLongLongValue];
+        intptr_t slide = AMMainBinarySlide();
+        if (indexPath.section == 0) {
+            AMTextParentSetParent(selId, 0);
+            AMUpdateTextParentButtonForInspector(textInspector);
+            [(UIViewController *)self dismissViewControllerAnimated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 1) {
+            void *elementsStorage = AMSwiftArrayStorageForObj(self, "elements");
+            if (elementsStorage) {
+                typedef void *(*MetaFn)(uintptr_t);
+                void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+                void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+                uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+                size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+                int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+                int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+                int64_t count = *(int64_t *)((uint8_t *)elementsStorage + 0x10);
+                if (indexPath.row >= 0 && indexPath.row < count) {
+                    size_t headerOffset = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+                    const uint8_t *elPtr = (const uint8_t *)elementsStorage + headerOffset + (size_t)indexPath.row * elStride;
+                    uint8_t elType = *(const uint8_t *)(elPtr + typeOff);
+                    uint64_t targetParentId = *(const uint64_t *)(elPtr + idOff);
+                    if (elType != 1 || targetParentId == selId || AMTextParentWouldCreateCycle(selId, targetParentId)) {
+                        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+                        return;
+                    }
+                    AMTextParentSetParent(selId, targetParentId);
+                    void *holder = AMSwiftWeakLoadHolder(textInspector, slide);
+                    if (holder) {
+                        AMSyncTextGroupFromSource(holder, targetParentId);
+                        AMSwiftRelease(holder, slide);
+                    }
+                    AMUpdateTextParentButtonForInspector(textInspector);
+                    [(UIViewController *)self dismissViewControllerAnimated:YES completion:nil];
+                    return;
+                }
+            }
+        }
+        [(UIViewController *)self dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
+
     id navVC = objc_getAssociatedObject(self, kAMMultiParentNavKey);
     if (!navVC) {
         if (gOrigLayerParentingDidSelectRow) {
@@ -29466,6 +30129,48 @@ static void AlightMotionModsInit(void) {
                     @"onTapMaskingGroup:",
                     (IMP)AMHook_multiSelectorOnTapMaskingGroup,
                     &gOrigMultiSelectorOnTapMaskingGroup);
+
+    Class editInspCls = NSClassFromString(@"_TtC12AlightMotion18EditingInspectorVC");
+    if (editInspCls) {
+        class_addMethod(editInspCls, @selector(am_onTapTextParent:), (IMP)AMOnTapTextParent, "v@:@");
+    }
+    AMSwizzleMethod(@"_TtC12AlightMotion18EditingInspectorVC",
+                    @"viewDidLoad",
+                    (IMP)AMHook_editingInspectorViewDidLoad,
+                    &gOrigEditingInspectorViewDidLoad);
+    AMSwizzleMethod(@"_TtC12AlightMotion18EditingInspectorVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_editingInspectorViewWillAppear,
+                    &gOrigEditingInspectorViewWillAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion18EditingInspectorVC",
+                    @"viewDidLayoutSubviews",
+                    (IMP)AMHook_editingInspectorViewDidLayoutSubviews,
+                    &gOrigEditingInspectorViewDidLayoutSubviews);
+    AMSwizzleMethod(@"_TtC12AlightMotion15EditTextPanelVC",
+                    @"viewWillDisappear:",
+                    (IMP)AMHook_editTextPanelViewWillDisappear,
+                    &gOrigEditTextPanelViewWillDisappear);
+    AMSwizzleMethod(@"_TtC12AlightMotion19EditTextInspectorVC",
+                    @"viewWillDisappear:",
+                    (IMP)AMHook_editTextInspectorViewWillDisappear,
+                    &gOrigEditTextInspectorViewWillDisappear);
+    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+        uint64_t seq = ++gAMTextParentDebounceSeq;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (seq == gAMTextParentDebounceSeq) {
+                AMTriggerTextParentSyncForCurrentSelection();
+            }
+        });
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidEndEditingNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+        AMTriggerTextParentSyncForCurrentSelection();
+    }];
     AMSwizzleMethod(@"_TtC12AlightMotion18MultiSelectorNavVC",
                     @"onTapExcludeGroup:",
                     (IMP)AMHook_multiSelectorOnTapExcludeGroup,
@@ -29602,7 +30307,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-11";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-12";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
