@@ -26928,73 +26928,37 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
     return outInfo->eligible;
 }
 
-// --- Native SpeedControl GUI Card (Injected into EditSpeedVC) ---
+// --- Native SpeedControl GUI Controls (Injected into EditSpeedVC beside 1.00x) ---
 
-@interface AMOpticalFlowPanelView : UIView
+@interface AMOpticalFlowPanelView : NSObject
 @property (nonatomic, assign) uint64_t elementId;
 @property (nonatomic, assign) BOOL isGroup;
 @property (nonatomic, copy) NSString *assetKey;
 @property (nonatomic, assign) int64_t startTimeMs;
 @property (nonatomic, assign) int64_t endTimeMs;
-@property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UILabel *badgeLabel;
-@property (nonatomic, strong) UISwitch *toggleSwitch;
+@property (nonatomic, assign) BOOL isEnabled;
+@property (nonatomic, strong) UIButton *toggleButton;
 @property (nonatomic, strong) UISegmentedControl *accuracySegment;
-@property (nonatomic, strong) UILabel *descLabel;
+- (void)attachToSpeedVC:(UIViewController *)vc;
 - (void)refreshForSpeedVC:(UIViewController *)speedVC;
 @end
 
 @implementation AMOpticalFlowPanelView
 
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
+- (instancetype)init {
+    self = [super init];
     if (self) {
-        self.translatesAutoresizingMaskIntoConstraints = NO;
-        self.backgroundColor = AMSurfaceColor();
-        self.layer.cornerRadius = 10.0;
-        self.layer.borderWidth = 0.75;
-        self.layer.borderColor = AMBorderColor().CGColor;
+        _toggleButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _toggleButton.translatesAutoresizingMaskIntoConstraints = NO;
+        _toggleButton.layer.cornerRadius = 8.0;
+        _toggleButton.layer.borderWidth = 0.75;
+        _toggleButton.titleLabel.font = AMThemeFont(11.5, UIFontWeightSemibold);
+        _toggleButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _toggleButton.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 8);
+        [_toggleButton addTarget:self action:@selector(onToggleTapped:) forControlEvents:UIControlEventTouchUpInside];
 
-        UIStackView *vStack = [[UIStackView alloc] init];
-        vStack.translatesAutoresizingMaskIntoConstraints = NO;
-        vStack.axis = UILayoutConstraintAxisVertical;
-        vStack.spacing = 8.0;
-        [self addSubview:vStack];
-
-        UIStackView *topRow = [[UIStackView alloc] init];
-        topRow.axis = UILayoutConstraintAxisHorizontal;
-        topRow.alignment = UIStackViewAlignmentCenter;
-        topRow.spacing = 6.0;
-
-        _titleLabel = [[UILabel alloc] init];
-        _titleLabel.text = @"Optical Flow";
-        _titleLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
-        _titleLabel.textColor = [UIColor whiteColor];
-        [_titleLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-
-        _badgeLabel = [[UILabel alloc] init];
-        _badgeLabel.text = @" VIDEO ";
-        _badgeLabel.font = AMThemeFont(9.5, UIFontWeightBold);
-        _badgeLabel.textColor = AMAccentGreenColor();
-        _badgeLabel.backgroundColor = AMInputSurfaceColor();
-        _badgeLabel.layer.cornerRadius = 4.0;
-        _badgeLabel.layer.masksToBounds = YES;
-        [_badgeLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-
-        UIView *spacer = [[UIView alloc] init];
-        [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-
-        _toggleSwitch = [[UISwitch alloc] init];
-        _toggleSwitch.onTintColor = AMAccentGreenColor();
-        _toggleSwitch.transform = CGAffineTransformMakeScale(0.78, 0.78);
-        [_toggleSwitch addTarget:self action:@selector(onToggleChanged:) forControlEvents:UIControlEventValueChanged];
-
-        [topRow addArrangedSubview:_titleLabel];
-        [topRow addArrangedSubview:_badgeLabel];
-        [topRow addArrangedSubview:spacer];
-        [topRow addArrangedSubview:_toggleSwitch];
-
-        _accuracySegment = [[UISegmentedControl alloc] initWithItems:@[@"Low", @"Medium", @"High"]];
+        _accuracySegment = [[UISegmentedControl alloc] initWithItems:@[@"Low", @"Med", @"High"]];
+        _accuracySegment.translatesAutoresizingMaskIntoConstraints = NO;
         _accuracySegment.selectedSegmentIndex = AMOpticalFlowAccuracyMedium;
         _accuracySegment.backgroundColor = AMInputSurfaceColor();
         if (@available(iOS 13.0, *)) {
@@ -27002,60 +26966,83 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
         }
         [_accuracySegment setTitleTextAttributes:@{
             NSForegroundColorAttributeName: [UIColor colorWithWhite:0.78 alpha:1.0],
-            NSFontAttributeName: AMThemeFont(11.5, UIFontWeightMedium)
+            NSFontAttributeName: AMThemeFont(10.5, UIFontWeightMedium)
         } forState:UIControlStateNormal];
         [_accuracySegment setTitleTextAttributes:@{
             NSForegroundColorAttributeName: [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0],
-            NSFontAttributeName: AMThemeFont(11.5, UIFontWeightBold)
+            NSFontAttributeName: AMThemeFont(10.5, UIFontWeightBold)
         } forState:UIControlStateSelected];
         [_accuracySegment addTarget:self action:@selector(onAccuracyChanged:) forControlEvents:UIControlEventValueChanged];
-
-        _descLabel = [[UILabel alloc] init];
-        _descLabel.font = AMThemeFont(10.5, UIFontWeightRegular);
-        _descLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
-        _descLabel.text = @"Smoothness: Medium (Bidirectional Metal)";
-
-        [vStack addArrangedSubview:topRow];
-        [vStack addArrangedSubview:_accuracySegment];
-        [vStack addArrangedSubview:_descLabel];
-
-        [NSLayoutConstraint activateConstraints:@[
-            [vStack.topAnchor constraintEqualToAnchor:self.topAnchor constant:8.0],
-            [vStack.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-8.0],
-            [vStack.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:10.0],
-            [vStack.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-10.0],
-            [_accuracySegment.heightAnchor constraintEqualToConstant:26.0]
-        ]];
     }
     return self;
 }
 
+- (void)attachToSpeedVC:(UIViewController *)vc {
+    if (!vc || !vc.view || _toggleButton.superview) return;
+
+    UIView *cover = nil;
+    UIView *speedLabel = nil;
+    @try {
+        if ([vc respondsToSelector:@selector(speedControlCover)]) {
+            id obj = [vc valueForKey:@"speedControlCover"];
+            if ([obj isKindOfClass:[UIView class]]) cover = (UIView *)obj;
+        }
+        if ([vc respondsToSelector:@selector(speedValueLabel)]) {
+            id obj = [vc valueForKey:@"speedValueLabel"];
+            if ([obj isKindOfClass:[UIView class]]) speedLabel = (UIView *)obj;
+        }
+    } @catch (__unused NSException *ex) {}
+
+    if (cover && cover.superview == vc.view) {
+        [vc.view insertSubview:_toggleButton belowSubview:cover];
+        [vc.view insertSubview:_accuracySegment belowSubview:cover];
+    } else {
+        [vc.view addSubview:_toggleButton];
+        [vc.view addSubview:_accuracySegment];
+    }
+
+    NSLayoutYAxisAnchor *anchorY = speedLabel ? speedLabel.centerYAnchor : vc.view.centerYAnchor;
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
+        [_toggleButton.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:12.0],
+        [_toggleButton.centerYAnchor constraintEqualToAnchor:anchorY],
+        [_toggleButton.heightAnchor constraintEqualToConstant:28.0],
+        [_toggleButton.widthAnchor constraintLessThanOrEqualToConstant:130.0],
+
+        [_accuracySegment.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-12.0],
+        [_accuracySegment.centerYAnchor constraintEqualToAnchor:anchorY],
+        [_accuracySegment.heightAnchor constraintEqualToConstant:28.0],
+        [_accuracySegment.widthAnchor constraintEqualToConstant:124.0]
+    ]];
+
+    if (speedLabel && speedLabel.superview) {
+        [constraints addObject:[_toggleButton.trailingAnchor constraintLessThanOrEqualToAnchor:speedLabel.leadingAnchor constant:-8.0]];
+        [constraints addObject:[_accuracySegment.leadingAnchor constraintGreaterThanOrEqualToAnchor:speedLabel.trailingAnchor constant:8.0]];
+    }
+
+    [NSLayoutConstraint activateConstraints:constraints];
+}
+
 - (void)updateControlsVisualState {
-    BOOL on = _toggleSwitch.isOn;
+    BOOL on = _isEnabled;
+    if (on) {
+        [_toggleButton setTitle:@"● Flow: ON" forState:UIControlStateNormal];
+        [_toggleButton setTitleColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
+        _toggleButton.backgroundColor = AMAccentGreenColor();
+        _toggleButton.layer.borderColor = AMAccentGreenColor().CGColor;
+    } else {
+        [_toggleButton setTitle:@"○ Flow: OFF" forState:UIControlStateNormal];
+        [_toggleButton setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
+        _toggleButton.backgroundColor = AMSurfaceColor();
+        _toggleButton.layer.borderColor = AMBorderColor().CGColor;
+    }
     _accuracySegment.enabled = on;
     _accuracySegment.alpha = on ? 1.0 : 0.42;
-    _descLabel.alpha = on ? 1.0 : 0.48;
-    if (!on) {
-        _descLabel.text = @"Off — using original video frames";
-        return;
-    }
-    switch ((AMOpticalFlowAccuracy)_accuracySegment.selectedSegmentIndex) {
-        case AMOpticalFlowAccuracyLow:
-            _descLabel.text = @"Low — Fast light smoothing";
-            break;
-        case AMOpticalFlowAccuracyHigh:
-            _descLabel.text = @"High — Ultra-smooth bidirectional Metal";
-            break;
-        default:
-            _descLabel.text = @"Medium — Balanced smooth optical flow";
-            break;
-    }
 }
 
 - (void)commitState {
     if (_elementId == 0) return;
     AMOpticalFlowAccuracy acc = (AMOpticalFlowAccuracy)_accuracySegment.selectedSegmentIndex;
-    [[AMOpticalFlowStore shared] setEnabled:_toggleSwitch.isOn
+    [[AMOpticalFlowStore shared] setEnabled:_isEnabled
                                    accuracy:acc
                                forElementId:_elementId
                                     isGroup:_isGroup
@@ -27066,8 +27053,9 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
     [self updateControlsVisualState];
 }
 
-- (void)onToggleChanged:(UISwitch *)sender {
+- (void)onToggleTapped:(UIButton *)sender {
     (void)sender;
+    _isEnabled = !_isEnabled;
     [self commitState];
 }
 
@@ -27077,7 +27065,6 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
 }
 
 - (void)refreshForSpeedVC:(UIViewController *)speedVC {
-    // Respect native speedControlCover (hidden when speed control unavailable)
     BOOL coverVisible = NO;
     @try {
         if ([speedVC respondsToSelector:@selector(speedControlCover)]) {
@@ -27093,24 +27080,24 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
     BOOL eligible = !coverVisible && AMOpticalFlowReadSelectedLayer(speedVC, &info, &assetKey);
 
     if (!eligible) {
-        self.hidden = YES;
+        _toggleButton.hidden = YES;
+        _accuracySegment.hidden = YES;
         self.elementId = 0;
         return;
     }
 
-    self.hidden = NO;
+    _toggleButton.hidden = NO;
+    _accuracySegment.hidden = NO;
     self.elementId = info.elementId;
     self.isGroup = info.isGroup;
     self.assetKey = assetKey ?: @"";
     self.startTimeMs = info.startTimeMs;
     self.endTimeMs = info.endTimeMs;
-    _badgeLabel.text = info.isGroup ? @" GROUP " : @" VIDEO ";
 
     AMOpticalFlowLayerEntry *saved = [[AMOpticalFlowStore shared] entryForElementId:info.elementId];
     if (saved) {
-        _toggleSwitch.on = saved.enabled;
+        _isEnabled = saved.enabled;
         _accuracySegment.selectedSegmentIndex = (NSInteger)saved.accuracy;
-        // Keep metadata fresh (in case clip was trimmed/moved)
         [[AMOpticalFlowStore shared] setEnabled:saved.enabled
                                        accuracy:saved.accuracy
                                    forElementId:info.elementId
@@ -27119,7 +27106,7 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
                                     startTimeMs:info.startTimeMs
                                       endTimeMs:info.endTimeMs];
     } else {
-        _toggleSwitch.on = NO;
+        _isEnabled = NO;
         _accuracySegment.selectedSegmentIndex = AMOpticalFlowAccuracyMedium;
     }
     [self updateControlsVisualState];
@@ -27131,31 +27118,10 @@ static void AMAttachOpticalFlowToEditSpeedVC(UIViewController *vc) {
     if (!vc || !vc.view) return;
     AMOpticalFlowPanelView *panel = objc_getAssociatedObject(vc, kAMOpticalFlowPanelAssocKey);
     if (!panel) {
-        panel = [[AMOpticalFlowPanelView alloc] initWithFrame:CGRectZero];
+        panel = [[AMOpticalFlowPanelView alloc] init];
         objc_setAssociatedObject(vc, kAMOpticalFlowPanelAssocKey, panel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-        UIStackView *stack = nil;
-        @try {
-            if ([vc respondsToSelector:@selector(containerStackView)]) {
-                id obj = [vc valueForKey:@"containerStackView"];
-                if ([obj isKindOfClass:[UIStackView class]]) {
-                    stack = (UIStackView *)obj;
-                }
-            }
-        } @catch (__unused NSException *ex) {}
-
-        if (stack) {
-            [stack addArrangedSubview:panel];
-            [panel.widthAnchor constraintEqualToAnchor:stack.widthAnchor multiplier:0.96].active = YES;
-        } else {
-            [vc.view addSubview:panel];
-            [NSLayoutConstraint activateConstraints:@[
-                [panel.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:12.0],
-                [panel.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-12.0],
-                [panel.bottomAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.bottomAnchor constant:-8.0]
-            ]];
-        }
     }
+    [panel attachToSpeedVC:vc];
     [panel refreshForSpeedVC:vc];
 }
 
@@ -27486,7 +27452,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-4";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-5";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
