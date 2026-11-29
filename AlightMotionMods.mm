@@ -25875,7 +25875,7 @@ kernel void of_interpolate_bidir(
         NSDictionary *d = raw[key];
         if (![d isKindOfClass:[NSDictionary class]]) continue;
         AMOpticalFlowLayerEntry *e = [[AMOpticalFlowLayerEntry alloc] init];
-        e.elementId = (uint64_t)[key unsignedLongLongValue];
+        e.elementId = (uint64_t)strtoull(key.UTF8String ?: "0", NULL, 10);
         e.enabled = [d[@"enabled"] boolValue];
         NSInteger acc = [d[@"accuracy"] integerValue];
         if (acc < 0 || acc > 2) acc = AMOpticalFlowAccuracyMedium;
