@@ -357,6 +357,27 @@ struct AC_ShaderWrapper {
     
 };
 
+#undef acScreenToLayer
+#undef acLayerToScreen
+#undef acScreenNorm
+#undef acLayerNorm
+#undef acScreenSize
+#undef acPreviewSize
+#undef acLayerSize
+#undef acShowGuides
+#undef acLayerCenter
+#undef acLayerCenterNorm
+#undef acLayerPivot
+#undef acVelocity
+#undef acAngularVelocity
+#undef acScaleVelocity
+#undef acTime
+#undef acPass
+#undef gl_FragCoord
+#undef const
+#undef in
+#undef discard
+
 fragment half4 effect_fragment(VertexOut in [[stage_in]],
     constant AC_FragShaderInput *shaderInUniforms [[buffer(1)]],
     texture2d<half> t0 [[texture(0)]],
