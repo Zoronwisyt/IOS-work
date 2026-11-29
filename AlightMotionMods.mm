@@ -10316,8 +10316,13 @@ static void AMTextSyncEditCallback(void *scenePtr) {
             AMCopySwiftStringAssign(elPtr + labelOff, srcElPtr + labelOff);
             changed = YES;
         }
+static int64_t gAMTextSyncModBump = 1000000;
+
         if (changed) {
-            *(int64_t *)(elPtr + modSerialOff) += 1;
+            int64_t curMod = *(int64_t *)(elPtr + modSerialOff);
+            int64_t srcMod = *(int64_t *)(srcElPtr + modSerialOff);
+            int64_t baseMod = (curMod > srcMod) ? curMod : srcMod;
+            *(int64_t *)(elPtr + modSerialOff) = baseMod + (++gAMTextSyncModBump);
             gAMTextSyncCtx.didMutate = YES;
         }
     }
@@ -30463,7 +30468,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-15";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-16";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
