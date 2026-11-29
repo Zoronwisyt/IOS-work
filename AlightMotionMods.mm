@@ -486,6 +486,9 @@ static const void *kAMQualityButtonAssocKey = &kAMQualityButtonAssocKey;
 
 @end
 
+static void AMAttachMultiplayerToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack);
+static void AMMultiplayerNotifySelectedLayer(uint64_t layerId);
+
 static void AMHook_previewControlBarViewDidLoad(id self, SEL _cmd) {
     if (gOrigPreviewControlBarViewDidLoad) {
         ((void (*)(id, SEL))gOrigPreviewControlBarViewDidLoad)(self, _cmd);
@@ -525,6 +528,7 @@ static void AMHook_previewControlBarViewDidLoad(id self, SEL _cmd) {
     }
 
     objc_setAssociatedObject(self, kAMQualityButtonAssocKey, qBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    AMAttachMultiplayerToolbarButton((UIViewController *)self, qBtn, stack);
 }
 
 // ============================================================================
@@ -904,15 +908,18 @@ static void AMHandleUserLinkFromVC(UIViewController *vc, NSURL *u, BOOL directBy
 static const void *kAMSettingsBackupBtnKey = &kAMSettingsBackupBtnKey;
 static const void *kAMSettingsPackageBtnKey = &kAMSettingsPackageBtnKey;
 static const void *kAMSettingsPerfBtnKey = &kAMSettingsPerfBtnKey;
+static const void *kAMSettingsMultiplayerBtnKey = &kAMSettingsMultiplayerBtnKey;
 static void AMPresentBackupVaultFromVC(UIViewController *vc);
 static void AMPresentPackageExporterFromVC(UIViewController *vc);
 static void AMPresentEnginePerformanceFromVC(UIViewController *vc);
+static void AMPresentMultiplayerRoomFromVC(UIViewController *vc);
 
 @interface AMSettingsLinkHandler : NSObject
 + (void)onTapOpenLink:(UIButton *)btn;
 + (void)onTapOpenBackupVault:(UIButton *)btn;
 + (void)onTapMakePackage:(UIButton *)btn;
 + (void)onTapPerformance:(UIButton *)btn;
++ (void)onTapMultiplayer:(UIButton *)btn;
 @end
 
 @implementation AMSettingsLinkHandler
@@ -933,6 +940,12 @@ static void AMPresentEnginePerformanceFromVC(UIViewController *vc);
     UIViewController *vc = objc_getAssociatedObject(btn, kAMSettingsPerfBtnKey);
     if (!vc) return;
     AMPresentEnginePerformanceFromVC(vc);
+}
+
++ (void)onTapMultiplayer:(UIButton *)btn {
+    UIViewController *vc = objc_getAssociatedObject(btn, kAMSettingsMultiplayerBtnKey);
+    if (!vc) return;
+    AMPresentMultiplayerRoomFromVC(vc);
 }
 
 + (void)onTapOpenLink:(UIButton *)btn {
@@ -996,7 +1009,7 @@ static void AMHook_settingsVCViewDidLoad(id self, SEL _cmd) {
     CGFloat existingH = existingHdr ? existingHdr.frame.size.height : 0.0;
     // Trim excess bottom padding of SettingsHeaderView so "Open Alight Link" sits higher and leaves clean separation above Section 0
     CGFloat hdrH = (existingH > 40.0) ? MAX(38.0, existingH - 10.0) : existingH;
-    CGFloat pillContainerH = 212.0;
+    CGFloat pillContainerH = 262.0;
 
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, hdrH + pillContainerH)];
     header.backgroundColor = [UIColor clearColor];
@@ -1107,6 +1120,31 @@ static void AMHook_settingsVCViewDidLoad(id self, SEL _cmd) {
     perfIcon.tintColor = AMSettingsTextColor();
     [perfPill addSubview:perfIcon];
 
+    UIButton *mpPill = [UIButton buttonWithType:UIButtonTypeSystem];
+    mpPill.translatesAutoresizingMaskIntoConstraints = NO;
+    mpPill.backgroundColor = AMSettingsPillColor();
+    mpPill.layer.cornerRadius = 14.0;
+    mpPill.clipsToBounds = YES;
+    [header addSubview:mpPill];
+
+    UILabel *mpLbl = [[UILabel alloc] init];
+    mpLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    mpLbl.text = @"Multiplayer Room";
+    mpLbl.font = AMThemeFont(14.0, UIFontWeightMedium);
+    mpLbl.textColor = AMSettingsTextColor();
+    mpLbl.userInteractionEnabled = NO;
+    [mpPill addSubview:mpLbl];
+
+    UIImageView *mpIcon = [[UIImageView alloc] init];
+    mpIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    mpIcon.userInteractionEnabled = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
+        mpIcon.image = [UIImage systemImageNamed:@"person.2" withConfiguration:cfg];
+    }
+    mpIcon.tintColor = AMSettingsTextColor();
+    [mpPill addSubview:mpIcon];
+
     [NSLayoutConstraint activateConstraints:@[
         [pill.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16.0],
         [pill.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16.0],
@@ -1151,6 +1189,17 @@ static void AMHook_settingsVCViewDidLoad(id self, SEL _cmd) {
 
         [perfIcon.trailingAnchor constraintEqualToAnchor:perfPill.trailingAnchor constant:-15.0],
         [perfIcon.centerYAnchor constraintEqualToAnchor:perfPill.centerYAnchor],
+
+        [mpPill.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16.0],
+        [mpPill.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16.0],
+        [mpPill.topAnchor constraintEqualToAnchor:perfPill.bottomAnchor constant:8.0],
+        [mpPill.heightAnchor constraintEqualToConstant:42.0],
+
+        [mpLbl.leadingAnchor constraintEqualToAnchor:mpPill.leadingAnchor constant:16.0],
+        [mpLbl.centerYAnchor constraintEqualToAnchor:mpPill.centerYAnchor],
+
+        [mpIcon.trailingAnchor constraintEqualToAnchor:mpPill.trailingAnchor constant:-15.0],
+        [mpIcon.centerYAnchor constraintEqualToAnchor:mpPill.centerYAnchor],
     ]];
 
     objc_setAssociatedObject(pill, kAMSettingsLinkBtnKey, vc, OBJC_ASSOCIATION_ASSIGN);
@@ -1172,6 +1221,11 @@ static void AMHook_settingsVCViewDidLoad(id self, SEL _cmd) {
     [perfPill addTarget:[AMSettingsLinkHandler class]
                  action:@selector(onTapPerformance:)
        forControlEvents:UIControlEventTouchUpInside];
+
+    objc_setAssociatedObject(mpPill, kAMSettingsMultiplayerBtnKey, vc, OBJC_ASSOCIATION_ASSIGN);
+    [mpPill addTarget:[AMSettingsLinkHandler class]
+               action:@selector(onTapMultiplayer:)
+     forControlEvents:UIControlEventTouchUpInside];
 
     tv.tableHeaderView = header;
     objc_setAssociatedObject(vc, kAMSettingsLinkBtnKey, pill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -15665,6 +15719,19 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
 }
 
 static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *indexPath) {
+    {
+        intptr_t slide = AMMainBinarySlide();
+        Ivar hIvar = class_getInstanceVariable([self class], "holder");
+        void *hPtr = hIvar ? *(void **)((uint8_t *)(__bridge void *)self + ivar_getOffset(hIvar)) : NULL;
+        if (hPtr) {
+            uint64_t *sIds = NULL;
+            NSUInteger sCnt = 0;
+            if (AMReadHolderSelectedIds(hPtr, slide, &sIds, &sCnt) && sCnt > 0) {
+                AMMultiplayerNotifySelectedLayer(sIds[0]);
+            }
+            if (sIds) free(sIds);
+        }
+    }
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
     BOOL isPuppet = (orig >= 4 && indexPath.row == orig);
     BOOL isAutoBeats = (!isPuppet && orig < 4 && indexPath.row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
@@ -21423,6 +21490,1322 @@ static void AMInstallExportColorAndDurationModule(void) {
     });
 }
 
+// ============================================================================
+// Module 25: Private Multiplayer Relay (Option 2 — Live Presence, Layer Locks & Delta Sync)
+// ============================================================================
+
+static NSString *const kAMMPNotificationStateChanged = @"AMMultiplayerStateDidChangeNotification";
+static NSString *const kAMMPServerURLKey = @"AMMP.serverURL";
+static NSString *const kAMMPRoomCodeKey = @"AMMP.roomCode";
+static NSString *const kAMMPDisplayNameKey = @"AMMP.displayName";
+static NSString *const kAMMPAuthTokenKey = @"AMMP.authToken";
+
+static NSString *AMMPHexSHA256OfData(NSData *data) {
+    if (!data) return @"";
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static UIColor *AMMPColorFromHex(NSString *hexStr) {
+    if (![hexStr isKindOfClass:[NSString class]] || hexStr.length < 6) {
+        return AMAccentGreenColor();
+    }
+    NSString *clean = [hexStr stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    unsigned int val = 0;
+    [[NSScanner scannerWithString:clean] scanHexInt:&val];
+    CGFloat r = ((val >> 16) & 0xFF) / 255.0;
+    CGFloat g = ((val >> 8) & 0xFF) / 255.0;
+    CGFloat b = (val & 0xFF) / 255.0;
+    return [UIColor colorWithRed:r green:g blue:b alpha:1.0];
+}
+
+static UIWindow * _Nullable AMMPKeyWindow(void) {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) return w;
+            }
+        }
+    }
+    return [UIApplication sharedApplication].keyWindow;
+}
+
+static void AMMPShowToast(NSString *message, UIColor *accent) {
+    if (message.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = AMMPKeyWindow();
+        if (!win) return;
+        UIView *pill = [[UIView alloc] init];
+        pill.translatesAutoresizingMaskIntoConstraints = NO;
+        pill.backgroundColor = [AMSurfaceColor() colorWithAlphaComponent:0.96];
+        pill.layer.cornerRadius = 14.0;
+        pill.layer.borderWidth = 1.0;
+        pill.layer.borderColor = (accent ?: AMBorderColor()).CGColor;
+        pill.alpha = 0.0;
+        pill.userInteractionEnabled = NO;
+
+        UIView *dot = [[UIView alloc] init];
+        dot.translatesAutoresizingMaskIntoConstraints = NO;
+        dot.backgroundColor = accent ?: AMAccentGreenColor();
+        dot.layer.cornerRadius = 4.0;
+        [pill addSubview:dot];
+
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        lbl.text = message;
+        lbl.font = AMThemeFont(12.5, UIFontWeightMedium);
+        lbl.textColor = [UIColor whiteColor];
+        lbl.numberOfLines = 2;
+        [pill addSubview:lbl];
+
+        [win addSubview:pill];
+        [NSLayoutConstraint activateConstraints:@[
+            [pill.topAnchor constraintEqualToAnchor:win.safeAreaLayoutGuide.topAnchor constant:12.0],
+            [pill.centerXAnchor constraintEqualToAnchor:win.centerXAnchor],
+            [pill.widthAnchor constraintLessThanOrEqualToAnchor:win.widthAnchor constant:-32.0],
+            [dot.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:12.0],
+            [dot.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
+            [dot.widthAnchor constraintEqualToConstant:8.0],
+            [dot.heightAnchor constraintEqualToConstant:8.0],
+            [lbl.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:8.0],
+            [lbl.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-12.0],
+            [lbl.topAnchor constraintEqualToAnchor:pill.topAnchor constant:8.0],
+            [lbl.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-8.0],
+        ]];
+
+        [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0; }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.25 animations:^{
+                pill.alpha = 0.0;
+            } completion:^(BOOL finished) {
+                (void)finished;
+                [pill removeFromSuperview];
+            }];
+        });
+    });
+}
+
+@interface AMMultiplayerClient : NSObject <NSURLSessionWebSocketDelegate>
+@property (nonatomic, copy) NSString *serverURL;
+@property (nonatomic, copy) NSString *roomCode;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic, copy) NSString *authToken;
+@property (nonatomic, assign) BOOL isConnected;
+@property (nonatomic, assign) BOOL shouldReconnect;
+@property (nonatomic, assign) BOOL hasPendingUpdate;
+@property (nonatomic, copy, nullable) NSString *peerId;
+@property (nonatomic, copy) NSString *statusText;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *peers;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *locks;
+@property (nonatomic, strong, nullable) NSDictionary *latestRevision;
+@property (nonatomic, assign) NSInteger lastPulledRev;
+@property (nonatomic, assign) uint64_t localSelectedLayerId;
+@property (nonatomic, assign) double lastSentPlayhead;
+@property (nonatomic, assign) uint64_t lastSentLayerId;
+@property (nonatomic, strong, nullable) NSURLSession *wsSession;
+@property (nonatomic, strong, nullable) NSURLSessionWebSocketTask *wsTask;
+@property (nonatomic, strong, nullable) NSTimer *presenceTimer;
+@property (nonatomic, strong, nullable) NSTimer *pingTimer;
+@property (nonatomic, assign) NSInteger reconnectAttempts;
++ (instancetype)shared;
+- (void)connect;
+- (void)disconnect;
+- (void)acquireLockForLayer:(uint64_t)layerId;
+- (void)releaseMyLock;
+- (void)jumpToPlayheadSeconds:(double)sec;
+- (void)pushActiveProjectFromVC:(UIViewController *)vc
+                       progress:(void (^ _Nullable)(NSString *status))progress
+                     completion:(void (^)(BOOL ok, NSString *message))completion;
+- (void)pullLatestRevisionWithProgress:(void (^ _Nullable)(NSString *status))progress
+                            completion:(void (^)(BOOL ok, NSString *message))completion;
+@end
+
+@implementation AMMultiplayerClient
+
++ (instancetype)shared {
+    static AMMultiplayerClient *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        inst = [[AMMultiplayerClient alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        _serverURL = [ud stringForKey:kAMMPServerURLKey] ?: @"";
+        _roomCode = [ud stringForKey:kAMMPRoomCodeKey] ?: @"studio1";
+        NSString *defName = [UIDevice currentDevice].name ?: @"Editor";
+        _displayName = [ud stringForKey:kAMMPDisplayNameKey] ?: defName;
+        _authToken = [ud stringForKey:kAMMPAuthTokenKey] ?: @"";
+        _statusText = @"Disconnected";
+        _peers = [NSMutableArray array];
+        _locks = [NSMutableDictionary dictionary];
+        _lastSentPlayhead = -1.0;
+    }
+    return self;
+}
+
+- (void)saveConfig {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setObject:self.serverURL ?: @"" forKey:kAMMPServerURLKey];
+    [ud setObject:self.roomCode ?: @"studio1" forKey:kAMMPRoomCodeKey];
+    [ud setObject:self.displayName ?: @"Editor" forKey:kAMMPDisplayNameKey];
+    [ud setObject:self.authToken ?: @"" forKey:kAMMPAuthTokenKey];
+}
+
+- (NSString *)normalizedHTTPBaseURL {
+    NSString *s = [self.serverURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
+    if ([s hasPrefix:@"ws://"]) s = [@"http://" stringByAppendingString:[s substringFromIndex:5]];
+    else if ([s hasPrefix:@"wss://"]) s = [@"https://" stringByAppendingString:[s substringFromIndex:6]];
+    else if (s.length > 0 && ![s hasPrefix:@"http://"] && ![s hasPrefix:@"https://"]) {
+        s = [@"http://" stringByAppendingString:s];
+    }
+    return s;
+}
+
+- (NSURL * _Nullable)buildWebSocketURL {
+    NSString *base = [self normalizedHTTPBaseURL];
+    if (base.length == 0) return nil;
+    NSString *wsBase = nil;
+    if ([base hasPrefix:@"https://"]) wsBase = [@"wss://" stringByAppendingString:[base substringFromIndex:8]];
+    else if ([base hasPrefix:@"http://"]) wsBase = [@"ws://" stringByAppendingString:[base substringFromIndex:7]];
+    else return nil;
+
+    NSCharacterSet *qAllow = [NSCharacterSet URLQueryAllowedCharacterSet];
+    NSString *room = [self.roomCode stringByAddingPercentEncodingWithAllowedCharacters:qAllow] ?: @"studio1";
+    NSString *name = [self.displayName stringByAddingPercentEncodingWithAllowedCharacters:qAllow] ?: @"Editor";
+    NSMutableString *full = [NSMutableString stringWithFormat:@"%@/ws?room=%@&name=%@", wsBase, room, name];
+    if (self.authToken.length > 0) {
+        NSString *tok = [self.authToken stringByAddingPercentEncodingWithAllowedCharacters:qAllow] ?: @"";
+        [full appendFormat:@"&token=%@", tok];
+    }
+    return [NSURL URLWithString:full];
+}
+
+- (void)postStateChanged {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:kAMMPNotificationStateChanged object:self];
+    });
+}
+
+- (void)connect {
+    [self saveConfig];
+    NSURL *wsURL = [self buildWebSocketURL];
+    if (!wsURL) {
+        self.statusText = @"Invalid Server URL";
+        [self postStateChanged];
+        return;
+    }
+
+    [self teardownSocketOnly];
+    self.shouldReconnect = YES;
+    self.statusText = @"Connecting...";
+    [self postStateChanged];
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+    cfg.waitsForConnectivity = YES;
+    self.wsSession = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:[NSOperationQueue mainQueue]];
+    self.wsTask = [self.wsSession webSocketTaskWithURL:wsURL];
+    [self.wsTask resume];
+    [self receiveNextMessage];
+}
+
+- (void)teardownSocketOnly {
+    [self.presenceTimer invalidate];
+    self.presenceTimer = nil;
+    [self.pingTimer invalidate];
+    self.pingTimer = nil;
+    if (self.wsTask) {
+        [self.wsTask cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+        self.wsTask = nil;
+    }
+    if (self.wsSession) {
+        [self.wsSession invalidateAndCancel];
+        self.wsSession = nil;
+    }
+    self.isConnected = NO;
+}
+
+- (void)disconnect {
+    self.shouldReconnect = NO;
+    self.reconnectAttempts = 0;
+    [self teardownSocketOnly];
+    [self.peers removeAllObjects];
+    [self.locks removeAllObjects];
+    self.peerId = nil;
+    self.statusText = @"Disconnected";
+    [self postStateChanged];
+}
+
+- (void)sendJSON:(NSDictionary *)obj {
+    if (!self.isConnected || !self.wsTask) return;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    if (!data) return;
+    NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!str) return;
+    NSURLSessionWebSocketMessage *msg = [[NSURLSessionWebSocketMessage alloc] initWithString:str];
+    [self.wsTask sendMessage:msg completionHandler:^(NSError * _Nullable err) {
+        (void)err;
+    }];
+}
+
+- (void)startTimers {
+    [self.presenceTimer invalidate];
+    [self.pingTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.presenceTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer * _Nonnull t) {
+        (void)t;
+        AMMultiplayerClient *s = weakSelf;
+        if (!s || !s.isConnected) return;
+        AVPlayer *p = gActivePreviewPlayer;
+        double sec = 0.0;
+        if (p) {
+            CMTime ct = p.currentTime;
+            if (CMTIME_IS_NUMERIC(ct)) {
+                double v = CMTimeGetSeconds(ct);
+                if (isfinite(v) && v >= 0.0) sec = v;
+            }
+        }
+        BOOL moved = (fabs(sec - s.lastSentPlayhead) >= 0.05) || (s.localSelectedLayerId != s.lastSentLayerId);
+        if (moved) {
+            s.lastSentPlayhead = sec;
+            s.lastSentLayerId = s.localSelectedLayerId;
+            [s sendJSON:@{
+                @"type": @"presence",
+                @"playheadSec": @(sec),
+                @"selectedLayerId": @(s.localSelectedLayerId),
+            }];
+        }
+    }];
+    self.pingTimer = [NSTimer scheduledTimerWithTimeInterval:15.0 repeats:YES block:^(NSTimer * _Nonnull t) {
+        (void)t;
+        AMMultiplayerClient *s = weakSelf;
+        if (!s || !s.isConnected) return;
+        [s sendJSON:@{@"type": @"ping"}];
+    }];
+}
+
+- (void)receiveNextMessage {
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionWebSocketTask *task = self.wsTask;
+    if (!task) return;
+    [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage * _Nullable message, NSError * _Nullable error) {
+        AMMultiplayerClient *s = weakSelf;
+        if (!s || s.wsTask != task) return;
+        if (error) {
+            [s handleSocketDrop:error.localizedDescription ?: @"Connection lost"];
+            return;
+        }
+        NSString *text = nil;
+        if (message.type == NSURLSessionWebSocketMessageTypeString) {
+            text = message.string;
+        } else if (message.data) {
+            text = [[NSString alloc] initWithData:message.data encoding:NSUTF8StringEncoding];
+        }
+        if (text.length > 0) {
+            id obj = [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                [s handleIncomingMessage:(NSDictionary *)obj];
+            }
+        }
+        [s receiveNextMessage];
+    }];
+}
+
+- (void)handleSocketDrop:(NSString *)reason {
+    [self teardownSocketOnly];
+    self.statusText = [NSString stringWithFormat:@"Reconnecting (%@)...", reason];
+    [self postStateChanged];
+    if (!self.shouldReconnect) {
+        self.statusText = @"Disconnected";
+        [self postStateChanged];
+        return;
+    }
+    self.reconnectAttempts++;
+    double delay = MIN(15.0, pow(1.8, (double)MIN(self.reconnectAttempts, 5)));
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.shouldReconnect && !self.isConnected) {
+            [self connect];
+        }
+    });
+}
+
+- (void)handleIncomingMessage:(NSDictionary *)msg {
+    NSString *type = [msg[@"type"] isKindOfClass:[NSString class]] ? msg[@"type"] : @"";
+    if ([type isEqualToString:@"welcome"]) {
+        self.peerId = [msg[@"peerId"] isKindOfClass:[NSString class]] ? msg[@"peerId"] : nil;
+    } else if ([type isEqualToString:@"room_state"]) {
+        NSArray *peers = [msg[@"peers"] isKindOfClass:[NSArray class]] ? msg[@"peers"] : @[];
+        self.peers = [peers mutableCopy];
+        NSDictionary *locks = [msg[@"locks"] isKindOfClass:[NSDictionary class]] ? msg[@"locks"] : @{};
+        self.locks = [locks mutableCopy];
+        if ([msg[@"latestRevision"] isKindOfClass:[NSDictionary class]]) {
+            self.latestRevision = msg[@"latestRevision"];
+            NSInteger rev = [self.latestRevision[@"rev"] integerValue];
+            if (rev > self.lastPulledRev) self.hasPendingUpdate = YES;
+        }
+        [self postStateChanged];
+    } else if ([type isEqualToString:@"peer_joined"]) {
+        NSDictionary *p = [msg[@"peer"] isKindOfClass:[NSDictionary class]] ? msg[@"peer"] : nil;
+        if (p) {
+            [self upsertPeer:p];
+            AMMPShowToast([NSString stringWithFormat:@"%@ joined %@", p[@"name"] ?: @"Peer", self.roomCode],
+                          AMMPColorFromHex(p[@"color"]));
+            [self postStateChanged];
+        }
+    } else if ([type isEqualToString:@"peer_left"]) {
+        NSString *pid = [msg[@"peerId"] isKindOfClass:[NSString class]] ? msg[@"peerId"] : @"";
+        for (NSInteger i = (NSInteger)self.peers.count - 1; i >= 0; --i) {
+            if ([self.peers[(NSUInteger)i][@"peerId"] isEqualToString:pid]) {
+                [self.peers removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+        [self postStateChanged];
+    } else if ([type isEqualToString:@"presence"]) {
+        NSDictionary *p = [msg[@"peer"] isKindOfClass:[NSDictionary class]] ? msg[@"peer"] : nil;
+        if (p) {
+            [self upsertPeer:p];
+            [self postStateChanged];
+        }
+    } else if ([type isEqualToString:@"locks_updated"]) {
+        NSDictionary *locks = [msg[@"locks"] isKindOfClass:[NSDictionary class]] ? msg[@"locks"] : @{};
+        self.locks = [locks mutableCopy];
+        [self postStateChanged];
+    } else if ([type isEqualToString:@"lock_denied"]) {
+        NSString *lid = [msg[@"layerId"] isKindOfClass:[NSString class]] ? msg[@"layerId"] : @"";
+        NSDictionary *holder = [msg[@"holder"] isKindOfClass:[NSDictionary class]] ? msg[@"holder"] : @{};
+        NSString *hName = holder[@"name"] ?: @"Another editor";
+        AMMPShowToast([NSString stringWithFormat:@"Layer #%@ is locked by %@", lid, hName],
+                      [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]);
+    } else if ([type isEqualToString:@"project_updated"]) {
+        NSDictionary *rev = [msg[@"revision"] isKindOfClass:[NSDictionary class]] ? msg[@"revision"] : nil;
+        if (rev) {
+            self.latestRevision = rev;
+            NSInteger revNum = [rev[@"rev"] integerValue];
+            if (revNum > self.lastPulledRev) {
+                self.hasPendingUpdate = YES;
+                NSString *author = rev[@"author"] ?: @"Peer";
+                if (![author isEqualToString:self.displayName]) {
+                    AMMPShowToast([NSString stringWithFormat:@"%@ pushed Rev #%ld — tap Collab to Pull", author, (long)revNum],
+                                  [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]);
+                }
+            }
+            [self postStateChanged];
+        }
+    }
+}
+
+- (void)upsertPeer:(NSDictionary *)peer {
+    NSString *pid = peer[@"peerId"];
+    if (![pid isKindOfClass:[NSString class]] || pid.length == 0) return;
+    for (NSUInteger i = 0; i < self.peers.count; ++i) {
+        if ([self.peers[i][@"peerId"] isEqualToString:pid]) {
+            self.peers[i] = peer;
+            return;
+        }
+    }
+    [self.peers addObject:peer];
+}
+
+- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didOpenWithProtocol:(NSString *)protocol {
+    (void)session; (void)protocol;
+    if (webSocketTask != self.wsTask) return;
+    self.isConnected = YES;
+    self.reconnectAttempts = 0;
+    self.statusText = [NSString stringWithFormat:@"Connected • %@", self.roomCode];
+    [self startTimers];
+    [self postStateChanged];
+    AMMPShowToast([NSString stringWithFormat:@"Connected to room %@", self.roomCode], AMAccentGreenColor());
+}
+
+- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode reason:(NSData *)reason {
+    (void)session; (void)closeCode; (void)reason;
+    if (webSocketTask != self.wsTask) return;
+    [self handleSocketDrop:@"Closed"];
+}
+
+- (void)acquireLockForLayer:(uint64_t)layerId {
+    if (layerId == 0) return;
+    self.localSelectedLayerId = layerId;
+    if (!self.isConnected) return;
+    NSString *lid = [NSString stringWithFormat:@"%llu", (unsigned long long)layerId];
+    NSDictionary *existing = self.locks[lid];
+    if (existing && self.peerId && ![existing[@"peerId"] isEqualToString:self.peerId]) {
+        AMMPShowToast([NSString stringWithFormat:@"Layer #%@ is locked by %@", lid, existing[@"name"] ?: @"Peer"],
+                      [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]);
+        return;
+    }
+    [self sendJSON:@{@"type": @"lock_acquire", @"layerId": lid}];
+}
+
+- (void)releaseMyLock {
+    self.localSelectedLayerId = 0;
+    if (!self.isConnected) return;
+    [self sendJSON:@{@"type": @"lock_release"}];
+}
+
+- (void)jumpToPlayheadSeconds:(double)sec {
+    AVPlayer *p = gActivePreviewPlayer;
+    if (!p || !isfinite(sec) || sec < 0.0) return;
+    CMTime target = CMTimeMakeWithSeconds(sec, 600);
+    [p seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    AMMPShowToast([NSString stringWithFormat:@"Jumped to %.2fs", sec], AMAccentGreenColor());
+}
+
+- (NSMutableURLRequest *)apiRequestForPath:(NSString *)apiPath method:(NSString *)method {
+    NSString *base = [self normalizedHTTPBaseURL];
+    NSURL *url = [NSURL URLWithString:[base stringByAppendingString:apiPath]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:60.0];
+    req.HTTPMethod = method;
+    if (self.authToken.length > 0) {
+        [req setValue:self.authToken forHTTPHeaderField:@"X-Auth-Token"];
+    }
+    return req;
+}
+
+- (NSData * _Nullable)syncHTTPRequest:(NSURLRequest *)req statusCode:(NSInteger *)outCode error:(NSError **)outErr {
+    __block NSData *respData = nil;
+    __block NSInteger code = 0;
+    __block NSError *reqErr = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        respData = data;
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+            code = ((NSHTTPURLResponse *)resp).statusCode;
+        }
+        reqErr = err;
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(65 * NSEC_PER_SEC)));
+    if (outCode) *outCode = code;
+    if (outErr) *outErr = reqErr;
+    return respData;
+}
+
+- (void)pushActiveProjectFromVC:(UIViewController *)vc
+                       progress:(void (^ _Nullable)(NSString *status))progress
+                     completion:(void (^)(BOOL ok, NSString *message))completion {
+    NSString *base = [self normalizedHTTPBaseURL];
+    if (base.length == 0 || self.roomCode.length == 0) {
+        completion(NO, @"Set Server URL and Room Code first.");
+        return;
+    }
+    NSDictionary *activeProj = AMResolveActiveEditorProject(vc);
+    NSString *xmlPath = [activeProj[@"path"] isKindOfClass:[NSString class]] ? activeProj[@"path"] : @"";
+    NSString *title = [activeProj[@"title"] isKindOfClass:[NSString class]] ? activeProj[@"title"] : @"Shared Project";
+    if (xmlPath.length == 0) {
+        completion(NO, @"No active project found on disk.");
+        return;
+    }
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto report = ^(NSString *s) {
+            if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(s); });
+        };
+        report(@"Reading project XML...");
+        NSString *xml = [NSString stringWithContentsOfFile:xmlPath encoding:NSUTF8StringEncoding error:nil];
+        if (xml.length == 0 || ![xml containsString:@"<scene"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"Project XML unreadable."); });
+            return;
+        }
+
+        NSString *libDir = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *mediaDir = [libDir stringByAppendingPathComponent:@"media"];
+        NSDictionary<NSString *, NSString *> *mediaIndex = AMBuildLocalFileIndex(@[mediaDir, docsDir], nil);
+        NSSet<NSString *> *fontExts = [NSSet setWithArray:@[@"ttf", @"otf", @"ttc", @"woff", @"woff2"]];
+        NSDictionary<NSString *, NSString *> *fontIndex = AMBuildLocalFileIndex(
+            @[docsDir, [libDir stringByAppendingPathComponent:@"fonts"], [libDir stringByAppendingPathComponent:@"Fonts"]],
+            fontExts);
+
+        NSRegularExpression *mediaAttrRx = [NSRegularExpression
+            regularExpressionWithPattern:@"(\\b(?:uri|src|fillImage|fillVideo)\\s*=\\s*\")([^\"]+)(\")"
+                                 options:0 error:nil];
+        NSRegularExpression *fontRefRx = [NSRegularExpression
+            regularExpressionWithPattern:@"imported\\?name=([^\"&<\\s]+)"
+                                 options:NSRegularExpressionCaseInsensitive error:nil];
+
+        NSMutableDictionary<NSString *, NSString *> *mediaMap = [NSMutableDictionary dictionary]; // flatName -> sha256
+        NSMutableDictionary<NSString *, NSString *> *fontMap = [NSMutableDictionary dictionary];  // fontName -> sha256
+        NSMutableDictionary<NSString *, NSString *> *hashToLocalPath = [NSMutableDictionary dictionary];
+
+        NSMutableString *rewritten = [xml mutableCopy];
+        NSArray<NSTextCheckingResult *> *matches = [mediaAttrRx matchesInString:xml options:0 range:NSMakeRange(0, xml.length)];
+        report(@"Hashing project media...");
+        for (NSInteger i = (NSInteger)matches.count - 1; i >= 0; --i) {
+            NSTextCheckingResult *m = matches[(NSUInteger)i];
+            NSString *val = [xml substringWithRange:[m rangeAtIndex:2]];
+            if (val.length == 0 || [val hasPrefix:@"http://"] || [val hasPrefix:@"https://"]) continue;
+            NSString *fname = [val lastPathComponent];
+            if ([val hasPrefix:@"ammp:"]) continue;
+            NSString *localPath = nil;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:val]) localPath = val;
+            else if (mediaIndex[fname]) localPath = mediaIndex[fname];
+            else if (mediaIndex[fname.lowercaseString]) localPath = mediaIndex[fname.lowercaseString];
+            if (!localPath) continue;
+
+            NSData *blob = [NSData dataWithContentsOfFile:localPath options:NSDataReadingMappedIfSafe error:nil];
+            if (blob.length == 0) continue;
+            NSString *sha = AMMPHexSHA256OfData(blob);
+            mediaMap[fname] = sha;
+            hashToLocalPath[sha] = localPath;
+            NSString *rep = [NSString stringWithFormat:@"ammp:%@/%@", sha, fname];
+            [rewritten replaceCharactersInRange:[m rangeAtIndex:2] withString:rep];
+        }
+
+        NSArray<NSTextCheckingResult *> *fMatches = [fontRefRx matchesInString:xml options:0 range:NSMakeRange(0, xml.length)];
+        for (NSTextCheckingResult *fm in fMatches) {
+            NSString *fName = [[xml substringWithRange:[fm rangeAtIndex:1]] stringByRemovingPercentEncoding] ?: @"";
+            NSString *localFont = fontIndex[fName] ?: fontIndex[fName.lowercaseString];
+            if (!localFont) continue;
+            NSData *blob = [NSData dataWithContentsOfFile:localFont options:NSDataReadingMappedIfSafe error:nil];
+            if (blob.length == 0) continue;
+            NSString *sha = AMMPHexSHA256OfData(blob);
+            fontMap[localFont.lastPathComponent] = sha;
+            hashToLocalPath[sha] = localFont;
+        }
+
+        // Check missing blobs on server
+        if (hashToLocalPath.count > 0) {
+            report(@"Checking server media cache...");
+            NSMutableURLRequest *chkReq = [self apiRequestForPath:@"/api/media/check" method:@"POST"];
+            chkReq.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"hashes": hashToLocalPath.allKeys} options:0 error:nil];
+            NSInteger code = 0; NSError *err = nil;
+            NSData *chkData = [self syncHTTPRequest:chkReq statusCode:&code error:&err];
+            if (err || code != 200 || !chkData) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, [NSString stringWithFormat:@"Media check failed (HTTP %ld)", (long)code]);
+                });
+                return;
+            }
+            NSDictionary *chkObj = [NSJSONSerialization JSONObjectWithData:chkData options:0 error:nil];
+            NSArray<NSString *> *missing = [chkObj[@"missing"] isKindOfClass:[NSArray class]] ? chkObj[@"missing"] : @[];
+            NSUInteger idx = 0;
+            for (NSString *sha in missing) {
+                idx++;
+                NSString *lp = hashToLocalPath[sha];
+                if (!lp) continue;
+                report([NSString stringWithFormat:@"Uploading media %lu/%lu...", (unsigned long)idx, (unsigned long)missing.count]);
+                NSData *blob = [NSData dataWithContentsOfFile:lp options:NSDataReadingMappedIfSafe error:nil];
+                NSMutableURLRequest *putReq = [self apiRequestForPath:[NSString stringWithFormat:@"/api/media/%@", sha] method:@"PUT"];
+                putReq.HTTPBody = blob;
+                NSInteger pCode = 0; NSError *pErr = nil;
+                [self syncHTTPRequest:putReq statusCode:&pCode error:&pErr];
+                if (pErr || pCode != 200) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        completion(NO, [NSString stringWithFormat:@"Upload failed for %@ (HTTP %ld)", lp.lastPathComponent, (long)pCode]);
+                    });
+                    return;
+                }
+            }
+        }
+
+        report(@"Pushing project revision...");
+        NSString *revPath = [NSString stringWithFormat:@"/api/rooms/%@/revision", self.roomCode];
+        NSMutableURLRequest *revReq = [self apiRequestForPath:revPath method:@"POST"];
+        NSDictionary *payload = @{
+            @"title": title,
+            @"author": self.displayName ?: @"Editor",
+            @"xml": rewritten,
+            @"mediaMap": mediaMap,
+            @"fontMap": fontMap,
+        };
+        revReq.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        NSInteger rCode = 0; NSError *rErr = nil;
+        NSData *rData = [self syncHTTPRequest:revReq statusCode:&rCode error:&rErr];
+        if (rErr || rCode != 200 || !rData) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, [NSString stringWithFormat:@"Revision push failed (HTTP %ld)", (long)rCode]);
+            });
+            return;
+        }
+        NSDictionary *rObj = [NSJSONSerialization JSONObjectWithData:rData options:0 error:nil];
+        NSDictionary *revMeta = [rObj[@"revision"] isKindOfClass:[NSDictionary class]] ? rObj[@"revision"] : nil;
+        NSInteger revNum = [revMeta[@"rev"] integerValue];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (revMeta) self.latestRevision = revMeta;
+            self.lastPulledRev = revNum;
+            self.hasPendingUpdate = NO;
+            [self postStateChanged];
+            completion(YES, [NSString stringWithFormat:@"Pushed Rev #%ld (%lu media)", (long)revNum, (unsigned long)mediaMap.count]);
+        });
+    });
+}
+
+- (void)pullLatestRevisionWithProgress:(void (^ _Nullable)(NSString *status))progress
+                            completion:(void (^)(BOOL ok, NSString *message))completion {
+    NSString *base = [self normalizedHTTPBaseURL];
+    if (base.length == 0 || self.roomCode.length == 0) {
+        completion(NO, @"Set Server URL and Room Code first.");
+        return;
+    }
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto report = ^(NSString *s) {
+            if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(s); });
+        };
+        report(@"Fetching latest revision...");
+        NSString *revPath = [NSString stringWithFormat:@"/api/rooms/%@/revision/latest", self.roomCode];
+        NSMutableURLRequest *getReq = [self apiRequestForPath:revPath method:@"GET"];
+        NSInteger code = 0; NSError *err = nil;
+        NSData *data = [self syncHTTPRequest:getReq statusCode:&code error:&err];
+        if (err || code != 200 || !data) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, code == 404 ? @"No revision pushed to this room yet." :
+                           [NSString stringWithFormat:@"Fetch failed (HTTP %ld)", (long)code]);
+            });
+            return;
+        }
+        NSDictionary *doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSString *xml = [doc[@"xml"] isKindOfClass:[NSString class]] ? doc[@"xml"] : @"";
+        if (xml.length == 0 || ![xml containsString:@"<scene"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"Invalid project XML from server."); });
+            return;
+        }
+        NSInteger revNum = [doc[@"rev"] integerValue];
+        NSDictionary *mediaMap = [doc[@"mediaMap"] isKindOfClass:[NSDictionary class]] ? doc[@"mediaMap"] : @{};
+        NSDictionary *fontMap = [doc[@"fontMap"] isKindOfClass:[NSDictionary class]] ? doc[@"fontMap"] : @{};
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *libDir = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *mediaDir = [libDir stringByAppendingPathComponent:@"media"];
+        NSString *fontsDir = [libDir stringByAppendingPathComponent:@"fonts"];
+        [fm createDirectoryAtPath:mediaDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtPath:fontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSMutableString *localXML = [xml mutableCopy];
+        NSUInteger dlCount = 0;
+        for (NSString *fname in mediaMap) {
+            NSString *sha = mediaMap[fname];
+            if (![sha isKindOfClass:[NSString class]] || sha.length < 16) continue;
+            NSString *localFileName = [NSString stringWithFormat:@"%@_%@", [sha substringToIndex:12], fname];
+            NSString *destPath = [mediaDir stringByAppendingPathComponent:localFileName];
+            if (![fm fileExistsAtPath:destPath]) {
+                dlCount++;
+                report([NSString stringWithFormat:@"Downloading %@...", fname]);
+                NSMutableURLRequest *bReq = [self apiRequestForPath:[NSString stringWithFormat:@"/api/media/%@", sha] method:@"GET"];
+                NSInteger bCode = 0; NSError *bErr = nil;
+                NSData *blob = [self syncHTTPRequest:bReq statusCode:&bCode error:&bErr];
+                if (!bErr && bCode == 200 && blob.length > 0) {
+                    [blob writeToFile:destPath atomically:YES];
+                }
+            }
+            NSString *token = [NSString stringWithFormat:@"ammp:%@/%@", sha, fname];
+            NSString *relRef = [NSString stringWithFormat:@"media/%@", localFileName];
+            [localXML replaceOccurrencesOfString:token withString:relRef options:0 range:NSMakeRange(0, localXML.length)];
+        }
+
+        for (NSString *fontName in fontMap) {
+            NSString *sha = fontMap[fontName];
+            if (![sha isKindOfClass:[NSString class]] || sha.length < 16) continue;
+            NSString *destPath = [fontsDir stringByAppendingPathComponent:fontName];
+            if (![fm fileExistsAtPath:destPath]) {
+                NSMutableURLRequest *bReq = [self apiRequestForPath:[NSString stringWithFormat:@"/api/media/%@", sha] method:@"GET"];
+                NSInteger bCode = 0; NSError *bErr = nil;
+                NSData *blob = [self syncHTTPRequest:bReq statusCode:&bCode error:&bErr];
+                if (!bErr && bCode == 200 && blob.length > 0) {
+                    [blob writeToFile:destPath atomically:YES];
+                }
+            }
+        }
+
+        NSString *safeRoom = [self.roomCode stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+        NSString *projPath = [libDir stringByAppendingPathComponent:[NSString stringWithFormat:@"MP_%@.xml", safeRoom]];
+        NSError *wErr = nil;
+        if (![localXML writeToFile:projPath atomically:YES encoding:NSUTF8StringEncoding error:&wErr]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, wErr.localizedDescription ?: @"Failed to write local XML.");
+            });
+            return;
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.lastPulledRev = revNum;
+            self.hasPendingUpdate = NO;
+            [self postStateChanged];
+            AMOpenLocalProjectInMainVC(projPath);
+            completion(YES, [NSString stringWithFormat:@"Pulled Rev #%ld (%lu new blobs)", (long)revNum, (unsigned long)dlCount]);
+        });
+    });
+}
+
+@end
+
+// --- Multiplayer Settings Sheet (Room Config, Connect, Push/Pull) ---
+
+@interface AMMultiplayerRoomVC : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) UITextField *serverField;
+@property (nonatomic, strong) UITextField *roomField;
+@property (nonatomic, strong) UITextField *nameField;
+@property (nonatomic, strong) UITextField *tokenField;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *connectBtn;
+@property (nonatomic, strong) UILabel *progressLabel;
+@end
+
+@implementation AMMultiplayerRoomVC
+
+- (UITextField *)makeFieldWithPlaceholder:(NSString *)ph text:(NSString *)text secure:(BOOL)secure {
+    UITextField *tf = [[UITextField alloc] init];
+    tf.translatesAutoresizingMaskIntoConstraints = NO;
+    tf.backgroundColor = AMInputSurfaceColor();
+    tf.textColor = [UIColor whiteColor];
+    tf.font = AMThemeFont(14.0, UIFontWeightRegular);
+    tf.layer.cornerRadius = 10.0;
+    tf.layer.borderWidth = 1.0;
+    tf.layer.borderColor = AMBorderColor().CGColor;
+    tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    tf.secureTextEntry = secure;
+    tf.delegate = self;
+    tf.text = text;
+    tf.attributedPlaceholder = [[NSAttributedString alloc] initWithString:ph
+                                                               attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.35]}];
+    UIView *pad = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)];
+    tf.leftView = pad;
+    tf.leftViewMode = UITextFieldViewModeAlways;
+    [tf.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    return tf;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = AMBgColor();
+    self.title = @"Multiplayer Room";
+
+    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                          target:self
+                                                                          action:@selector(onTapDone)];
+    done.tintColor = AMAccentGreenColor();
+    self.navigationItem.rightBarButtonItem = done;
+
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    UIScrollView *sv = [[UIScrollView alloc] init];
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:sv];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12.0;
+    [sv addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [sv.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [sv.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [sv.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [sv.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [stack.topAnchor constraintEqualToAnchor:sv.topAnchor constant:16.0],
+        [stack.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:16.0],
+        [stack.trailingAnchor constraintEqualToAnchor:sv.trailingAnchor constant:-16.0],
+        [stack.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-24.0],
+        [stack.widthAnchor constraintEqualToAnchor:sv.widthAnchor constant:-32.0],
+    ]];
+
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.layer.cornerRadius = 10.0;
+    self.statusLabel.clipsToBounds = YES;
+    self.statusLabel.backgroundColor = AMSurfaceColor();
+    [self.statusLabel.heightAnchor constraintEqualToConstant:36.0].active = YES;
+    [stack addArrangedSubview:self.statusLabel];
+
+    self.serverField = [self makeFieldWithPlaceholder:@"Server URL (e.g. https://xxx.trycloudflare.com)" text:mp.serverURL secure:NO];
+    self.serverField.keyboardType = UIKeyboardTypeURL;
+    self.roomField = [self makeFieldWithPlaceholder:@"Room Code (e.g. studio1)" text:mp.roomCode secure:NO];
+    self.nameField = [self makeFieldWithPlaceholder:@"Display Name" text:mp.displayName secure:NO];
+    self.tokenField = [self makeFieldWithPlaceholder:@"Optional Auth Token" text:mp.authToken secure:YES];
+    [stack addArrangedSubview:self.serverField];
+    [stack addArrangedSubview:self.roomField];
+    [stack addArrangedSubview:self.nameField];
+    [stack addArrangedSubview:self.tokenField];
+
+    self.connectBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.connectBtn.layer.cornerRadius = 12.0;
+    self.connectBtn.titleLabel.font = AMThemeFont(15.0, UIFontWeightSemibold);
+    [self.connectBtn setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+    [self.connectBtn.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    [self.connectBtn addTarget:self action:@selector(onTapConnect) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:self.connectBtn];
+
+    UIStackView *syncRow = [[UIStackView alloc] init];
+    syncRow.axis = UILayoutConstraintAxisHorizontal;
+    syncRow.distribution = UIStackViewDistributionFillEqually;
+    syncRow.spacing = 10.0;
+
+    UIButton *pushBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    pushBtn.backgroundColor = AMSurfaceColor();
+    pushBtn.layer.cornerRadius = 12.0;
+    pushBtn.layer.borderWidth = 1.0;
+    pushBtn.layer.borderColor = AMBorderColor().CGColor;
+    pushBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    [pushBtn setTitle:@"Push Project" forState:UIControlStateNormal];
+    [pushBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [pushBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [pushBtn addTarget:self action:@selector(onTapPush) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *pullBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    pullBtn.backgroundColor = AMSurfaceColor();
+    pullBtn.layer.cornerRadius = 12.0;
+    pullBtn.layer.borderWidth = 1.0;
+    pullBtn.layer.borderColor = AMBorderColor().CGColor;
+    pullBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    [pullBtn setTitle:@"Pull Latest" forState:UIControlStateNormal];
+    [pullBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [pullBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [pullBtn addTarget:self action:@selector(onTapPull) forControlEvents:UIControlEventTouchUpInside];
+
+    [syncRow addArrangedSubview:pushBtn];
+    [syncRow addArrangedSubview:pullBtn];
+    [stack addArrangedSubview:syncRow];
+
+    self.progressLabel = [[UILabel alloc] init];
+    self.progressLabel.font = AMThemeFont(12.5, UIFontWeightRegular);
+    self.progressLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    self.progressLabel.textAlignment = NSTextAlignmentCenter;
+    self.progressLabel.numberOfLines = 0;
+    [stack addArrangedSubview:self.progressLabel];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshUI) name:kAMMPNotificationStateChanged object:nil];
+    [self refreshUI];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
+
+- (void)applyFields {
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    mp.serverURL = self.serverField.text ?: @"";
+    mp.roomCode = self.roomField.text.length ? self.roomField.text : @"studio1";
+    mp.displayName = self.nameField.text.length ? self.nameField.text : @"Editor";
+    mp.authToken = self.tokenField.text ?: @"";
+}
+
+- (void)refreshUI {
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    if (mp.isConnected) {
+        self.statusLabel.text = [NSString stringWithFormat:@"● %@ (%lu online)", mp.statusText, (unsigned long)mp.peers.count];
+        self.statusLabel.textColor = AMAccentGreenColor();
+        [self.connectBtn setTitle:@"Disconnect" forState:UIControlStateNormal];
+        self.connectBtn.backgroundColor = [UIColor colorWithRed:0.95 green:0.35 blue:0.38 alpha:1.0];
+        [self.connectBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    } else {
+        self.statusLabel.text = [NSString stringWithFormat:@"○ %@", mp.statusText ?: @"Disconnected"];
+        self.statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.6];
+        [self.connectBtn setTitle:@"Connect to Room" forState:UIControlStateNormal];
+        self.connectBtn.backgroundColor = AMAccentGreenColor();
+        [self.connectBtn setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+    }
+}
+
+- (void)onTapConnect {
+    [self.view endEditing:YES];
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    if (mp.isConnected) {
+        [mp disconnect];
+    } else {
+        [self applyFields];
+        [mp connect];
+    }
+}
+
+- (void)onTapPush {
+    [self.view endEditing:YES];
+    [self applyFields];
+    self.progressLabel.text = @"Starting push...";
+    [[AMMultiplayerClient shared] pushActiveProjectFromVC:self progress:^(NSString *s) {
+        self.progressLabel.text = s;
+    } completion:^(BOOL ok, NSString *msg) {
+        self.progressLabel.text = msg;
+        AMMPShowToast(msg, ok ? AMAccentGreenColor() : [UIColor systemRedColor]);
+    }];
+}
+
+- (void)onTapPull {
+    [self.view endEditing:YES];
+    [self applyFields];
+    self.progressLabel.text = @"Starting pull...";
+    [[AMMultiplayerClient shared] pullLatestRevisionWithProgress:^(NSString *s) {
+        self.progressLabel.text = s;
+    } completion:^(BOOL ok, NSString *msg) {
+        self.progressLabel.text = msg;
+        AMMPShowToast(msg, ok ? AMAccentGreenColor() : [UIColor systemRedColor]);
+        if (ok) [self dismissViewControllerAnimated:YES completion:nil];
+    }];
+}
+
+- (void)onTapDone {
+    [self applyFields];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+// --- In-Editor Live Collab HUD Sheet ---
+
+@interface AMMultiplayerHUDVC : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *pullBtn;
+@end
+
+@implementation AMMultiplayerHUDVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = AMBgColor();
+    self.title = @"Live Collab";
+
+    UIBarButtonItem *cfgBtn = [[UIBarButtonItem alloc] initWithTitle:@"Room"
+                                                               style:UIBarButtonItemStylePlain
+                                                              target:self
+                                                              action:@selector(onTapRoomConfig)];
+    cfgBtn.tintColor = AMAccentGreenColor();
+    self.navigationItem.leftBarButtonItem = cfgBtn;
+
+    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                          target:self
+                                                                          action:@selector(onTapDone)];
+    done.tintColor = [UIColor whiteColor];
+    self.navigationItem.rightBarButtonItem = done;
+
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusLabel.font = AMThemeFont(12.5, UIFontWeightMedium);
+    self.statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.75];
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:self.statusLabel];
+
+    UIStackView *btnRow = [[UIStackView alloc] init];
+    btnRow.translatesAutoresizingMaskIntoConstraints = NO;
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+    btnRow.spacing = 8.0;
+    [self.view addSubview:btnRow];
+
+    UIButton *pushBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    pushBtn.backgroundColor = AMAccentGreenColor();
+    pushBtn.layer.cornerRadius = 10.0;
+    pushBtn.titleLabel.font = AMThemeFont(13.5, UIFontWeightSemibold);
+    [pushBtn setTitle:@"Push" forState:UIControlStateNormal];
+    [pushBtn setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+    [pushBtn addTarget:self action:@selector(onTapPush) forControlEvents:UIControlEventTouchUpInside];
+
+    self.pullBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.pullBtn.backgroundColor = AMSurfaceColor();
+    self.pullBtn.layer.cornerRadius = 10.0;
+    self.pullBtn.layer.borderWidth = 1.0;
+    self.pullBtn.layer.borderColor = AMBorderColor().CGColor;
+    self.pullBtn.titleLabel.font = AMThemeFont(13.5, UIFontWeightSemibold);
+    [self.pullBtn setTitle:@"Pull Latest" forState:UIControlStateNormal];
+    [self.pullBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.pullBtn addTarget:self action:@selector(onTapPull) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *unlockBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    unlockBtn.backgroundColor = AMSurfaceColor();
+    unlockBtn.layer.cornerRadius = 10.0;
+    unlockBtn.layer.borderWidth = 1.0;
+    unlockBtn.layer.borderColor = AMBorderColor().CGColor;
+    unlockBtn.titleLabel.font = AMThemeFont(13.0, UIFontWeightMedium);
+    [unlockBtn setTitle:@"Unlock" forState:UIControlStateNormal];
+    [unlockBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [unlockBtn addTarget:self action:@selector(onTapUnlock) forControlEvents:UIControlEventTouchUpInside];
+
+    [btnRow addArrangedSubview:pushBtn];
+    [btnRow addArrangedSubview:self.pullBtn];
+    [btnRow addArrangedSubview:unlockBtn];
+
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.tableView.backgroundColor = AMBgColor();
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    [self.view addSubview:self.tableView];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.statusLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8.0],
+        [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [btnRow.topAnchor constraintEqualToAnchor:self.statusLabel.bottomAnchor constant:10.0],
+        [btnRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [btnRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [btnRow.heightAnchor constraintEqualToConstant:38.0],
+        [self.tableView.topAnchor constraintEqualToAnchor:btnRow.bottomAnchor constant:8.0],
+        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshHUD) name:kAMMPNotificationStateChanged object:nil];
+    [self refreshHUD];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)refreshHUD {
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    self.statusLabel.text = mp.isConnected
+        ? [NSString stringWithFormat:@"● %@ • %lu peers • %lu locks", mp.roomCode, (unsigned long)mp.peers.count, (unsigned long)mp.locks.count]
+        : @"○ Not connected — tap Room to join";
+    NSInteger rev = [mp.latestRevision[@"rev"] integerValue];
+    NSString *pullTitle = rev > 0 ? [NSString stringWithFormat:@"Pull #%ld%@", (long)rev, mp.hasPendingUpdate ? @" •" : @""] : @"Pull Latest";
+    [self.pullBtn setTitle:pullTitle forState:UIControlStateNormal];
+    self.pullBtn.layer.borderColor = mp.hasPendingUpdate
+        ? [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0].CGColor
+        : AMBorderColor().CGColor;
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    return section == 0 ? @"Live Peers (Tap to Jump Playhead)" : @"Active Layer Locks";
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    if (section == 0) return MAX(1, (NSInteger)mp.peers.count);
+    return MAX(1, (NSInteger)mp.locks.count);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"MPHUDCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"MPHUDCell"];
+        cell.backgroundColor = AMSurfaceColor();
+        cell.textLabel.textColor = [UIColor whiteColor];
+        cell.detailTextLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    }
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    if (indexPath.section == 0) {
+        if (mp.peers.count == 0) {
+            cell.textLabel.text = @"No peers connected";
+            cell.detailTextLabel.text = @"Tap Room in top-left to connect";
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else {
+            NSDictionary *p = mp.peers[(NSUInteger)indexPath.row];
+            double ph = [p[@"playheadSec"] doubleValue];
+            uint64_t lid = [p[@"selectedLayerId"] unsignedLongLongValue];
+            BOOL isMe = [p[@"peerId"] isEqualToString:mp.peerId];
+            cell.textLabel.text = [NSString stringWithFormat:@"● %@%@", p[@"name"] ?: @"Peer", isMe ? @" (You)" : @""];
+            cell.textLabel.textColor = AMMPColorFromHex(p[@"color"]);
+            cell.detailTextLabel.text = lid > 0
+                ? [NSString stringWithFormat:@"Playhead: %.2fs  •  Layer #%llu", ph, (unsigned long long)lid]
+                : [NSString stringWithFormat:@"Playhead: %.2fs", ph];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
+    } else {
+        NSArray<NSString *> *keys = [mp.locks.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        if (keys.count == 0) {
+            cell.textLabel.text = @"No active layer locks";
+            cell.textLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+            cell.detailTextLabel.text = @"Selecting a layer locks it automatically";
+        } else {
+            NSString *lid = keys[(NSUInteger)indexPath.row];
+            NSDictionary *info = mp.locks[lid];
+            cell.textLabel.text = [NSString stringWithFormat:@"Layer #%@", lid];
+            cell.textLabel.textColor = [UIColor whiteColor];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"Locked by %@", info[@"name"] ?: @"Peer"];
+        }
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 0) return;
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    if ((NSUInteger)indexPath.row >= mp.peers.count) return;
+    NSDictionary *p = mp.peers[(NSUInteger)indexPath.row];
+    double ph = [p[@"playheadSec"] doubleValue];
+    [mp jumpToPlayheadSeconds:ph];
+}
+
+- (void)onTapPush {
+    self.statusLabel.text = @"Pushing...";
+    [[AMMultiplayerClient shared] pushActiveProjectFromVC:self progress:^(NSString *s) {
+        self.statusLabel.text = s;
+    } completion:^(BOOL ok, NSString *msg) {
+        self.statusLabel.text = msg;
+        AMMPShowToast(msg, ok ? AMAccentGreenColor() : [UIColor systemRedColor]);
+    }];
+}
+
+- (void)onTapPull {
+    self.statusLabel.text = @"Pulling...";
+    [[AMMultiplayerClient shared] pullLatestRevisionWithProgress:^(NSString *s) {
+        self.statusLabel.text = s;
+    } completion:^(BOOL ok, NSString *msg) {
+        self.statusLabel.text = msg;
+        AMMPShowToast(msg, ok ? AMAccentGreenColor() : [UIColor systemRedColor]);
+        if (ok) [self dismissViewControllerAnimated:YES completion:nil];
+    }];
+}
+
+- (void)onTapUnlock {
+    [[AMMultiplayerClient shared] releaseMyLock];
+    AMMPShowToast(@"Released layer lock", AMAccentGreenColor());
+}
+
+- (void)onTapRoomConfig {
+    AMMultiplayerRoomVC *rvc = [[AMMultiplayerRoomVC alloc] init];
+    [self.navigationController pushViewController:rvc animated:YES];
+}
+
+- (void)onTapDone {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+// --- Presenters & Editor Toolbar Collab Button ---
+
+static void AMPresentMultiplayerRoomFromVC(UIViewController *vc) {
+    if (!vc) return;
+    AMMultiplayerRoomVC *rvc = [[AMMultiplayerRoomVC alloc] init];
+    UINavigationController *nc = [[UINavigationController alloc] initWithRootViewController:rvc];
+    nc.modalPresentationStyle = UIModalPresentationPageSheet;
+    [vc presentViewController:nc animated:YES completion:nil];
+}
+
+static void AMPresentMultiplayerHUDFromVC(UIViewController *vc) {
+    if (!vc) return;
+    AMMultiplayerHUDVC *hvc = [[AMMultiplayerHUDVC alloc] init];
+    UINavigationController *nc = [[UINavigationController alloc] initWithRootViewController:hvc];
+    nc.modalPresentationStyle = UIModalPresentationPageSheet;
+    [vc presentViewController:nc animated:YES completion:nil];
+}
+
+static const void *kAMMPControlBarBtnKey = &kAMMPControlBarBtnKey;
+static const void *kAMMPControlBarDotKey = &kAMMPControlBarDotKey;
+static const void *kAMMPControlBarVCKey = &kAMMPControlBarVCKey;
+
+@interface AMMultiplayerToolbarHelper : NSObject
++ (void)onTapToolbarButton:(UIButton *)btn;
++ (void)updateButtonDot:(UIButton *)btn;
+@end
+
+@implementation AMMultiplayerToolbarHelper
+
++ (void)onTapToolbarButton:(UIButton *)btn {
+    UIViewController *vc = objc_getAssociatedObject(btn, kAMMPControlBarVCKey);
+    if (!vc) {
+        UIWindow *w = AMMPKeyWindow();
+        vc = w.rootViewController;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+    }
+    if (!vc) return;
+    AMPresentMultiplayerHUDFromVC(vc);
+}
+
++ (void)updateButtonDot:(UIButton *)btn {
+    UIView *dot = objc_getAssociatedObject(btn, kAMMPControlBarDotKey);
+    if (!dot) return;
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    if (mp.hasPendingUpdate) {
+        dot.backgroundColor = [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]; // amber
+    } else if (mp.isConnected) {
+        dot.backgroundColor = AMAccentGreenColor(); // green
+    } else {
+        dot.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.35]; // gray
+    }
+}
+
+@end
+
+static void AMAttachMultiplayerToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack) {
+    if (!controlBarVC || !anchorBtn) return;
+    if (objc_getAssociatedObject(controlBarVC, kAMMPControlBarBtnKey) != nil) return;
+
+    UIButton *mpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    mpBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    mpBtn.accessibilityLabel = @"Multiplayer Collab";
+    mpBtn.tintColor = [UIColor whiteColor];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightMedium];
+        [mpBtn setImage:[UIImage systemImageNamed:@"person.2" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [mpBtn setTitle:@"MP" forState:UIControlStateNormal];
+    }
+
+    UIView *dot = [[UIView alloc] init];
+    dot.translatesAutoresizingMaskIntoConstraints = NO;
+    dot.layer.cornerRadius = 3.5;
+    dot.userInteractionEnabled = NO;
+    [mpBtn addSubview:dot];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [mpBtn.widthAnchor constraintEqualToConstant:30.0],
+        [mpBtn.heightAnchor constraintEqualToConstant:30.0],
+        [dot.widthAnchor constraintEqualToConstant:7.0],
+        [dot.heightAnchor constraintEqualToConstant:7.0],
+        [dot.topAnchor constraintEqualToAnchor:mpBtn.topAnchor constant:4.0],
+        [dot.trailingAnchor constraintEqualToAnchor:mpBtn.trailingAnchor constant:-2.0],
+    ]];
+
+    objc_setAssociatedObject(mpBtn, kAMMPControlBarDotKey, dot, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(mpBtn, kAMMPControlBarVCKey, controlBarVC, OBJC_ASSOCIATION_ASSIGN);
+    [mpBtn addTarget:[AMMultiplayerToolbarHelper class]
+              action:@selector(onTapToolbarButton:)
+    forControlEvents:UIControlEventTouchUpInside];
+
+    if (stack && [stack.arrangedSubviews containsObject:anchorBtn]) {
+        NSUInteger idx = [stack.arrangedSubviews indexOfObject:anchorBtn];
+        [stack insertArrangedSubview:mpBtn atIndex:idx + 1];
+    } else if (anchorBtn.superview) {
+        [anchorBtn.superview addSubview:mpBtn];
+        [NSLayoutConstraint activateConstraints:@[
+            [mpBtn.leadingAnchor constraintEqualToAnchor:anchorBtn.trailingAnchor constant:4.0],
+            [mpBtn.centerYAnchor constraintEqualToAnchor:anchorBtn.centerYAnchor],
+        ]];
+    }
+
+    [AMMultiplayerToolbarHelper updateButtonDot:mpBtn];
+    __weak UIButton *weakBtn = mpBtn;
+    [[NSNotificationCenter defaultCenter] addObserverForName:kAMMPNotificationStateChanged
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        UIButton *b = weakBtn;
+        if (b) [AMMultiplayerToolbarHelper updateButtonDot:b];
+    }];
+
+    objc_setAssociatedObject(controlBarVC, kAMMPControlBarBtnKey, mpBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void AMMultiplayerNotifySelectedLayer(uint64_t layerId) {
+    if (layerId == 0) return;
+    [[AMMultiplayerClient shared] acquireLockForLayer:layerId];
+}
+
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
     NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:kAMPreviewQualityKey];
@@ -21698,7 +23081,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-14";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-15";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
