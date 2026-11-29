@@ -64,20 +64,20 @@ struct AC_ImageParams {
 };
 
         
-fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderInput &ac [[buffer(0)]], constant AC_ShaderParams &p [[buffer(1)]]
+fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderInput &ac [[buffer(0)]], constant AC_ShaderParams &_acP [[buffer(1)]]
     , texture2d<half> tex_inputImg [[texture(0)]]
 ) {
     float4 gl_FragColor = float4(0.0);
     AC_ImageInfo inputImg = { tex_inputImg, float2(1080, 1350) };
-    float2 centerPoint = p.centerPoint;
-    float strength = p.strength;
-    float alpha = p.alpha;
-    float bias = p.bias;
-    bool adaptive = p.adaptive;
-    int32_t rmode = p.rmode;
-    int32_t gmode = p.gmode;
-    int32_t bmode = p.bmode;
-    int32_t amode = p.amode;
+    float2 centerPoint = _acP.centerPoint;
+    float strength = _acP.strength;
+    float alpha = _acP.alpha;
+    float bias = _acP.bias;
+    bool adaptive = _acP.adaptive;
+    int32_t rmode = _acP.rmode;
+    int32_t gmode = _acP.gmode;
+    int32_t bmode = _acP.bmode;
+    int32_t amode = _acP.amode;
     float2 acScreenNorm = ac.screenNorm; float2 acLayerNorm = ac.layerNorm; float2 acScreenSize = ac.screenSize; float2 acPreviewSize = ac.previewSize; float2 acLayerSize = ac.layerSize; float2 acLayerCenter = ac.layerCenter; float2 acLayerCenterNorm = ac.layerCenterNorm; float2 acLayerPivot = ac.layerPivot; float2 acVelocity = ac.velocity; float acAngularVelocity = ac.angularVelocity; float acScaleVelocity = ac.scaleVelocity; int32_t acPass = ac.pass; float4x4 acLayerToScreen = ac.layerToScreen; float4x4 acScreenToLayer = ac.screenToLayer;
     (void)acScreenNorm; (void)acLayerNorm; (void)acScreenSize; (void)acPreviewSize; (void)acLayerSize; (void)acLayerCenter; (void)acLayerCenterNorm; (void)acLayerPivot; (void)acVelocity; (void)acAngularVelocity; (void)acScaleVelocity; (void)acPass; (void)acLayerToScreen; (void)acScreenToLayer;
 

@@ -75,7 +75,7 @@ struct AC_ImageParams {
         }
 
         
-fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderInput &ac [[buffer(0)]], constant AC_ShaderParams &p [[buffer(1)]]
+fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderInput &ac [[buffer(0)]], constant AC_ShaderParams &_acP [[buffer(1)]]
     , texture2d<half> tex_inputImg [[texture(0)]]
     , texture2d<half> tex_comp [[texture(1)]]
     , texture2d<half> tex_xDistBuf [[texture(2)]]
@@ -84,11 +84,11 @@ fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderI
     AC_ImageInfo inputImg = { tex_inputImg, float2(1080, 1350) };
     AC_ImageInfo comp = { tex_comp, float2(1080, 1350) };
     AC_ImageInfo xDistBuf = { tex_xDistBuf, float2(1080, 1350) };
-    float radius = p.radius;
-    float alpha = p.alpha;
-    float hardness = p.hardness;
-    float4 color = p.color;
-    int32_t blendMode = p.blendMode;
+    float radius = _acP.radius;
+    float alpha = _acP.alpha;
+    float hardness = _acP.hardness;
+    float4 color = _acP.color;
+    int32_t blendMode = _acP.blendMode;
     float2 acScreenNorm = ac.screenNorm; float2 acLayerNorm = ac.layerNorm; float2 acScreenSize = ac.screenSize; float2 acPreviewSize = ac.previewSize; float2 acLayerSize = ac.layerSize; float2 acLayerCenter = ac.layerCenter; float2 acLayerCenterNorm = ac.layerCenterNorm; float2 acLayerPivot = ac.layerPivot; float2 acVelocity = ac.velocity; float acAngularVelocity = ac.angularVelocity; float acScaleVelocity = ac.scaleVelocity; int32_t acPass = ac.pass; float4x4 acLayerToScreen = ac.layerToScreen; float4x4 acScreenToLayer = ac.screenToLayer;
     (void)acScreenNorm; (void)acLayerNorm; (void)acScreenSize; (void)acPreviewSize; (void)acLayerSize; (void)acLayerCenter; (void)acLayerCenterNorm; (void)acLayerPivot; (void)acVelocity; (void)acAngularVelocity; (void)acScaleVelocity; (void)acPass; (void)acLayerToScreen; (void)acScreenToLayer;
 

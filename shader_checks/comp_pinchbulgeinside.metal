@@ -60,7 +60,7 @@ struct AC_ImageParams {
 };
 struct ShaderEnv {
     constant AC_FragShaderInput &ac;
-    constant AC_ShaderParams &p;
+    constant AC_ShaderParams &_acP;
     AC_ImageInfo inputImg;
     float4 gl_FragColor;
     float2 centerPoint;
@@ -126,10 +126,10 @@ struct ShaderEnv {
         
     }
 };
-fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderInput &ac [[buffer(0)]], constant AC_ShaderParams &p [[buffer(1)]]
+fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderInput &ac [[buffer(0)]], constant AC_ShaderParams &_acP [[buffer(1)]]
     , texture2d<half> tex_inputImg [[texture(0)]]
 ) {
-    ShaderEnv env = { ac, p, { tex_inputImg, float2(1080, 1350) }, float4(0.0), p.centerPoint, p.strength, p.radius, p.feather, p.gaussian, ac.screenNorm, ac.layerNorm, ac.screenSize, ac.previewSize, ac.layerSize, ac.layerCenter, ac.layerCenterNorm, ac.layerPivot, ac.velocity, ac.angularVelocity, ac.scaleVelocity, ac.pass, ac.layerToScreen, ac.screenToLayer };
+    ShaderEnv env = { ac, _acP, { tex_inputImg, float2(1080, 1350) }, float4(0.0), _acP.centerPoint, _acP.strength, _acP.radius, _acP.feather, _acP.gaussian, ac.screenNorm, ac.layerNorm, ac.screenSize, ac.previewSize, ac.layerSize, ac.layerCenter, ac.layerCenterNorm, ac.layerPivot, ac.velocity, ac.angularVelocity, ac.scaleVelocity, ac.pass, ac.layerToScreen, ac.screenToLayer };
     env.run();
     return env.gl_FragColor;
 }
