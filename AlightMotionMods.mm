@@ -503,10 +503,14 @@ static const void *kAMQualityButtonAssocKey = &kAMQualityButtonAssocKey;
 
 static void AMAttachMultiplayerToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack);
 static void AMMultiplayerNotifySelectedLayer(uint64_t layerId);
+static void AMTimeRemapRegisterControlBarVC(UIViewController *vc);
 
 static void AMHook_previewControlBarViewDidLoad(id self, SEL _cmd) {
     if (gOrigPreviewControlBarViewDidLoad) {
         ((void (*)(id, SEL))gOrigPreviewControlBarViewDidLoad)(self, _cmd);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        AMTimeRemapRegisterControlBarVC((UIViewController *)self);
     }
     if (objc_getAssociatedObject(self, kAMQualityButtonAssocKey) != nil) return;
 
@@ -27289,11 +27293,26 @@ static void AMAttachOpticalFlowToEditSpeedVC(UIViewController *vc) {
 //   a [Speed | Time Remap] switcher (zero overlap with Optical Flow controls).
 
 static NSString *const kAMTimeRemapDefaultsKey = @"AMModTimeRemapV1";
+static NSString *const kAMTimeRemapDidRestoreNotification = @"AMTimeRemapDidRestoreNotification";
 static const void *kAMTimeRemapPanelAssocKey = &kAMTimeRemapPanelAssocKey;
 
 static volatile uint8_t gAMTimeRemapAnyEnabledFlag = 0;
 static volatile uint8_t gAMTimeRemapAnyGroupEnabledFlag = 0;
 static int32_t gAMTimeRemapSceneElIdOff = -1;
+static BOOL gAMTimeRemapEditorVisible = NO;
+static NSInteger gAMTimeRemapPendingUndoCount = 0;
+static NSHashTable<UIViewController *> *gAMPreviewControlBarVCs = nil;
+
+static void AMTimeRemapRefreshUndoRedoButtons(void);
+
+static void AMTimeRemapRegisterControlBarVC(UIViewController *vc) {
+    if (!vc) return;
+    if (!gAMPreviewControlBarVCs) {
+        gAMPreviewControlBarVCs = [NSHashTable weakObjectsHashTable];
+    }
+    [gAMPreviewControlBarVCs addObject:vc];
+    AMTimeRemapRefreshUndoRedoButtons();
+}
 
 @interface AMTimeRemapKeyframe : NSObject <NSCopying>
 @property (nonatomic, assign) double compNorm; // [0.0, 1.0] X-axis (comp time fraction on layer)
@@ -27545,10 +27564,19 @@ static double AMTimeRemapEvalCurve(AMTimeRemapEntry *entry, double compNorm, dou
 @interface AMTimeRemapStore : NSObject {
     os_unfair_lock _lock;
     NSMutableDictionary<NSString *, AMTimeRemapEntry *> *_byElementId;
+    NSMutableArray<NSDictionary<NSString *, AMTimeRemapEntry *> *> *_undoStack;
+    NSMutableArray<NSDictionary<NSString *, AMTimeRemapEntry *> *> *_redoStack;
 }
 + (instancetype)shared;
 - (AMTimeRemapEntry *)entryForElementId:(uint64_t)elementId;
 - (void)saveEntry:(AMTimeRemapEntry *)entry;
+- (void)saveEntry:(AMTimeRemapEntry *)entry recordUndo:(BOOL)recordUndo;
+- (void)pushUndoSnapshot:(NSDictionary<NSString *, AMTimeRemapEntry *> *)snapshot;
+- (NSDictionary<NSString *, AMTimeRemapEntry *> *)copySnapshot;
+- (BOOL)canUndo;
+- (BOOL)canRedo;
+- (BOOL)undo;
+- (BOOL)redo;
 - (BOOL)hasAnyEnabled;
 - (AMTimeRemapEntry *)resolveVideoOrGroupForAssetKey:(NSString *)assetKey
                                           compTimeMs:(int64_t)compTimeMs
@@ -27572,10 +27600,45 @@ static double AMTimeRemapEvalCurve(AMTimeRemapEntry *entry, double compNorm, dou
     if (self) {
         _lock = OS_UNFAIR_LOCK_INIT;
         _byElementId = [NSMutableDictionary dictionary];
+        _undoStack = [NSMutableArray array];
+        _redoStack = [NSMutableArray array];
         [self loadFromDefaultsLocked];
         [self refreshAtomicFlagsLocked];
     }
     return self;
+}
+
+- (NSDictionary<NSString *, AMTimeRemapEntry *> *)deepCopyMapLocked {
+    NSMutableDictionary<NSString *, AMTimeRemapEntry *> *snap = [NSMutableDictionary dictionaryWithCapacity:_byElementId.count];
+    for (NSString *k in _byElementId) {
+        snap[k] = [_byElementId[k] copy];
+    }
+    return snap;
+}
+
+- (NSDictionary<NSString *, AMTimeRemapEntry *> *)copySnapshot {
+    os_unfair_lock_lock(&_lock);
+    NSDictionary<NSString *, AMTimeRemapEntry *> *snap = [self deepCopyMapLocked];
+    os_unfair_lock_unlock(&_lock);
+    return snap;
+}
+
+- (void)pushUndoSnapshotLocked:(NSDictionary<NSString *, AMTimeRemapEntry *> *)snap {
+    if (!snap) return;
+    [_undoStack addObject:snap];
+    if (_undoStack.count > 40) {
+        [_undoStack removeObjectAtIndex:0];
+    }
+    [_redoStack removeAllObjects];
+    gAMTimeRemapPendingUndoCount++;
+}
+
+- (void)pushUndoSnapshot:(NSDictionary<NSString *, AMTimeRemapEntry *> *)snapshot {
+    if (!snapshot) return;
+    os_unfair_lock_lock(&_lock);
+    [self pushUndoSnapshotLocked:snapshot];
+    os_unfair_lock_unlock(&_lock);
+    AMTimeRemapRefreshUndoRedoButtons();
 }
 
 - (void)refreshAtomicFlagsLocked {
@@ -27653,15 +27716,81 @@ static double AMTimeRemapEvalCurve(AMTimeRemapEntry *entry, double compNorm, dou
 }
 
 - (void)saveEntry:(AMTimeRemapEntry *)entry {
+    [self saveEntry:entry recordUndo:NO];
+}
+
+- (void)saveEntry:(AMTimeRemapEntry *)entry recordUndo:(BOOL)recordUndo {
     if (!entry || entry.elementId == 0) return;
     AMTimeRemapEntry *stored = [entry copy];
     [stored sortAndNormalizeKeyframes];
     NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)stored.elementId];
     os_unfair_lock_lock(&_lock);
+    if (recordUndo) {
+        [self pushUndoSnapshotLocked:[self deepCopyMapLocked]];
+    }
     _byElementId[key] = stored;
     [self saveToDefaultsLocked];
     [self refreshAtomicFlagsLocked];
     os_unfair_lock_unlock(&_lock);
+    if (recordUndo) {
+        AMTimeRemapRefreshUndoRedoButtons();
+    }
+}
+
+- (BOOL)canUndo {
+    os_unfair_lock_lock(&_lock);
+    BOOL ok = (_undoStack.count > 0);
+    os_unfair_lock_unlock(&_lock);
+    return ok;
+}
+
+- (BOOL)canRedo {
+    os_unfair_lock_lock(&_lock);
+    BOOL ok = (_redoStack.count > 0);
+    os_unfair_lock_unlock(&_lock);
+    return ok;
+}
+
+- (BOOL)undo {
+    os_unfair_lock_lock(&_lock);
+    if (_undoStack.count == 0) {
+        os_unfair_lock_unlock(&_lock);
+        return NO;
+    }
+    NSDictionary<NSString *, AMTimeRemapEntry *> *cur = [self deepCopyMapLocked];
+    [_redoStack addObject:cur];
+    NSDictionary<NSString *, AMTimeRemapEntry *> *prev = _undoStack.lastObject;
+    [_undoStack removeLastObject];
+    [_byElementId removeAllObjects];
+    for (NSString *k in prev) {
+        _byElementId[k] = [prev[k] copy];
+    }
+    [self saveToDefaultsLocked];
+    [self refreshAtomicFlagsLocked];
+    os_unfair_lock_unlock(&_lock);
+    if (gAMTimeRemapPendingUndoCount > 0) gAMTimeRemapPendingUndoCount--;
+    return YES;
+}
+
+- (BOOL)redo {
+    os_unfair_lock_lock(&_lock);
+    if (_redoStack.count == 0) {
+        os_unfair_lock_unlock(&_lock);
+        return NO;
+    }
+    NSDictionary<NSString *, AMTimeRemapEntry *> *cur = [self deepCopyMapLocked];
+    [_undoStack addObject:cur];
+    NSDictionary<NSString *, AMTimeRemapEntry *> *next = _redoStack.lastObject;
+    [_redoStack removeLastObject];
+    [_byElementId removeAllObjects];
+    for (NSString *k in next) {
+        _byElementId[k] = [next[k] copy];
+    }
+    [self saveToDefaultsLocked];
+    [self refreshAtomicFlagsLocked];
+    os_unfair_lock_unlock(&_lock);
+    gAMTimeRemapPendingUndoCount++;
+    return YES;
 }
 
 - (BOOL)hasAnyEnabled {
@@ -27898,6 +28027,78 @@ static void AMTimeRemapRegisterGroupHook(void) {
     *slot = (uintptr_t)&AMGroupTimeRemapOverride;
 }
 
+// --- Native Undo/Redo Integration (PreviewControlBarVC) ---
+
+static void AMTimeRemapRefreshUndoRedoButtons(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AMTimeRemapRefreshUndoRedoButtons();
+        });
+        return;
+    }
+    if (!gAMPreviewControlBarVCs) return;
+    BOOL trUndo = [[AMTimeRemapStore shared] canUndo];
+    BOOL trRedo = [[AMTimeRemapStore shared] canRedo];
+    for (UIViewController *vc in gAMPreviewControlBarVCs) {
+        if (!vc) continue;
+        @try {
+            SEL undoSel = NSSelectorFromString(@"undoButton");
+            SEL redoSel = NSSelectorFromString(@"redoButton");
+            if (trUndo && [vc respondsToSelector:undoSel]) {
+                UIButton *b = ((UIButton *(*)(id, SEL))objc_msgSend)(vc, undoSel);
+                if ([b isKindOfClass:[UIButton class]]) {
+                    b.enabled = YES;
+                    b.alpha = 1.0;
+                }
+            }
+            if (trRedo && [vc respondsToSelector:redoSel]) {
+                UIButton *b = ((UIButton *(*)(id, SEL))objc_msgSend)(vc, redoSel);
+                if ([b isKindOfClass:[UIButton class]]) {
+                    b.enabled = YES;
+                    b.alpha = 1.0;
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+}
+
+static IMP gOrigPreviewControlBarUndo = NULL;
+static IMP gOrigPreviewControlBarRedo = NULL;
+
+static void AMHook_previewControlBarUndo(id self, SEL _cmd, id sender) {
+    AMTimeRemapStore *store = [AMTimeRemapStore shared];
+    if ([store canUndo] && (gAMTimeRemapEditorVisible || gAMTimeRemapPendingUndoCount > 0)) {
+        if ([store undo]) {
+            [[AMOpticalFlowMetalEngine shared] invalidateCaches];
+            [[NSNotificationCenter defaultCenter] postNotificationName:kAMTimeRemapDidRestoreNotification object:nil];
+            AMRequestCoalescedPreviewRedraw();
+            AMTimeRemapRefreshUndoRedoButtons();
+            return;
+        }
+    }
+    if (gOrigPreviewControlBarUndo) {
+        ((void (*)(id, SEL, id))gOrigPreviewControlBarUndo)(self, _cmd, sender);
+    }
+    AMTimeRemapRefreshUndoRedoButtons();
+}
+
+static void AMHook_previewControlBarRedo(id self, SEL _cmd, id sender) {
+    AMTimeRemapStore *store = [AMTimeRemapStore shared];
+    if ([store canRedo] && gAMTimeRemapEditorVisible) {
+        if ([store redo]) {
+            [[AMOpticalFlowMetalEngine shared] invalidateCaches];
+            [[NSNotificationCenter defaultCenter] postNotificationName:kAMTimeRemapDidRestoreNotification object:nil];
+            AMRequestCoalescedPreviewRedraw();
+            AMTimeRemapRefreshUndoRedoButtons();
+            return;
+        }
+    }
+    if (gOrigPreviewControlBarRedo) {
+        ((void (*)(id, SEL, id))gOrigPreviewControlBarRedo)(self, _cmd, sender);
+    }
+    AMTimeRemapRefreshUndoRedoButtons();
+}
+
 // --- Interactive After Effects Bezier Value Graph View ---
 
 typedef NS_ENUM(NSInteger, AMTRDragMode) {
@@ -27911,7 +28112,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 @property (nonatomic, strong) AMTimeRemapEntry *entry;
 @property (nonatomic, assign) double playheadNorm; // [0, 1]
 @property (nonatomic, assign) NSInteger selectedKfIndex;
-@property (nonatomic, copy) void (^onCurveChanged)(BOOL finished);
+@property (nonatomic, copy) void (^onCurveChanged)(BOOL finished, NSDictionary<NSString *, AMTimeRemapEntry *> * _Nullable preDragSnap);
 @property (nonatomic, copy) void (^onSelectionChanged)(void);
 - (void)reloadGraph;
 @end
@@ -27919,6 +28120,8 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 @implementation AMTimeRemapGraphView {
     AMTRDragMode _dragMode;
     NSInteger _dragIdx;
+    BOOL _didMutateDuringDrag;
+    NSDictionary<NSString *, AMTimeRemapEntry *> *_preDragSnapshot;
     UITapGestureRecognizer *_doubleTapGR;
 }
 
@@ -27926,7 +28129,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = AMBgColor();
-        self.layer.cornerRadius = 8.0;
+        self.layer.cornerRadius = 10.0;
         self.layer.borderWidth = 0.75;
         self.layer.borderColor = AMBorderColor().CGColor;
         self.clipsToBounds = YES;
@@ -27935,6 +28138,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
         _playheadNorm = 0.0;
         _dragMode = AMTRDragNone;
         _dragIdx = -1;
+        _didMutateDuringDrag = NO;
 
         _doubleTapGR = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onDoubleTap:)];
         _doubleTapGR.numberOfTapsRequired = 2;
@@ -27951,7 +28155,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 }
 
 - (CGRect)plotRect {
-    return CGRectInset(self.bounds, 26.0, 16.0);
+    return CGRectInset(self.bounds, 28.0, 20.0);
 }
 
 - (CGPoint)pointForCompNorm:(double)cn srcSec:(double)ss {
@@ -27997,10 +28201,10 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
     double cn = 0.0, ss = 0.0;
     [self compNorm:&cn srcSec:&ss forPoint:pt];
     cn = fmin(fmax(cn, 0.02), 0.98);
-    // Avoid duplicating an existing keyframe within 2%
     for (AMTimeRemapKeyframe *kf in _entry.keyframes) {
         if (fabs(kf.compNorm - cn) < 0.025) return;
     }
+    NSDictionary *snap = [[AMTimeRemapStore shared] copySnapshot];
     AMTimeRemapKeyframe *newKf = [AMTimeRemapKeyframe kfWithCompNorm:cn srcSec:ss outX:0.42 outY:0.0 inX:0.58 inY:1.0];
     [_entry.keyframes addObject:newKf];
     [_entry sortAndNormalizeKeyframes];
@@ -28008,7 +28212,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
     _selectedKfIndex = (idx != NSNotFound) ? (NSInteger)idx : 0;
     [self setNeedsDisplay];
     if (self.onSelectionChanged) self.onSelectionChanged();
-    if (self.onCurveChanged) self.onCurveChanged(YES);
+    if (self.onCurveChanged) self.onCurveChanged(YES, snap);
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -28018,6 +28222,8 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 
     _dragMode = AMTRDragNone;
     _dragIdx = -1;
+    _didMutateDuringDrag = NO;
+    _preDragSnapshot = [[AMTimeRemapStore shared] copySnapshot];
 
     // 1. Check active segment Bezier handles first (32pt hit radius)
     NSInteger segIdx = [self activeSegmentIndex];
@@ -28026,20 +28232,20 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
         CGPoint hIn = [self handlePointForSegment:segIdx isOut:NO];
         CGFloat dOut = hypot(pt.x - hOut.x, pt.y - hOut.y);
         CGFloat dIn = hypot(pt.x - hIn.x, pt.y - hIn.y);
-        if (dOut <= 28.0 && dOut <= dIn) {
+        if (dOut <= 32.0 && dOut <= dIn) {
             _dragMode = AMTRDragOutHandle;
             _dragIdx = segIdx;
             return;
         }
-        if (dIn <= 28.0) {
+        if (dIn <= 32.0) {
             _dragMode = AMTRDragInHandle;
             _dragIdx = segIdx;
             return;
         }
     }
 
-    // 2. Check keyframe diamonds (30pt hit radius)
-    CGFloat bestDist = 30.0;
+    // 2. Check keyframe diamonds (32pt hit radius)
+    CGFloat bestDist = 32.0;
     NSInteger bestKf = -1;
     for (NSUInteger i = 0; i < _entry.keyframes.count; ++i) {
         AMTimeRemapKeyframe *kf = _entry.keyframes[i];
@@ -28070,6 +28276,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
             break;
         }
     }
+    _preDragSnapshot = nil;
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -28082,8 +28289,6 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
         double cn = 0.0, ss = 0.0;
         [self compNorm:&cn srcSec:&ss forPoint:pt];
 
-        // First & last keyframes stay pinned to comp start/end X (0.0 / 1.0) and move freely in Y (Source Time)
-        // Interior keyframes move freely in both X (clamped between neighbors) and Y (Source Time)
         if (_dragIdx == 0) {
             kf.compNorm = 0.0;
         } else if (_dragIdx == (NSInteger)_entry.keyframes.count - 1) {
@@ -28094,8 +28299,9 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
             kf.compNorm = fmin(fmax(cn, minCN), maxCN);
         }
         kf.srcSec = fmin(fmax(ss, 0.0), fmax(0.05, _entry.srcDurSec));
+        _didMutateDuringDrag = YES;
         [self setNeedsDisplay];
-        if (self.onCurveChanged) self.onCurveChanged(NO);
+        if (self.onCurveChanged) self.onCurveChanged(NO, nil);
     } else if ((_dragMode == AMTRDragOutHandle || _dragMode == AMTRDragInHandle) &&
                _dragIdx >= 0 && _dragIdx + 1 < (NSInteger)_entry.keyframes.count) {
         AMTimeRemapKeyframe *k0 = _entry.keyframes[(NSUInteger)_dragIdx];
@@ -28115,17 +28321,21 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
             k0.inX = hx;
             k0.inY = hy;
         }
+        _didMutateDuringDrag = YES;
         [self setNeedsDisplay];
-        if (self.onCurveChanged) self.onCurveChanged(NO);
+        if (self.onCurveChanged) self.onCurveChanged(NO, nil);
     }
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
-    BOOL wasDragging = (_dragMode != AMTRDragNone);
+    BOOL wasDragging = (_dragMode != AMTRDragNone) && _didMutateDuringDrag;
+    NSDictionary *snap = wasDragging ? _preDragSnapshot : nil;
     _dragMode = AMTRDragNone;
     _dragIdx = -1;
-    if (wasDragging && self.onCurveChanged) self.onCurveChanged(YES);
+    _didMutateDuringDrag = NO;
+    _preDragSnapshot = nil;
+    if (wasDragging && self.onCurveChanged) self.onCurveChanged(YES, snap);
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -28140,7 +28350,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
     CGRect r = [self plotRect];
     if (r.size.width < 10.0 || r.size.height < 10.0) return;
 
-    // 1. Subtle 4x4 grid
+    // 1. Subtle 4x4 grid matching native AM Easing Curve
     CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.08].CGColor);
     CGContextSetLineWidth(ctx, 0.75);
     for (int i = 0; i <= 4; ++i) {
@@ -28157,7 +28367,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
     CGFloat dash[] = {3.0f, 3.0f};
     CGContextSaveGState(ctx);
     CGContextSetLineDash(ctx, 0.0, dash, 2);
-    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.16].CGColor);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.15].CGColor);
     CGContextSetLineWidth(ctx, 1.0);
     CGContextMoveToPoint(ctx, r.origin.x, CGRectGetMaxY(r));
     CGContextAddLineToPoint(ctx, CGRectGetMaxX(r), r.origin.y);
@@ -28166,22 +28376,33 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 
     // 3. Axis labels
     NSDictionary *axisAttrs = @{
-        NSFontAttributeName: AMThemeFont(8.5, UIFontWeightMedium),
-        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.55 alpha:1.0]
+        NSFontAttributeName: AMThemeFont(9.0, UIFontWeightMedium),
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.52 alpha:1.0]
     };
     double srcMax = fmax(0.05, _entry ? _entry.srcDurSec : 1.0);
     double layerDur = _entry ? fmax(0.05, (double)(_entry.endTimeMs - _entry.startTimeMs) / 1000.0) : 1.0;
-    [[NSString stringWithFormat:@"%.1fs", srcMax] drawAtPoint:CGPointMake(3.0, r.origin.y - 4.0) withAttributes:axisAttrs];
-    [@"0s" drawAtPoint:CGPointMake(6.0, CGRectGetMaxY(r) - 6.0) withAttributes:axisAttrs];
-    [[NSString stringWithFormat:@"%.1fs", layerDur] drawAtPoint:CGPointMake(CGRectGetMaxX(r) - 20.0, CGRectGetMaxY(r) + 2.0) withAttributes:axisAttrs];
-    [@"Comp" drawAtPoint:CGPointMake(CGRectGetMidX(r) - 12.0, CGRectGetMaxY(r) + 2.0) withAttributes:axisAttrs];
+    [[NSString stringWithFormat:@"%.1fs", srcMax] drawAtPoint:CGPointMake(4.0, r.origin.y - 5.0) withAttributes:axisAttrs];
+    [@"0s" drawAtPoint:CGPointMake(6.0, CGRectGetMaxY(r) - 7.0) withAttributes:axisAttrs];
+    [[NSString stringWithFormat:@"%.1fs", layerDur] drawAtPoint:CGPointMake(CGRectGetMaxX(r) - 22.0, CGRectGetMaxY(r) + 3.0) withAttributes:axisAttrs];
 
     if (!_entry || _entry.keyframes.count < 2) return;
 
     BOOL active = _entry.enabled;
     NSArray<AMTimeRemapKeyframe *> *kfs = _entry.keyframes;
 
-    // 4. Draw Bezier Value Curve segment-by-segment (color coded: green=fwd, amber=freeze, red=reverse)
+    // 4. Dotted vertical playhead line (matching AM native graph playhead)
+    CGFloat phX = r.origin.x + (CGFloat)fmin(fmax(_playheadNorm, 0.0), 1.0) * r.size.width;
+    CGFloat phDash[] = {2.5f, 2.5f};
+    CGContextSaveGState(ctx);
+    CGContextSetLineDash(ctx, 0.0, phDash, 2);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.60].CGColor);
+    CGContextSetLineWidth(ctx, 1.25);
+    CGContextMoveToPoint(ctx, phX, r.origin.y);
+    CGContextAddLineToPoint(ctx, phX, CGRectGetMaxY(r));
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // 5. Bezier Value Curve segment-by-segment
     for (NSUInteger i = 0; i + 1 < kfs.count; ++i) {
         AMTimeRemapKeyframe *k0 = kfs[i];
         AMTimeRemapKeyframe *k1 = kfs[i + 1];
@@ -28190,19 +28411,19 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
         if (!active) {
             segColor = [UIColor colorWithWhite:0.55 alpha:0.6];
         } else if (fabs(dv) < 0.005) {
-            segColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.10 alpha:1.0]; // Freeze (amber)
+            segColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.10 alpha:1.0];
         } else if (dv < 0.0) {
-            segColor = [UIColor colorWithRed:1.0 green:0.32 blue:0.28 alpha:1.0]; // Reverse (red-orange)
+            segColor = [UIColor colorWithRed:1.0 green:0.32 blue:0.28 alpha:1.0];
         } else {
-            segColor = AMAccentGreenColor(); // Forward
+            segColor = AMAccentGreenColor();
         }
 
         CGContextSaveGState(ctx);
         CGContextSetStrokeColorWithColor(ctx, segColor.CGColor);
-        CGContextSetLineWidth(ctx, ((NSInteger)i == [self activeSegmentIndex]) ? 2.6 : 2.0);
+        CGContextSetLineWidth(ctx, ((NSInteger)i == [self activeSegmentIndex]) ? 3.2 : 2.2);
         CGContextSetLineCap(ctx, kCGLineCapRound);
 
-        const int steps = 40;
+        const int steps = 48;
         for (int sIdx = 0; sIdx <= steps; ++sIdx) {
             double u = (double)sIdx / (double)steps;
             double cn = k0.compNorm + (k1.compNorm - k0.compNorm) * u;
@@ -28222,17 +28443,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
         CGContextRestoreGState(ctx);
     }
 
-    // 5. Playhead vertical line
-    CGFloat phX = r.origin.x + (CGFloat)fmin(fmax(_playheadNorm, 0.0), 1.0) * r.size.width;
-    CGContextSaveGState(ctx);
-    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.65].CGColor);
-    CGContextSetLineWidth(ctx, 1.2);
-    CGContextMoveToPoint(ctx, phX, r.origin.y);
-    CGContextAddLineToPoint(ctx, phX, CGRectGetMaxY(r));
-    CGContextStrokePath(ctx);
-    CGContextRestoreGState(ctx);
-
-    // 6. Active segment Bezier tangent lines & draggable handles
+    // 6. Active segment Bezier tangent lines & large white circular handles (matching native AM Graph Editor)
     NSInteger segIdx = [self activeSegmentIndex];
     if (active && segIdx >= 0 && segIdx + 1 < (NSInteger)kfs.count) {
         AMTimeRemapKeyframe *k0 = kfs[(NSUInteger)segIdx];
@@ -28242,9 +28453,8 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
         CGPoint hOut = [self handlePointForSegment:segIdx isOut:YES];
         CGPoint hIn = [self handlePointForSegment:segIdx isOut:NO];
 
-        UIColor *handleColor = [UIColor colorWithRed:0.35 green:0.82 blue:1.0 alpha:1.0];
-        CGContextSetStrokeColorWithColor(ctx, [handleColor colorWithAlphaComponent:0.75].CGColor);
-        CGContextSetLineWidth(ctx, 1.25);
+        CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.88].CGColor);
+        CGContextSetLineWidth(ctx, 2.0);
         CGContextMoveToPoint(ctx, p0.x, p0.y);
         CGContextAddLineToPoint(ctx, hOut.x, hOut.y);
         CGContextMoveToPoint(ctx, p1.x, p1.y);
@@ -28253,11 +28463,11 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 
         CGPoint handles[2] = { hOut, hIn };
         for (int h = 0; h < 2; ++h) {
-            CGRect hr = CGRectMake(handles[h].x - 5.5, handles[h].y - 5.5, 11.0, 11.0);
-            CGContextSetFillColorWithColor(ctx, handleColor.CGColor);
+            CGRect hr = CGRectMake(handles[h].x - 7.5, handles[h].y - 7.5, 15.0, 15.0);
+            CGContextSetFillColorWithColor(ctx, [UIColor whiteColor].CGColor);
             CGContextFillEllipseInRect(ctx, hr);
-            CGContextSetStrokeColorWithColor(ctx, [UIColor whiteColor].CGColor);
-            CGContextSetLineWidth(ctx, 1.2);
+            CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.12 alpha:0.6].CGColor);
+            CGContextSetLineWidth(ctx, 1.0);
             CGContextStrokeEllipseInRect(ctx, hr);
         }
     }
@@ -28267,7 +28477,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
         AMTimeRemapKeyframe *kf = kfs[i];
         CGPoint kp = [self pointForCompNorm:kf.compNorm srcSec:kf.srcSec];
         BOOL isSel = ((NSInteger)i == _selectedKfIndex);
-        CGFloat rad = isSel ? 6.5 : 5.0;
+        CGFloat rad = isSel ? 7.5 : 5.5;
 
         CGContextSaveGState(ctx);
         CGContextMoveToPoint(ctx, kp.x, kp.y - rad);
@@ -28280,7 +28490,7 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
                                 : (isSel ? AMAccentGreenColor() : [UIColor whiteColor]);
         CGContextSetFillColorWithColor(ctx, fill.CGColor);
         CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.08 alpha:0.9].CGColor);
-        CGContextSetLineWidth(ctx, 1.2);
+        CGContextSetLineWidth(ctx, 1.3);
         CGContextDrawPath(ctx, kCGPathFillStroke);
         CGContextRestoreGState(ctx);
     }
@@ -28288,18 +28498,22 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 
 @end
 
-// --- Native SpeedControl Time Remap Panel Controller ---
+// --- Native SpeedControl Time Remap Panel Controller (Full-Dock AM Graph Editor) ---
 
 @interface AMTimeRemapPanelController : NSObject
 @property (nonatomic, weak) UIViewController *speedVC;
+@property (nonatomic, weak) UIView *hostDockView;
 @property (nonatomic, strong) UISegmentedControl *modeSegment;
 @property (nonatomic, strong) UIView *remapContainer;
+@property (nonatomic, strong) UIButton *backButton;
 @property (nonatomic, strong) UIButton *enableButton;
-@property (nonatomic, strong) UIButton *prevKfButton;
 @property (nonatomic, strong) UIButton *kfToggleButton;
-@property (nonatomic, strong) UIButton *nextKfButton;
+@property (nonatomic, strong) UIButton *reverseButton;
+@property (nonatomic, strong) UIButton *morePresetButton;
+@property (nonatomic, strong) UIButton *prevKfButton;
 @property (nonatomic, strong) UILabel *readoutLabel;
-@property (nonatomic, strong) UIButton *presetButton;
+@property (nonatomic, strong) UIButton *nextKfButton;
+@property (nonatomic, strong) NSArray<UIButton *> *presetButtons;
 @property (nonatomic, strong) AMTimeRemapGraphView *graphView;
 @property (nonatomic, strong) AMTimeRemapEntry *currentEntry;
 @property (nonatomic, strong) NSTimer *playheadTimer;
@@ -28311,17 +28525,62 @@ typedef NS_ENUM(NSInteger, AMTRDragMode) {
 
 @implementation AMTimeRemapPanelController
 
-static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
+static UIButton *AMTRMakeDockButton(NSString *title, CGFloat fontSize, id target, SEL action) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.translatesAutoresizingMaskIntoConstraints = NO;
-    b.backgroundColor = AMSurfaceColor();
-    b.layer.cornerRadius = 6.0;
-    b.layer.borderWidth = 0.75;
-    b.layer.borderColor = AMBorderColor().CGColor;
-    b.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    b.backgroundColor = [UIColor clearColor];
+    b.layer.cornerRadius = 8.0;
+    b.titleLabel.font = AMThemeFont(fontSize, UIFontWeightSemibold);
     [b setTitle:title forState:UIControlStateNormal];
     [b setTitleColor:[UIColor colorWithWhite:0.90 alpha:1.0] forState:UIControlStateNormal];
     [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    b.tag = tag;
+    b.backgroundColor = AMInputSurfaceColor();
+    b.layer.cornerRadius = 8.0;
+    b.layer.borderWidth = 1.0;
+    b.layer.borderColor = AMBorderColor().CGColor;
+    [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    if (tag == 0) {
+        // Linear
+        [path moveToPoint:CGPointMake(9, 31)];
+        [path addLineToPoint:CGPointMake(31, 9)];
+    } else if (tag == 1) {
+        // Smooth S-Curve (Easy Ease)
+        [path moveToPoint:CGPointMake(9, 31)];
+        [path addCurveToPoint:CGPointMake(31, 9) controlPoint1:CGPointMake(24, 31) controlPoint2:CGPointMake(16, 9)];
+    } else if (tag == 2) {
+        // Slow -> Fast
+        [path moveToPoint:CGPointMake(9, 31)];
+        [path addCurveToPoint:CGPointMake(31, 9) controlPoint1:CGPointMake(26, 31) controlPoint2:CGPointMake(30, 22)];
+    } else if (tag == 3) {
+        // Fast -> Slow
+        [path moveToPoint:CGPointMake(9, 31)];
+        [path addCurveToPoint:CGPointMake(31, 9) controlPoint1:CGPointMake(10, 18) controlPoint2:CGPointMake(14, 9)];
+    } else {
+        // Freeze Mid
+        [path moveToPoint:CGPointMake(8, 31)];
+        [path addLineToPoint:CGPointMake(15, 20)];
+        [path addLineToPoint:CGPointMake(25, 20)];
+        [path addLineToPoint:CGPointMake(32, 9)];
+    }
+
+    CAShapeLayer *shape = [CAShapeLayer layer];
+    shape.path = path.CGPath;
+    shape.fillColor = [UIColor clearColor].CGColor;
+    shape.strokeColor = [UIColor colorWithWhite:0.86 alpha:1.0].CGColor;
+    shape.lineWidth = 2.0;
+    shape.lineCap = kCALineCapRound;
+    shape.lineJoin = kCALineJoinRound;
+    shape.name = @"curveIcon";
+    [b.layer addSublayer:shape];
     return b;
 }
 
@@ -28336,7 +28595,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
             _modeSegment.selectedSegmentTintColor = AMAccentGreenColor();
         }
         [_modeSegment setTitleTextAttributes:@{
-            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.80 alpha:1.0],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.82 alpha:1.0],
             NSFontAttributeName: AMThemeFont(11.0, UIFontWeightMedium)
         } forState:UIControlStateNormal];
         [_modeSegment setTitleTextAttributes:@{
@@ -28347,86 +28606,170 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
 
         _remapContainer = [[UIView alloc] init];
         _remapContainer.translatesAutoresizingMaskIntoConstraints = NO;
-        _remapContainer.backgroundColor = [UIColor clearColor];
+        _remapContainer.backgroundColor = AMSurfaceColor();
         _remapContainer.hidden = YES;
 
-        _enableButton = AMTRMakeMiniButton(@"○ OFF", self, @selector(onToggleEnable:));
-        _enableButton.contentEdgeInsets = UIEdgeInsetsMake(0, 7, 0, 7);
+        // Left sidebar controls (matching native Graph Editor)
+        _backButton = AMTRMakeDockButton(@"‹", 28.0, self, @selector(onBackTapped:));
+        _enableButton = AMTRMakeDockButton(@"OFF", 10.5, self, @selector(onToggleEnable:));
+        _enableButton.layer.borderWidth = 0.75;
+        _enableButton.layer.borderColor = AMBorderColor().CGColor;
 
-        _prevKfButton = AMTRMakeMiniButton(@"◀", self, @selector(onPrevKf:));
-        _kfToggleButton = AMTRMakeMiniButton(@"+◆", self, @selector(onToggleKf:));
-        _nextKfButton = AMTRMakeMiniButton(@"▶", self, @selector(onNextKf:));
-        _presetButton = AMTRMakeMiniButton(@"Ease ▾", self, @selector(onPresetsTapped:));
-        _presetButton.contentEdgeInsets = UIEdgeInsetsMake(0, 7, 0, 7);
+        _kfToggleButton = AMTRMakeDockButton(@"+◆", 14.0, self, @selector(onToggleKf:));
+        _kfToggleButton.backgroundColor = AMInputSurfaceColor();
+        _kfToggleButton.layer.borderWidth = 0.75;
+        _kfToggleButton.layer.borderColor = AMBorderColor().CGColor;
 
-        _readoutLabel = [[UILabel alloc] init];
-        _readoutLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _readoutLabel.font = AMThemeFont(10.5, UIFontWeightMedium);
-        _readoutLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
-        _readoutLabel.textAlignment = NSTextAlignmentCenter;
-        _readoutLabel.adjustsFontSizeToFitWidth = YES;
-        _readoutLabel.minimumScaleFactor = 0.75;
-        _readoutLabel.text = @"1.0x";
+        _reverseButton = AMTRMakeDockButton(@"⇄", 18.0, self, @selector(onReverseTapped:));
+        _morePresetButton = AMTRMakeDockButton(@"•••", 14.0, self, @selector(onPresetsTapped:));
 
+        // Center big graph + bottom nav bar
         _graphView = [[AMTimeRemapGraphView alloc] initWithFrame:CGRectZero];
         _graphView.translatesAutoresizingMaskIntoConstraints = NO;
 
         __weak AMTimeRemapPanelController *weakSelf = self;
-        _graphView.onCurveChanged = ^(BOOL finished) {
-            [weakSelf commitCurrentEntryAndRedraw:finished];
+        _graphView.onCurveChanged = ^(BOOL finished, NSDictionary<NSString *, AMTimeRemapEntry *> *preDragSnap) {
+            if (finished && preDragSnap) {
+                [[AMTimeRemapStore shared] pushUndoSnapshot:preDragSnap];
+            }
+            [weakSelf commitCurrentEntryAndRedraw:finished recordUndo:NO];
         };
         _graphView.onSelectionChanged = ^{
             [weakSelf updateReadout];
         };
 
+        _prevKfButton = AMTRMakeDockButton(@"‹", 18.0, self, @selector(onPrevKf:));
+        _prevKfButton.backgroundColor = AMInputSurfaceColor();
+        _prevKfButton.layer.cornerRadius = 6.0;
+
+        _nextKfButton = AMTRMakeDockButton(@"›", 18.0, self, @selector(onNextKf:));
+        _nextKfButton.backgroundColor = AMInputSurfaceColor();
+        _nextKfButton.layer.cornerRadius = 6.0;
+
+        _readoutLabel = [[UILabel alloc] init];
+        _readoutLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _readoutLabel.font = AMThemeFont(11.0, UIFontWeightMedium);
+        _readoutLabel.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+        _readoutLabel.textAlignment = NSTextAlignmentCenter;
+        _readoutLabel.adjustsFontSizeToFitWidth = YES;
+        _readoutLabel.minimumScaleFactor = 0.72;
+        _readoutLabel.text = @"Time Remap";
+
+        // Right preset strip (5 curve buttons)
+        NSMutableArray<UIButton *> *pBtns = [NSMutableArray arrayWithCapacity:5];
+        for (NSInteger i = 0; i < 5; ++i) {
+            UIButton *pb = AMTRMakePresetCurveButton(i, self, @selector(onPresetIconTapped:));
+            [pBtns addObject:pb];
+            [_remapContainer addSubview:pb];
+        }
+        _presetButtons = pBtns;
+
+        [_remapContainer addSubview:_backButton];
         [_remapContainer addSubview:_enableButton];
-        [_remapContainer addSubview:_prevKfButton];
         [_remapContainer addSubview:_kfToggleButton];
-        [_remapContainer addSubview:_nextKfButton];
-        [_remapContainer addSubview:_readoutLabel];
-        [_remapContainer addSubview:_presetButton];
+        [_remapContainer addSubview:_reverseButton];
+        [_remapContainer addSubview:_morePresetButton];
         [_remapContainer addSubview:_graphView];
+        [_remapContainer addSubview:_prevKfButton];
+        [_remapContainer addSubview:_readoutLabel];
+        [_remapContainer addSubview:_nextKfButton];
 
-        [NSLayoutConstraint activateConstraints:@[
-            [_enableButton.leadingAnchor constraintEqualToAnchor:_remapContainer.leadingAnchor],
-            [_enableButton.topAnchor constraintEqualToAnchor:_remapContainer.topAnchor],
-            [_enableButton.heightAnchor constraintEqualToConstant:24.0],
+        NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray arrayWithArray:@[
+            // Left column (46pt wide)
+            [_backButton.leadingAnchor constraintEqualToAnchor:_remapContainer.leadingAnchor constant:4.0],
+            [_backButton.topAnchor constraintEqualToAnchor:_remapContainer.topAnchor constant:8.0],
+            [_backButton.widthAnchor constraintEqualToConstant:40.0],
+            [_backButton.heightAnchor constraintEqualToConstant:36.0],
 
-            [_prevKfButton.leadingAnchor constraintEqualToAnchor:_enableButton.trailingAnchor constant:5.0],
-            [_prevKfButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
-            [_prevKfButton.widthAnchor constraintEqualToConstant:24.0],
+            [_enableButton.centerXAnchor constraintEqualToAnchor:_backButton.centerXAnchor],
+            [_enableButton.topAnchor constraintEqualToAnchor:_backButton.bottomAnchor constant:8.0],
+            [_enableButton.widthAnchor constraintEqualToConstant:40.0],
+            [_enableButton.heightAnchor constraintEqualToConstant:26.0],
+
+            [_kfToggleButton.centerXAnchor constraintEqualToAnchor:_backButton.centerXAnchor],
+            [_kfToggleButton.topAnchor constraintEqualToAnchor:_enableButton.bottomAnchor constant:6.0],
+            [_kfToggleButton.widthAnchor constraintEqualToConstant:40.0],
+            [_kfToggleButton.heightAnchor constraintEqualToConstant:28.0],
+
+            [_morePresetButton.centerXAnchor constraintEqualToAnchor:_backButton.centerXAnchor],
+            [_morePresetButton.bottomAnchor constraintEqualToAnchor:_remapContainer.safeAreaLayoutGuide.bottomAnchor constant:-6.0],
+            [_morePresetButton.widthAnchor constraintEqualToConstant:40.0],
+            [_morePresetButton.heightAnchor constraintEqualToConstant:28.0],
+
+            [_reverseButton.centerXAnchor constraintEqualToAnchor:_backButton.centerXAnchor],
+            [_reverseButton.bottomAnchor constraintEqualToAnchor:_morePresetButton.topAnchor constant:-4.0],
+            [_reverseButton.widthAnchor constraintEqualToConstant:40.0],
+            [_reverseButton.heightAnchor constraintEqualToConstant:28.0],
+
+            // Right preset strip (52pt wide)
+            [pBtns[0].trailingAnchor constraintEqualToAnchor:_remapContainer.trailingAnchor constant:-8.0],
+            [pBtns[0].topAnchor constraintEqualToAnchor:_remapContainer.topAnchor constant:8.0],
+            [pBtns[0].widthAnchor constraintEqualToConstant:40.0],
+            [pBtns[0].heightAnchor constraintEqualToConstant:40.0],
+
+            // Center Graph View (fills all available height & width!)
+            [_graphView.leadingAnchor constraintEqualToAnchor:_backButton.trailingAnchor constant:6.0],
+            [_graphView.trailingAnchor constraintEqualToAnchor:pBtns[0].leadingAnchor constant:-8.0],
+            [_graphView.topAnchor constraintEqualToAnchor:_remapContainer.topAnchor constant:8.0],
+            [_graphView.bottomAnchor constraintEqualToAnchor:_prevKfButton.topAnchor constant:-6.0],
+
+            // Bottom nav row under graph
+            [_prevKfButton.leadingAnchor constraintEqualToAnchor:_graphView.leadingAnchor constant:4.0],
+            [_prevKfButton.bottomAnchor constraintEqualToAnchor:_remapContainer.safeAreaLayoutGuide.bottomAnchor constant:-6.0],
+            [_prevKfButton.widthAnchor constraintEqualToConstant:28.0],
             [_prevKfButton.heightAnchor constraintEqualToConstant:24.0],
 
-            [_kfToggleButton.leadingAnchor constraintEqualToAnchor:_prevKfButton.trailingAnchor constant:3.0],
-            [_kfToggleButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
-            [_kfToggleButton.widthAnchor constraintEqualToConstant:30.0],
-            [_kfToggleButton.heightAnchor constraintEqualToConstant:24.0],
-
-            [_nextKfButton.leadingAnchor constraintEqualToAnchor:_kfToggleButton.trailingAnchor constant:3.0],
-            [_nextKfButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
-            [_nextKfButton.widthAnchor constraintEqualToConstant:24.0],
+            [_nextKfButton.trailingAnchor constraintEqualToAnchor:_graphView.trailingAnchor constant:-4.0],
+            [_nextKfButton.centerYAnchor constraintEqualToAnchor:_prevKfButton.centerYAnchor],
+            [_nextKfButton.widthAnchor constraintEqualToConstant:28.0],
             [_nextKfButton.heightAnchor constraintEqualToConstant:24.0],
 
-            [_presetButton.trailingAnchor constraintEqualToAnchor:_remapContainer.trailingAnchor],
-            [_presetButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
-            [_presetButton.heightAnchor constraintEqualToConstant:24.0],
-
-            [_readoutLabel.leadingAnchor constraintEqualToAnchor:_nextKfButton.trailingAnchor constant:4.0],
-            [_readoutLabel.trailingAnchor constraintEqualToAnchor:_presetButton.leadingAnchor constant:-4.0],
-            [_readoutLabel.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
-
-            [_graphView.topAnchor constraintEqualToAnchor:_enableButton.bottomAnchor constant:5.0],
-            [_graphView.leadingAnchor constraintEqualToAnchor:_remapContainer.leadingAnchor],
-            [_graphView.trailingAnchor constraintEqualToAnchor:_remapContainer.trailingAnchor],
-            [_graphView.bottomAnchor constraintEqualToAnchor:_remapContainer.bottomAnchor],
-            [_graphView.heightAnchor constraintGreaterThanOrEqualToConstant:96.0]
+            [_readoutLabel.leadingAnchor constraintEqualToAnchor:_prevKfButton.trailingAnchor constant:6.0],
+            [_readoutLabel.trailingAnchor constraintEqualToAnchor:_nextKfButton.leadingAnchor constant:-6.0],
+            [_readoutLabel.centerYAnchor constraintEqualToAnchor:_prevKfButton.centerYAnchor]
         ]];
+
+        for (NSUInteger i = 1; i < pBtns.count; ++i) {
+            [c addObject:[pBtns[i].centerXAnchor constraintEqualToAnchor:pBtns[0].centerXAnchor]];
+            [c addObject:[pBtns[i].topAnchor constraintEqualToAnchor:pBtns[i - 1].bottomAnchor constant:6.0]];
+            [c addObject:[pBtns[i].widthAnchor constraintEqualToConstant:40.0]];
+            [c addObject:[pBtns[i].heightAnchor constraintEqualToConstant:40.0]];
+        }
+        [NSLayoutConstraint activateConstraints:c];
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onStoreDidRestore:)
+                                                     name:kAMTimeRemapDidRestoreNotification
+                                                   object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self stopTimer];
+    if (_remapContainer.superview) {
+        gAMTimeRemapEditorVisible = NO;
+    }
+}
+
+- (void)onStoreDidRestore:(NSNotification *)note {
+    (void)note;
+    if (!self.currentEntry || self.currentEntry.elementId == 0) return;
+    AMTimeRemapEntry *restored = [[AMTimeRemapStore shared] entryForElementId:self.currentEntry.elementId];
+    if (restored) {
+        self.currentEntry = restored;
+    } else {
+        self.currentEntry = [AMTimeRemapEntry defaultEntryForElementId:self.currentEntry.elementId
+                                                               isGroup:self.currentEntry.isGroup
+                                                              assetKey:self.currentEntry.assetKey
+                                                           startTimeMs:self.currentEntry.startTimeMs
+                                                             endTimeMs:self.currentEntry.endTimeMs
+                                                             srcDurSec:self.currentEntry.srcDurSec];
+    }
+    _graphView.entry = self.currentEntry;
+    [_graphView reloadGraph];
+    [self updateToolbarVisualState];
 }
 
 - (void)stopTimer {
@@ -28434,6 +28777,7 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
         [_playheadTimer invalidate];
         _playheadTimer = nil;
     }
+    gAMTimeRemapEditorVisible = NO;
 }
 
 - (void)startTimerIfNeeded {
@@ -28471,35 +28815,46 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
 
 - (void)attachToSpeedVC:(UIViewController *)vc {
     self.speedVC = vc;
-    if (!vc || !vc.view || _modeSegment.superview) return;
+    if (!vc || !vc.view) return;
 
-    UIView *cover = nil;
-    @try {
-        if ([vc respondsToSelector:@selector(speedControlCover)]) {
-            id obj = [vc valueForKey:@"speedControlCover"];
-            if ([obj isKindOfClass:[UIView class]]) cover = (UIView *)obj;
+    UIViewController *panelVC = vc.parentViewController;
+    UIView *dockView = (panelVC && panelVC.view) ? panelVC.view : vc.view;
+    self.hostDockView = dockView;
+
+    if (_modeSegment.superview != dockView) {
+        [_modeSegment removeFromSuperview];
+        [_remapContainer removeFromSuperview];
+
+        UIView *cueView = nil;
+        @try {
+            if (panelVC && [panelVC respondsToSelector:@selector(cueView)]) {
+                id cv = [panelVC valueForKey:@"cueView"];
+                if ([cv isKindOfClass:[UIView class]]) cueView = (UIView *)cv;
+            }
+        } @catch (__unused NSException *ex) {}
+
+        [dockView addSubview:_modeSegment];
+        [dockView addSubview:_remapContainer];
+
+        NSMutableArray<NSLayoutConstraint *> *c = [NSMutableArray array];
+        if (cueView && cueView.superview == dockView) {
+            // Place cleanly in the empty top header bar aligned with the speedometer icon
+            [c addObject:[_modeSegment.centerYAnchor constraintEqualToAnchor:cueView.centerYAnchor]];
+        } else {
+            [c addObject:[_modeSegment.topAnchor constraintEqualToAnchor:dockView.topAnchor constant:8.0]];
         }
-    } @catch (__unused NSException *ex) {}
+        [c addObjectsFromArray:@[
+            [_modeSegment.centerXAnchor constraintEqualToAnchor:dockView.centerXAnchor],
+            [_modeSegment.widthAnchor constraintEqualToConstant:192.0],
+            [_modeSegment.heightAnchor constraintEqualToConstant:26.0],
 
-    if (cover && cover.superview == vc.view) {
-        [vc.view insertSubview:_modeSegment belowSubview:cover];
-        [vc.view insertSubview:_remapContainer belowSubview:cover];
-    } else {
-        [vc.view addSubview:_modeSegment];
-        [vc.view addSubview:_remapContainer];
+            [_remapContainer.topAnchor constraintEqualToAnchor:dockView.topAnchor],
+            [_remapContainer.leadingAnchor constraintEqualToAnchor:dockView.leadingAnchor],
+            [_remapContainer.trailingAnchor constraintEqualToAnchor:dockView.trailingAnchor],
+            [_remapContainer.bottomAnchor constraintEqualToAnchor:dockView.bottomAnchor]
+        ]];
+        [NSLayoutConstraint activateConstraints:c];
     }
-
-    [NSLayoutConstraint activateConstraints:@[
-        [_modeSegment.topAnchor constraintEqualToAnchor:vc.view.topAnchor constant:2.0],
-        [_modeSegment.centerXAnchor constraintEqualToAnchor:vc.view.centerXAnchor],
-        [_modeSegment.widthAnchor constraintEqualToConstant:196.0],
-        [_modeSegment.heightAnchor constraintEqualToConstant:24.0],
-
-        [_remapContainer.topAnchor constraintEqualToAnchor:_modeSegment.bottomAnchor constant:5.0],
-        [_remapContainer.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:10.0],
-        [_remapContainer.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-10.0],
-        [_remapContainer.bottomAnchor constraintEqualToAnchor:vc.view.bottomAnchor constant:-6.0]
-    ]];
 }
 
 - (void)applyModeVisibility {
@@ -28508,27 +28863,10 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
 
     BOOL showRemap = (_eligible && _modeSegment.selectedSegmentIndex == 1);
     _remapContainer.hidden = !showRemap;
-
-    // Hide/show native containerStackView and Optical Flow controls without overlapping
-    @try {
-        if ([vc respondsToSelector:@selector(containerStackView)]) {
-            UIView *stack = [vc valueForKey:@"containerStackView"];
-            if ([stack isKindOfClass:[UIView class]]) {
-                stack.hidden = showRemap;
-            }
-        }
-    } @catch (__unused NSException *ex) {}
-
-    AMOpticalFlowPanelView *ofPanel = objc_getAssociatedObject(vc, kAMOpticalFlowPanelAssocKey);
-    if (ofPanel) {
-        if (showRemap) {
-            ofPanel.toggleButton.hidden = YES;
-            ofPanel.accuracySegment.hidden = YES;
-        } else if (_eligible) {
-            ofPanel.toggleButton.hidden = NO;
-            ofPanel.accuracySegment.hidden = NO;
-        }
+    if (_remapContainer.superview && showRemap) {
+        [_remapContainer.superview bringSubviewToFront:_remapContainer];
     }
+    gAMTimeRemapEditorVisible = showRemap;
 
     if (showRemap) {
         [self startTimerIfNeeded];
@@ -28549,41 +28887,46 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     } else {
         [_enableButton setTitle:@"○ OFF" forState:UIControlStateNormal];
         [_enableButton setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
-        _enableButton.backgroundColor = AMSurfaceColor();
+        _enableButton.backgroundColor = AMInputSurfaceColor();
         _enableButton.layer.borderColor = AMBorderColor().CGColor;
         [_modeSegment setTitle:@"Time Remap" forSegmentAtIndex:1];
     }
     _prevKfButton.enabled = on;
     _kfToggleButton.enabled = on;
     _nextKfButton.enabled = on;
-    _presetButton.enabled = on;
+    _reverseButton.enabled = on;
+    _morePresetButton.enabled = on;
     CGFloat a = on ? 1.0 : 0.42;
     _prevKfButton.alpha = a;
     _kfToggleButton.alpha = a;
     _nextKfButton.alpha = a;
-    _presetButton.alpha = a;
+    _reverseButton.alpha = a;
+    _morePresetButton.alpha = a;
+    for (UIButton *pb in _presetButtons) {
+        pb.enabled = on;
+        pb.alpha = a;
+    }
     [self updateReadout];
 }
 
 - (void)updateReadout {
     if (!_currentEntry) {
-        _readoutLabel.text = @"";
+        _readoutLabel.text = @"Time Remap";
         return;
     }
     double norm = _graphView.playheadNorm;
     double speed = 1.0;
     double srcSec = AMTimeRemapEvalCurve(_currentEntry, norm, &speed);
     if (!_currentEntry.enabled) {
-        _readoutLabel.text = @"Off (1.0x)";
+        _readoutLabel.text = @"Time Remap · Off (Tap ON)";
     } else if (fabs(speed) < 0.03) {
-        _readoutLabel.text = [NSString stringWithFormat:@"FREEZE %.2fs", srcSec];
+        _readoutLabel.text = [NSString stringWithFormat:@"FREEZE · %.2fs", srcSec];
     } else if (speed < 0.0) {
-        _readoutLabel.text = [NSString stringWithFormat:@"%.1fx REV %.2fs", speed, srcSec];
+        _readoutLabel.text = [NSString stringWithFormat:@"%.1fx REV · %.2fs", speed, srcSec];
     } else {
         _readoutLabel.text = [NSString stringWithFormat:@"%.2fx → %.2fs", speed, srcSec];
     }
 
-    // Update +◆ / -◆ label depending on whether playhead sits on a deletable interior keyframe
     BOOL onInteriorKf = NO;
     for (NSUInteger i = 1; i + 1 < _currentEntry.keyframes.count; ++i) {
         if (fabs(_currentEntry.keyframes[i].compNorm - norm) < 0.025) {
@@ -28594,10 +28937,10 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     [_kfToggleButton setTitle:(onInteriorKf ? @"−◆" : @"+◆") forState:UIControlStateNormal];
 }
 
-- (void)commitCurrentEntryAndRedraw:(BOOL)finished {
+- (void)commitCurrentEntryAndRedraw:(BOOL)finished recordUndo:(BOOL)recordUndo {
     (void)finished;
     if (!_currentEntry) return;
-    [[AMTimeRemapStore shared] saveEntry:_currentEntry];
+    [[AMTimeRemapStore shared] saveEntry:_currentEntry recordUndo:recordUndo];
     [[AMOpticalFlowMetalEngine shared] invalidateCaches];
     [self updateToolbarVisualState];
     AMRequestCoalescedPreviewRedraw();
@@ -28608,12 +28951,18 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     [self applyModeVisibility];
 }
 
+- (void)onBackTapped:(UIButton *)sender {
+    (void)sender;
+    _modeSegment.selectedSegmentIndex = 0;
+    [self applyModeVisibility];
+}
+
 - (void)onToggleEnable:(UIButton *)sender {
     (void)sender;
     if (!_currentEntry) return;
     _currentEntry.enabled = !_currentEntry.enabled;
     [_graphView reloadGraph];
-    [self commitCurrentEntryAndRedraw:YES];
+    [self commitCurrentEntryAndRedraw:YES recordUndo:YES];
 }
 
 - (void)onPrevKf:(UIButton *)sender {
@@ -28638,18 +28987,16 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     double norm = [self currentPlayheadNorm];
     norm = fmin(fmax(norm, 0.02), 0.98);
 
-    // If on an interior keyframe, remove it
     for (NSUInteger i = 1; i + 1 < _currentEntry.keyframes.count; ++i) {
         if (fabs(_currentEntry.keyframes[i].compNorm - norm) < 0.025) {
             [_currentEntry.keyframes removeObjectAtIndex:i];
             _graphView.selectedKfIndex = MIN(_graphView.selectedKfIndex, (NSInteger)_currentEntry.keyframes.count - 1);
             [_graphView reloadGraph];
-            [self commitCurrentEntryAndRedraw:YES];
+            [self commitCurrentEntryAndRedraw:YES recordUndo:YES];
             return;
         }
     }
 
-    // Otherwise add a keyframe at current playhead preserving current remapped source time
     double curSrc = AMTimeRemapEvalCurve(_currentEntry, norm, NULL);
     AMTimeRemapKeyframe *kf = [AMTimeRemapKeyframe kfWithCompNorm:norm srcSec:curSrc outX:0.42 outY:0.0 inX:0.58 inY:1.0];
     [_currentEntry.keyframes addObject:kf];
@@ -28657,7 +29004,20 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     NSUInteger idx = [_currentEntry.keyframes indexOfObject:kf];
     _graphView.selectedKfIndex = (idx != NSNotFound) ? (NSInteger)idx : 0;
     [_graphView reloadGraph];
-    [self commitCurrentEntryAndRedraw:YES];
+    [self commitCurrentEntryAndRedraw:YES recordUndo:YES];
+}
+
+- (void)onReverseTapped:(UIButton *)sender {
+    (void)sender;
+    if (!_currentEntry || !_currentEntry.enabled) return;
+    double dur = fmax(0.05, _currentEntry.srcDurSec);
+    _currentEntry.keyframes = [NSMutableArray arrayWithObjects:
+        [AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:dur outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+        [AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:0.0 outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+        nil];
+    _graphView.selectedKfIndex = 0;
+    [_graphView reloadGraph];
+    [self commitCurrentEntryAndRedraw:YES recordUndo:YES];
 }
 
 - (void)applyBezierPresetOutX:(double)ox outY:(double)oy inX:(double)ix inY:(double)iy {
@@ -28667,7 +29027,42 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
     AMTimeRemapKeyframe *k0 = _currentEntry.keyframes[(NSUInteger)seg];
     k0.outX = ox; k0.outY = oy; k0.inX = ix; k0.inY = iy;
     [_graphView reloadGraph];
-    [self commitCurrentEntryAndRedraw:YES];
+    [self commitCurrentEntryAndRedraw:YES recordUndo:YES];
+}
+
+- (void)onPresetIconTapped:(UIButton *)sender {
+    if (!_currentEntry || !_currentEntry.enabled) return;
+    for (UIButton *pb in _presetButtons) {
+        BOOL sel = (pb == sender);
+        pb.layer.borderColor = sel ? AMAccentGreenColor().CGColor : AMBorderColor().CGColor;
+        for (CALayer *sub in pb.layer.sublayers) {
+            if ([sub.name isEqualToString:@"curveIcon"] && [sub isKindOfClass:[CAShapeLayer class]]) {
+                ((CAShapeLayer *)sub).strokeColor = sel ? AMAccentGreenColor().CGColor : [UIColor colorWithWhite:0.86 alpha:1.0].CGColor;
+            }
+        }
+    }
+    NSInteger tag = sender.tag;
+    if (tag == 0) {
+        [self applyBezierPresetOutX:0.333 outY:0.333 inX:0.667 inY:0.667];
+    } else if (tag == 1) {
+        [self applyBezierPresetOutX:0.70 outY:0.0 inX:0.30 inY:1.0];
+    } else if (tag == 2) {
+        [self applyBezierPresetOutX:0.78 outY:0.0 inX:0.92 inY:0.35];
+    } else if (tag == 3) {
+        [self applyBezierPresetOutX:0.08 outY:0.65 inX:0.22 inY:1.0];
+    } else {
+        double dur = fmax(0.05, _currentEntry.srcDurSec);
+        double mid = dur * 0.5;
+        _currentEntry.keyframes = [NSMutableArray arrayWithObjects:
+            [AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:0.0 outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            [AMTimeRemapKeyframe kfWithCompNorm:0.35 srcSec:mid outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            [AMTimeRemapKeyframe kfWithCompNorm:0.65 srcSec:mid outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            [AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:dur outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            nil];
+        _graphView.selectedKfIndex = 1;
+        [_graphView reloadGraph];
+        [self commitCurrentEntryAndRedraw:YES recordUndo:YES];
+    }
 }
 
 - (void)onPresetsTapped:(UIButton *)sender {
@@ -28706,20 +29101,11 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
             nil];
         s.graphView.selectedKfIndex = 1;
         [s.graphView reloadGraph];
-        [s commitCurrentEntryAndRedraw:YES];
+        [s commitCurrentEntryAndRedraw:YES recordUndo:YES];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Reverse Playback" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         (void)a;
-        AMTimeRemapPanelController *s = weakSelf;
-        if (!s || !s.currentEntry) return;
-        double dur = fmax(0.05, s.currentEntry.srcDurSec);
-        s.currentEntry.keyframes = [NSMutableArray arrayWithObjects:
-            [AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:dur outX:0.333 outY:0.333 inX:0.667 inY:0.667],
-            [AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:0.0 outX:0.333 outY:0.333 inX:0.667 inY:0.667],
-            nil];
-        s.graphView.selectedKfIndex = 0;
-        [s.graphView reloadGraph];
-        [s commitCurrentEntryAndRedraw:YES];
+        [weakSelf onReverseTapped:nil];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Linear (Reset)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         (void)a;
@@ -28733,12 +29119,12 @@ static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
             nil];
         s.graphView.selectedKfIndex = 0;
         [s.graphView reloadGraph];
-        [s commitCurrentEntryAndRedraw:YES];
+        [s commitCurrentEntryAndRedraw:YES recordUndo:YES];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     if (sheet.popoverPresentationController) {
-        sheet.popoverPresentationController.sourceView = _presetButton;
-        sheet.popoverPresentationController.sourceRect = _presetButton.bounds;
+        sheet.popoverPresentationController.sourceView = _morePresetButton;
+        sheet.popoverPresentationController.sourceRect = _morePresetButton.bounds;
     }
     [host presentViewController:sheet animated:YES completion:nil];
 }
@@ -28956,6 +29342,16 @@ static void AlightMotionModsInit(void) {
                     (IMP)AMHook_previewControlBarMoveNext,
                     &gOrigPreviewControlBarMoveNext);
 
+    AMSwizzleMethod(@"_TtC12AlightMotion19PreviewControlBarVC",
+                    @"onTapUndo:",
+                    (IMP)AMHook_previewControlBarUndo,
+                    &gOrigPreviewControlBarUndo);
+
+    AMSwizzleMethod(@"_TtC12AlightMotion19PreviewControlBarVC",
+                    @"onTapRedo:",
+                    (IMP)AMHook_previewControlBarRedo,
+                    &gOrigPreviewControlBarRedo);
+
     AMSwizzleMethod(@"_TtC12AlightMotion10SettingsVC",
                     @"viewDidLoad",
                     (IMP)AMHook_settingsVCViewDidLoad,
@@ -29151,7 +29547,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-6";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-7";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
