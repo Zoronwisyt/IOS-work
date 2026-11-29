@@ -28611,23 +28611,21 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
         _selectedMode = 0;
         _modeBar = [[UIView alloc] init];
         _modeBar.translatesAutoresizingMaskIntoConstraints = NO;
-        _modeBar.backgroundColor = AMBgColor();
-        _modeBar.layer.cornerRadius = 7.0;
-        _modeBar.layer.borderWidth = 0.75;
-        _modeBar.layer.borderColor = AMBorderColor().CGColor;
+        _modeBar.backgroundColor = [UIColor colorWithRed:0.098 green:0.106 blue:0.153 alpha:1.0];
+        _modeBar.layer.cornerRadius = 6.0;
         _modeBar.clipsToBounds = YES;
 
         _speedTabButton = [UIButton buttonWithType:UIButtonTypeCustom];
         _speedTabButton.translatesAutoresizingMaskIntoConstraints = NO;
-        _speedTabButton.layer.cornerRadius = 5.5;
-        _speedTabButton.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+        _speedTabButton.layer.cornerRadius = 4.5;
+        _speedTabButton.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
         [_speedTabButton setTitle:@"Speed" forState:UIControlStateNormal];
         [_speedTabButton addTarget:self action:@selector(onSpeedTabTapped:) forControlEvents:UIControlEventTouchUpInside];
 
         _remapTabButton = [UIButton buttonWithType:UIButtonTypeCustom];
         _remapTabButton.translatesAutoresizingMaskIntoConstraints = NO;
-        _remapTabButton.layer.cornerRadius = 5.5;
-        _remapTabButton.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+        _remapTabButton.layer.cornerRadius = 4.5;
+        _remapTabButton.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
         [_remapTabButton setTitle:@"Time Remap" forState:UIControlStateNormal];
         [_remapTabButton addTarget:self action:@selector(onRemapTabTapped:) forControlEvents:UIControlEventTouchUpInside];
 
@@ -28878,7 +28876,7 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
         }
         [c addObjectsFromArray:@[
             [_modeBar.centerXAnchor constraintEqualToAnchor:dockView.centerXAnchor],
-            [_modeBar.widthAnchor constraintEqualToConstant:178.0],
+            [_modeBar.widthAnchor constraintEqualToConstant:168.0],
             [_modeBar.heightAnchor constraintEqualToConstant:24.0],
 
             [_remapContainer.topAnchor constraintEqualToAnchor:dockView.topAnchor],
@@ -28892,16 +28890,19 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
 
 - (void)updateModeBarVisualState {
     BOOL speedSel = (_selectedMode == 0);
-    UIColor *darkText = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0];
-    UIColor *lightText = [UIColor colorWithWhite:0.82 alpha:1.0];
+    BOOL remapOn = (_currentEntry && _currentEntry.enabled);
+    UIColor *activeFill = [UIColor colorWithRed:0.231 green:0.247 blue:0.329 alpha:1.0];
+    UIColor *activeText = [UIColor colorWithRed:0.937 green:0.937 blue:0.957 alpha:1.0];
+    UIColor *inactiveText = [UIColor colorWithRed:0.549 green:0.557 blue:0.576 alpha:1.0];
 
-    _speedTabButton.backgroundColor = speedSel ? AMAccentGreenColor() : [UIColor clearColor];
-    [_speedTabButton setTitleColor:(speedSel ? darkText : lightText) forState:UIControlStateNormal];
-    _speedTabButton.titleLabel.font = AMThemeFont(11.0, speedSel ? UIFontWeightBold : UIFontWeightMedium);
+    _speedTabButton.backgroundColor = speedSel ? activeFill : [UIColor clearColor];
+    [_speedTabButton setTitleColor:(speedSel ? activeText : inactiveText) forState:UIControlStateNormal];
+    _speedTabButton.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:(speedSel ? UIFontWeightSemibold : UIFontWeightMedium)];
 
-    _remapTabButton.backgroundColor = !speedSel ? AMAccentGreenColor() : [UIColor clearColor];
-    [_remapTabButton setTitleColor:(!speedSel ? darkText : lightText) forState:UIControlStateNormal];
-    _remapTabButton.titleLabel.font = AMThemeFont(11.0, !speedSel ? UIFontWeightBold : UIFontWeightMedium);
+    _remapTabButton.backgroundColor = !speedSel ? activeFill : [UIColor clearColor];
+    UIColor *remapTextColor = !speedSel ? activeText : (remapOn ? AMAccentGreenColor() : inactiveText);
+    [_remapTabButton setTitleColor:remapTextColor forState:UIControlStateNormal];
+    _remapTabButton.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:(!speedSel ? UIFontWeightSemibold : UIFontWeightMedium)];
 }
 
 - (void)applyModeVisibility {
@@ -28931,14 +28932,13 @@ static UIButton *AMTRMakePresetCurveButton(NSInteger tag, id target, SEL action)
         [_enableButton setTitleColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
         _enableButton.backgroundColor = AMAccentGreenColor();
         _enableButton.layer.borderColor = AMAccentGreenColor().CGColor;
-        [_remapTabButton setTitle:@"● Time Remap" forState:UIControlStateNormal];
     } else {
         [_enableButton setTitle:@"○ OFF" forState:UIControlStateNormal];
         [_enableButton setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
         _enableButton.backgroundColor = AMInputSurfaceColor();
         _enableButton.layer.borderColor = AMBorderColor().CGColor;
-        [_remapTabButton setTitle:@"Time Remap" forState:UIControlStateNormal];
     }
+    [self updateModeBarVisualState];
     _prevKfButton.enabled = on;
     _kfToggleButton.enabled = on;
     _nextKfButton.enabled = on;
@@ -29602,7 +29602,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-10";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-11";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
