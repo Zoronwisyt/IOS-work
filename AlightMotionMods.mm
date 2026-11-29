@@ -26208,7 +26208,7 @@ typedef struct {
     };
     AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:tracks[0]
                                                                                   outputSettings:outSettings];
-    output.alwaysCopiesSampleData = NO;
+    output.alwaysCopiesSampleData = YES;
     if (![reader canAddOutput:output]) return NO;
     [reader addOutput:output];
     if (![reader startReading]) return NO;
@@ -26272,7 +26272,14 @@ typedef struct {
         if (![self advanceOneFrame]) break;
         guard++;
     }
-    if (_ring.size() < 2) return NO;
+    if (_ring.empty()) return NO;
+    if (_ring.size() == 1 || clampedTarget <= _ring.front().ptsSec) {
+        *outF0 = CVPixelBufferRetain(_ring.front().pixelBuffer);
+        *outF1 = CVPixelBufferRetain(_ring.front().pixelBuffer);
+        *outAlpha = 0.0f;
+        *outIdx0 = (int64_t)llround(_ring.front().ptsSec / frameDur);
+        return YES;
+    }
 
     // Find pair [i, i+1] bracketing clampedTarget
     for (size_t i = 0; i + 1 < _ring.size(); ++i) {
@@ -26288,7 +26295,13 @@ typedef struct {
             return YES;
         }
     }
-    return NO;
+
+    // Tail clamp: prevent 1-frame fallback flash to un-remapped origFrame at end of clip
+    *outF0 = CVPixelBufferRetain(_ring.back().pixelBuffer);
+    *outF1 = CVPixelBufferRetain(_ring.back().pixelBuffer);
+    *outAlpha = 0.0f;
+    *outIdx0 = (int64_t)llround(_ring.back().ptsSec / frameDur);
+    return YES;
 }
 
 - (CVPixelBufferRef)copyNearestFrameAtTime:(double)targetSec
@@ -26616,12 +26629,14 @@ typedef struct {
         return NULL;
     }
 
-    // Skip optical flow when landing directly on an original source frame
-    if (alpha < 0.02f || alpha > 0.98f) {
+    // Landing directly on an original source frame: return exact decoded BGRA frame directly
+    // (avoids alternating between synthesized BGRA and origFrame color pipeline which causes flashes)
+    if (alpha < 0.02f || alpha > 0.98f || pb0 == pb1) {
+        CVPixelBufferRef exact = CVPixelBufferRetain((alpha <= 0.5f) ? pb0 : pb1);
         CVPixelBufferRelease(pb0);
         CVPixelBufferRelease(pb1);
         os_unfair_lock_unlock(&_lock);
-        return NULL;
+        return exact;
     }
 
     size_t w = CVPixelBufferGetWidth(pb0);
@@ -26894,6 +26909,9 @@ static CVPixelBufferRef AMHook_avCompReqSourceFrameByTrackID(id self, SEL _cmd, 
                                                                          nominalFPS:seg.nominalFPS];
         }
         if (!synth) return origFrame;
+
+        // Propagate exact Rec.709/sRGB CVImageBuffer color attachments from origFrame to prevent gamma/color flashes
+        CVBufferPropagateAttachments(origFrame, synth);
 
         // Bind synthesized CVPixelBuffer lifetime to the request so it returns to pool when request finishes
         NSMutableArray *retained = objc_getAssociatedObject(req, kAMOpticalFlowReqRetainKey);
@@ -29584,7 +29602,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-9";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-10";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
