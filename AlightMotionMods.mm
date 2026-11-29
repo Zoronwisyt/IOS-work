@@ -10167,6 +10167,303 @@ static void AMHook_layerParentingDidSelectRow(id self, SEL _cmd, UITableView *ta
 }
 
 // ============================================================================
+// Group Keep-Parent Popup (Preserve Parent & Move/Transform on Layer Grouping)
+// ============================================================================
+
+static IMP gOrigMultiSelectorOnTapGroup = NULL;
+static IMP gOrigMultiSelectorOnTapMaskingGroup = NULL;
+static IMP gOrigMultiSelectorOnTapExcludeGroup = NULL;
+
+typedef struct {
+    const uint64_t *beforeIds;
+    NSUInteger beforeCount;
+    uint64_t targetParentId;
+    int64_t currentTime;
+} AMGroupKeepParentContext;
+
+static AMGroupKeepParentContext gAMGroupKeepParentCtx;
+
+static void AMGroupKeepParentEditCallback(void *scenePtr) {
+    if (!scenePtr || gAMGroupKeepParentCtx.targetParentId == 0) return;
+    intptr_t slide = AMMainBinarySlide();
+
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void *(*CopyFn)(void *, void *, void *);
+    typedef void (*DestroyFn)(void *, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t parentIdOff = *(int32_t *)((uint8_t *)elMeta + 0x94);
+
+    void *sceneCopy = calloc(1, sceneSize + 32);
+    if (!sceneCopy) return;
+    ((CopyFn)(0x100019e78ULL + slide))(scenePtr, sceneCopy, (void *)(0x1003c6b10ULL + slide));
+
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    void **elementsField = (void **)((uint8_t *)scenePtr + elementsOff);
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    void *arrStorage = *elementsField;
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t headerOffset = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        uint8_t *basePtr = (uint8_t *)arrStorage + headerOffset;
+
+        uintptr_t setParentAddr = (uintptr_t)(0x1003ebba4ULL + slide);
+        uint64_t parentId = gAMGroupKeepParentCtx.targetParentId;
+        int64_t curTime = gAMGroupKeepParentCtx.currentTime;
+
+        for (int64_t i = count - 1; i >= 0; i--) {
+            uint8_t *elPtr = basePtr + (size_t)i * elStride;
+            uint64_t eid = *(uint64_t *)(elPtr + 0x18);
+            if (AMIsIdInList(eid, gAMGroupKeepParentCtx.beforeIds, gAMGroupKeepParentCtx.beforeCount)) {
+                continue;
+            }
+            if (AMWouldCreateParentCycle(eid, parentId, basePtr, count, elStride, parentIdOff)) {
+                continue;
+            }
+            struct { uint64_t a0, a1, a2, a3, a20, fn; } spArgs = {
+                (uint64_t)sceneCopy, parentId, 0, (uint64_t)curTime, (uint64_t)elPtr, (uint64_t)setParentAddr
+            };
+            __asm__ volatile(
+                "mov x9, %0\n"
+                "ldr x0,  [x9, #0]\n"
+                "ldr x1,  [x9, #8]\n"
+                "ldr x2,  [x9, #16]\n"
+                "ldr x3,  [x9, #24]\n"
+                "ldr x20, [x9, #32]\n"
+                "ldr x16, [x9, #40]\n"
+                "blr x16\n"
+                :
+                : "r"(&spArgs)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                  "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                  "x16", "x17", "x20", "x30", "memory",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+            );
+            break;
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneCopy, (void *)(0x1003c6b10ULL + slide));
+    free(sceneCopy);
+}
+
+static void AMHandleGroupAction(id self, SEL _cmd, id sender, IMP origImp) {
+    if (!origImp) return;
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(self, slide);
+    if (!holder) {
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+        return;
+    }
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    if (!AMReadHolderSelectedIds(holder, slide, &selIds, &selCount) || selCount == 0) {
+        if (selIds) free(selIds);
+        AMSwiftRelease(holder, slide);
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+        return;
+    }
+
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*DestroyFn)(void *, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) {
+        free(selIds);
+        AMSwiftRelease(holder, slide);
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+        return;
+    }
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) {
+        free(selIds);
+        AMSwiftRelease(holder, slide);
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+        return;
+    }
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t outBuf, holderPtr, fn; } csArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&csArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t parentIdOff = *(int32_t *)((uint8_t *)elMeta + 0x94);
+
+    NSMutableOrderedSet<NSNumber *> *externalParents = [NSMutableOrderedSet orderedSet];
+    NSMutableArray<NSNumber *> *beforeIdsArr = [NSMutableArray array];
+
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t headerOffset = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        const uint8_t *basePtr = (const uint8_t *)arrStorage + headerOffset;
+        for (int64_t i = 0; i < count; i++) {
+            const uint8_t *el = basePtr + (size_t)i * elStride;
+            uint64_t eid = *(const uint64_t *)(el + 0x18);
+            [beforeIdsArr addObject:@(eid)];
+            if (AMIsIdInList(eid, selIds, selCount)) {
+                uint8_t isNil = *(const uint8_t *)(el + parentIdOff + 8);
+                if (!(isNil & 1)) {
+                    uint64_t pid = *(const uint64_t *)(el + parentIdOff);
+                    if (pid != 0 && !AMIsIdInList(pid, selIds, selCount)) {
+                        [externalParents addObject:@(pid)];
+                    }
+                }
+            }
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, (void *)(0x1003c6b10ULL + slide));
+    free(sceneBuf);
+    free(selIds);
+    AMSwiftRelease(holder, slide);
+
+    if (externalParents.count == 0) {
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+        return;
+    }
+
+    uint64_t primaryParentId = [externalParents.firstObject unsignedLongLongValue];
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Keep Parent?"
+                                                                   message:@"Keep the new group parented to the layer's parent and preserve Move & Transform?"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+
+    void (^applyKeepParent)(uint64_t) = ^(uint64_t chosenParentId) {
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+
+        intptr_t s = AMMainBinarySlide();
+        void *h = AMSwiftWeakLoadHolder(self, s);
+        if (!h) return;
+
+        NSUInteger bCount = beforeIdsArr.count;
+        uint64_t *bIds = bCount > 0 ? (uint64_t *)malloc(bCount * sizeof(uint64_t)) : NULL;
+        for (NSUInteger i = 0; i < bCount; i++) {
+            bIds[i] = [beforeIdsArr[i] unsignedLongLongValue];
+        }
+
+        gAMGroupKeepParentCtx.beforeIds = bIds;
+        gAMGroupKeepParentCtx.beforeCount = bCount;
+        gAMGroupKeepParentCtx.targetParentId = chosenParentId;
+        gAMGroupKeepParentCtx.currentTime = AMReadHolderCurrentTime(h, s);
+
+        struct { uint64_t cb, holderPtr, fn; } peArgs = {
+            (uint64_t)AMGroupKeepParentEditCallback, (uint64_t)h, (uint64_t)(0x100392588ULL + s)
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "mov w0, #4\n"
+            "mov x1, #0\n"
+            "mov w2, #2\n"
+            "ldr x3,  [x9, #0]\n"
+            "mov x4, #0\n"
+            "ldr x20, [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&peArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+        );
+
+        gAMGroupKeepParentCtx.beforeIds = NULL;
+        gAMGroupKeepParentCtx.beforeCount = 0;
+        gAMGroupKeepParentCtx.targetParentId = 0;
+        if (bIds) free(bIds);
+        AMSwiftRelease(h, s);
+    };
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"Keep Parent"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        applyKeepParent(primaryParentId);
+    }]];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"Don't Keep"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+    }]];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    UIViewController *presenter = [(UIViewController *)self presentedViewController] ? AMTopViewController() : (UIViewController *)self;
+    if (presenter) {
+        [presenter presentViewController:alert animated:YES completion:nil];
+    } else {
+        ((void (*)(id, SEL, id))origImp)(self, _cmd, sender);
+    }
+}
+
+static void AMHook_multiSelectorOnTapGroup(id self, SEL _cmd, id sender) {
+    AMHandleGroupAction(self, _cmd, sender, gOrigMultiSelectorOnTapGroup);
+}
+
+static void AMHook_multiSelectorOnTapMaskingGroup(id self, SEL _cmd, id sender) {
+    AMHandleGroupAction(self, _cmd, sender, gOrigMultiSelectorOnTapMaskingGroup);
+}
+
+static void AMHook_multiSelectorOnTapExcludeGroup(id self, SEL _cmd, id sender) {
+    AMHandleGroupAction(self, _cmd, sender, gOrigMultiSelectorOnTapExcludeGroup);
+}
+
+// ============================================================================
 // Constructor: Install All Hooks Safely on Launch
 // ============================================================================
 
@@ -23167,6 +23464,18 @@ static void AlightMotionModsInit(void) {
                     @"tableView:didSelectRowAtIndexPath:",
                     (IMP)AMHook_layerParentingDidSelectRow,
                     &gOrigLayerParentingDidSelectRow);
+    AMSwizzleMethod(@"_TtC12AlightMotion18MultiSelectorNavVC",
+                    @"onTapGroup:",
+                    (IMP)AMHook_multiSelectorOnTapGroup,
+                    &gOrigMultiSelectorOnTapGroup);
+    AMSwizzleMethod(@"_TtC12AlightMotion18MultiSelectorNavVC",
+                    @"onTapMaskingGroup:",
+                    (IMP)AMHook_multiSelectorOnTapMaskingGroup,
+                    &gOrigMultiSelectorOnTapMaskingGroup);
+    AMSwizzleMethod(@"_TtC12AlightMotion18MultiSelectorNavVC",
+                    @"onTapExcludeGroup:",
+                    (IMP)AMHook_multiSelectorOnTapExcludeGroup,
+                    &gOrigMultiSelectorOnTapExcludeGroup);
 
     // Module 7: Puppet Tool (EditingPanelVC native cards, Timeline KeyframeView diamonds, Metal uniform hook)
     [AMPuppetStore shared];
@@ -23299,7 +23608,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-17";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-18";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
