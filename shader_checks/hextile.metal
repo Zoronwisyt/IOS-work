@@ -270,11 +270,12 @@ struct AC_ShaderWrapper {
     
 };
 
-fragment half4 effect_fragment(VertexOut in [[stage_in]], constant AC_FragShaderInput* shaderInUniforms [[buffer(0)]], texture2d<half> tex0 [[texture(0)]]) {
+#undef in
+fragment half4 effect_fragment(VertexOut vin [[stage_in]], constant AC_FragShaderInput* shaderInUniforms [[buffer(0)]], texture2d<half> tex0 [[texture(0)]]) {
     AC_ShaderWrapper wrapper;
     wrapper.ac__u = shaderInUniforms;
-    wrapper.ac__sn = in.texCoord;
-    float4 _l = float4(in.texCoord, 0, 1) * shaderInUniforms->screenToLayer;
+    wrapper.ac__sn = vin.texCoord;
+    float4 _l = float4(vin.texCoord, 0, 1) * shaderInUniforms->screenToLayer;
     wrapper.ac__ln = (_l.w > 1e-4) ? (_l.xy / _l.w) : float2(-10.);
     wrapper.inputImg.texture = tex0;
     wrapper.inputImg.size = float2(1080., 1920.);
