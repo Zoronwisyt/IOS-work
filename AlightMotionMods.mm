@@ -10543,12 +10543,22 @@ static NSArray<AVAssetTrack *> *AMHook_avURLAssetTracksWithMediaType(id self, SE
     return AMHandleTracksWithMediaType(self, _cmd, mediaType, gOrigAVURLAssetTracksWithMediaType, retAddr, s8Val);
 }
 
+static void AMOpticalFlowRecordVideoTrackInsert(AVMutableCompositionTrack *compTrack,
+                                                CMTimeRange srcRange,
+                                                AVAssetTrack *srcTrack,
+                                                CMTime atTime);
+
 static BOOL AMHook_compTrackInsertTimeRange(
     id self, SEL _cmd, CMTimeRange timeRange, AVAssetTrack *track, CMTime startTime, NSError **outError)
 {
     uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
     BOOL ok = ((BOOL (*)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **))gOrigCompTrackInsertTimeRange)(
         self, _cmd, timeRange, track, startTime, outError);
+
+    if (ok && track && [track.mediaType isEqualToString:AVMediaTypeVideo] &&
+        [self isKindOfClass:[AVMutableCompositionTrack class]]) {
+        AMOpticalFlowRecordVideoTrackInsert((AVMutableCompositionTrack *)self, timeRange, track, startTime);
+    }
 
     static uintptr_t kAudioInsertRet = 0;
     static dispatch_once_t onceToken;
@@ -25501,6 +25511,1675 @@ static void AMMultiplayerNotifySelectedLayer(uint64_t layerId) {
     [[AMMultiplayerClient shared] acquireLockForLayer:layerId];
 }
 
+// ============================================================================
+// Module 26: Metal Optical Flow (Video & Group SpeedControl)
+// ============================================================================
+// - Runs coarse-to-fine Pyramidal Lucas-Kanade dense optical flow + edge-preserving
+//   bilateral smoothing + motion-compensated frame interpolation 100% on Metal GPU.
+// - 3 smoothness/accuracy presets:
+//     0 = Low    (2 pyramid levels, 2 iters, 3x3 window, 1 smooth pass, fwd warp)
+//     1 = Medium (3 pyramid levels, 3 iters, 5x5 window, 2 smooth passes, bidir+occ)
+//     2 = High   (4 pyramid levels, 5 iters, 5x5 window, 3 smooth passes, bidir+occ)
+// - Native GUI injected into _TtC12AlightMotion11EditSpeedVC containerStackView.
+// - Strictly gated to Video layers (elType==0 && fillVideo!=nil) and Group layers (elType==2).
+// - Per-video/per-group On/Off toggle + persisted in NSUserDefaults.
+// ============================================================================
+
+typedef NS_ENUM(NSInteger, AMOpticalFlowAccuracy) {
+    AMOpticalFlowAccuracyLow = 0,
+    AMOpticalFlowAccuracyMedium = 1,
+    AMOpticalFlowAccuracyHigh = 2
+};
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    int32_t radius;
+    float lambda;
+    float maxDisp;
+    int32_t hasPrior;
+} AMOFRefineParamsCPU;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    float sigmaLuma;
+} AMOFSmoothParamsCPU;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    float alpha;
+    float flowScaleX;
+    float flowScaleY;
+    float fbThreshold;
+    float photoWeight;
+} AMOFInterpParamsCPU;
+
+static NSString *const kAMOpticalFlowDefaultsKey = @"AMModOpticalFlowSettingsV1";
+static const void *kAMOpticalFlowReqRetainKey = &kAMOpticalFlowReqRetainKey;
+static const void *kAMOpticalFlowPanelAssocKey = &kAMOpticalFlowPanelAssocKey;
+
+static NSString *const kAMOpticalFlowMetalSource = @R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct AMOFRefineParams {
+    uint width;
+    uint height;
+    int radius;
+    float lambda;
+    float maxDisp;
+    int hasPrior;
+};
+
+struct AMOFSmoothParams {
+    uint width;
+    uint height;
+    float sigmaLuma;
+};
+
+struct AMOFInterpParams {
+    uint width;
+    uint height;
+    float alpha;
+    float flowScaleX;
+    float flowScaleY;
+    float fbThreshold;
+    float photoWeight;
+};
+
+kernel void of_rgba_to_luma(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::write> dstLuma [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = dstLuma.get_width();
+    uint h = dstLuma.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float4 c = srcTex.sample(s, uv);
+    float y = dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    dstLuma.write(float4(y, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void of_luma_downscale(
+    texture2d<float, access::sample> srcLuma [[texture(0)]],
+    texture2d<float, access::write> dstLuma [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = dstLuma.get_width();
+    uint h = dstLuma.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 inv = 1.0f / float2(w, h);
+    float2 uv = (float2(gid) + 0.5f) * inv;
+    float2 d = 0.25f * inv;
+    float y = 0.25f * (
+        srcLuma.sample(s, uv + float2(-d.x, -d.y)).r +
+        srcLuma.sample(s, uv + float2( d.x, -d.y)).r +
+        srcLuma.sample(s, uv + float2(-d.x,  d.y)).r +
+        srcLuma.sample(s, uv + float2( d.x,  d.y)).r
+    );
+    dstLuma.write(float4(y, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void of_pyr_lk_refine(
+    texture2d<float, access::sample> luma0 [[texture(0)]],
+    texture2d<float, access::sample> luma1 [[texture(1)]],
+    texture2d<float, access::sample> priorFlow [[texture(2)]],
+    texture2d<float, access::write> outFlow [[texture(3)]],
+    constant AMOFRefineParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height) return;
+
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 invSize = 1.0f / float2(float(p.width), float(p.height));
+    float2 uv = (float2(gid) + 0.5f) * invSize;
+
+    float2 flow = float2(0.0f, 0.0f);
+    if (p.hasPrior != 0) {
+        flow = priorFlow.sample(s, uv).rg;
+        if (p.hasPrior == 2) {
+            flow *= 2.0f;
+        }
+    }
+
+    float a11 = p.lambda;
+    float a12 = 0.0f;
+    float a22 = p.lambda;
+    float b1 = 0.0f;
+    float b2 = 0.0f;
+
+    int R = p.radius;
+    float invTwoSigma2 = (R > 1) ? (1.0f / 4.5f) : (1.0f / 2.0f);
+
+    for (int dy = -R; dy <= R; ++dy) {
+        for (int dx = -R; dx <= R; ++dx) {
+            float w = exp(-float(dx * dx + dy * dy) * invTwoSigma2);
+            float2 q = uv + float2(float(dx), float(dy)) * invSize;
+
+            float i0 = luma0.sample(s, q).r;
+            float ix0 = 0.5f * (luma0.sample(s, q + float2(invSize.x, 0.0f)).r -
+                                luma0.sample(s, q - float2(invSize.x, 0.0f)).r);
+            float iy0 = 0.5f * (luma0.sample(s, q + float2(0.0f, invSize.y)).r -
+                                luma0.sample(s, q - float2(0.0f, invSize.y)).r);
+
+            float2 qw = q + flow * invSize;
+            float i1 = luma1.sample(s, qw).r;
+            float ix1 = 0.5f * (luma1.sample(s, qw + float2(invSize.x, 0.0f)).r -
+                                luma1.sample(s, qw - float2(invSize.x, 0.0f)).r);
+            float iy1 = 0.5f * (luma1.sample(s, qw + float2(0.0f, invSize.y)).r -
+                                luma1.sample(s, qw - float2(0.0f, invSize.y)).r);
+
+            float ix = 0.5f * (ix0 + ix1);
+            float iy = 0.5f * (iy0 + iy1);
+            float it = i1 - i0;
+
+            a11 += w * ix * ix;
+            a12 += w * ix * iy;
+            a22 += w * iy * iy;
+            b1  += w * ix * it;
+            b2  += w * iy * it;
+        }
+    }
+
+    float det = a11 * a22 - a12 * a12;
+    if (det > 1e-6f) {
+        float invDet = 1.0f / det;
+        float2 delta = float2(
+            -(a22 * b1 - a12 * b2) * invDet,
+            -(-a12 * b1 + a11 * b2) * invDet
+        );
+        float dLen = length(delta);
+        if (dLen > 2.5f) {
+            delta *= (2.5f / dLen);
+        }
+        flow += delta;
+    }
+
+    float fLen = length(flow);
+    if (fLen > p.maxDisp) {
+        flow *= (p.maxDisp / fLen);
+    }
+
+    outFlow.write(float4(flow.x, flow.y, 0.0f, 0.0f), gid);
+}
+
+kernel void of_flow_smooth(
+    texture2d<float, access::sample> inFlow [[texture(0)]],
+    texture2d<float, access::sample> guideLuma [[texture(1)]],
+    texture2d<float, access::write> outFlow [[texture(2)]],
+    constant AMOFSmoothParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 invSize = 1.0f / float2(float(p.width), float(p.height));
+    float2 uv = (float2(gid) + 0.5f) * invSize;
+
+    float centerY = guideLuma.sample(s, uv).r;
+    float invSig2 = 1.0f / max(p.sigmaLuma * p.sigmaLuma, 1e-4f);
+
+    float2 sumF = float2(0.0f);
+    float sumW = 0.0f;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            float2 q = uv + float2(float(dx), float(dy)) * invSize;
+            float y = guideLuma.sample(s, q).r;
+            float dyVal = y - centerY;
+            float wSpatial = exp(-float(dx * dx + dy * dy) * 0.22f);
+            float wRange = exp(-(dyVal * dyVal) * invSig2);
+            float w = wSpatial * wRange;
+            sumF += inFlow.sample(s, q).rg * w;
+            sumW += w;
+        }
+    }
+
+    float2 res = (sumW > 1e-5f) ? (sumF / sumW) : inFlow.sample(s, uv).rg;
+    outFlow.write(float4(res.x, res.y, 0.0f, 0.0f), gid);
+}
+
+kernel void of_interpolate_low(
+    texture2d<float, access::sample> frame0 [[texture(0)]],
+    texture2d<float, access::sample> frame1 [[texture(1)]],
+    texture2d<float, access::sample> flow01 [[texture(2)]],
+    texture2d<float, access::write> outFrame [[texture(3)]],
+    constant AMOFInterpParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 invSize = 1.0f / float2(float(p.width), float(p.height));
+    float2 uv = (float2(gid) + 0.5f) * invSize;
+
+    float2 f01 = flow01.sample(s, uv).rg * float2(p.flowScaleX, p.flowScaleY);
+    float2 uv0 = uv - p.alpha * f01 * invSize;
+    float2 uv1 = uv + (1.0f - p.alpha) * f01 * invSize;
+
+    float4 c0 = frame0.sample(s, uv0);
+    float4 c1 = frame1.sample(s, uv1);
+    outFrame.write(mix(c0, c1, p.alpha), gid);
+}
+
+kernel void of_interpolate_bidir(
+    texture2d<float, access::sample> frame0 [[texture(0)]],
+    texture2d<float, access::sample> frame1 [[texture(1)]],
+    texture2d<float, access::sample> flow01 [[texture(2)]],
+    texture2d<float, access::sample> flow10 [[texture(3)]],
+    texture2d<float, access::write> outFrame [[texture(4)]],
+    constant AMOFInterpParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 invSize = 1.0f / float2(float(p.width), float(p.height));
+    float2 uv = (float2(gid) + 0.5f) * invSize;
+    float2 fScale = float2(p.flowScaleX, p.flowScaleY);
+
+    float2 f01 = flow01.sample(s, uv).rg * fScale;
+    float2 f10 = flow10.sample(s, uv).rg * fScale;
+
+    float2 v01 = 0.5f * (f01 - f10);
+    float2 uv0 = uv - p.alpha * v01 * invSize;
+    float2 uv1 = uv + (1.0f - p.alpha) * v01 * invSize;
+
+    float2 f10AtFwd = flow10.sample(s, uv + f01 * invSize).rg * fScale;
+    float2 f01AtBwd = flow01.sample(s, uv + f10 * invSize).rg * fScale;
+    float err0 = length(f01 + f10AtFwd);
+    float err1 = length(f10 + f01AtBwd);
+
+    float occ0 = exp(-err0 / max(p.fbThreshold, 0.5f));
+    float occ1 = exp(-err1 / max(p.fbThreshold, 0.5f));
+
+    float4 c0 = frame0.sample(s, uv0);
+    float4 c1 = frame1.sample(s, uv1);
+
+    float photoDiff = length(c0.rgb - c1.rgb);
+    float conf = exp(-photoDiff * p.photoWeight);
+
+    float w0 = (1.0f - p.alpha) * (0.25f + 0.75f * occ0);
+    float w1 = p.alpha * (0.25f + 0.75f * occ1);
+    float wSum = max(w0 + w1, 1e-5f);
+    float4 motionBlended = (c0 * w0 + c1 * w1) / wSum;
+
+    float4 nearestOrig = (p.alpha < 0.5f) ? frame0.sample(s, uv) : frame1.sample(s, uv);
+    float4 finalColor = mix(nearestOrig, motionBlended, clamp(0.35f + 0.65f * conf, 0.0f, 1.0f));
+    outFrame.write(finalColor, gid);
+}
+)MSL";
+
+// --- Per-Layer Optical Flow Configuration Store ---
+
+@interface AMOpticalFlowLayerEntry : NSObject
+@property (nonatomic, assign) uint64_t elementId;
+@property (nonatomic, assign) BOOL enabled;
+@property (nonatomic, assign) AMOpticalFlowAccuracy accuracy;
+@property (nonatomic, assign) BOOL isGroup;
+@property (nonatomic, copy) NSString *assetKey;
+@property (nonatomic, assign) int64_t startTimeMs;
+@property (nonatomic, assign) int64_t endTimeMs;
+@end
+
+@implementation AMOpticalFlowLayerEntry
+@end
+
+@interface AMOpticalFlowStore : NSObject {
+    os_unfair_lock _lock;
+    NSMutableDictionary<NSString *, AMOpticalFlowLayerEntry *> *_byElementId;
+}
++ (instancetype)shared;
+- (AMOpticalFlowLayerEntry *)entryForElementId:(uint64_t)elementId;
+- (void)setEnabled:(BOOL)enabled
+          accuracy:(AMOpticalFlowAccuracy)accuracy
+      forElementId:(uint64_t)elementId
+           isGroup:(BOOL)isGroup
+          assetKey:(NSString *)assetKey
+       startTimeMs:(int64_t)startTimeMs
+         endTimeMs:(int64_t)endTimeMs;
+- (BOOL)resolveForAssetKey:(NSString *)assetKey
+                compTimeMs:(int64_t)compTimeMs
+               outAccuracy:(AMOpticalFlowAccuracy *)outAccuracy;
+- (BOOL)hasAnyEnabled;
+@end
+
+@implementation AMOpticalFlowStore
+
++ (instancetype)shared {
+    static AMOpticalFlowStore *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[AMOpticalFlowStore alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _byElementId = [NSMutableDictionary dictionary];
+        [self loadFromDefaults];
+    }
+    return self;
+}
+
+- (void)loadFromDefaults {
+    NSDictionary *raw = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kAMOpticalFlowDefaultsKey];
+    if (![raw isKindOfClass:[NSDictionary class]]) return;
+    os_unfair_lock_lock(&_lock);
+    for (NSString *key in raw) {
+        NSDictionary *d = raw[key];
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        AMOpticalFlowLayerEntry *e = [[AMOpticalFlowLayerEntry alloc] init];
+        e.elementId = (uint64_t)[key unsignedLongLongValue];
+        e.enabled = [d[@"enabled"] boolValue];
+        NSInteger acc = [d[@"accuracy"] integerValue];
+        if (acc < 0 || acc > 2) acc = AMOpticalFlowAccuracyMedium;
+        e.accuracy = (AMOpticalFlowAccuracy)acc;
+        e.isGroup = [d[@"isGroup"] boolValue];
+        e.assetKey = [d[@"assetKey"] isKindOfClass:[NSString class]] ? d[@"assetKey"] : @"";
+        e.startTimeMs = [d[@"startTimeMs"] longLongValue];
+        e.endTimeMs = [d[@"endTimeMs"] longLongValue];
+        _byElementId[key] = e;
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (void)saveToDefaultsLocked {
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:_byElementId.count];
+    for (NSString *key in _byElementId) {
+        AMOpticalFlowLayerEntry *e = _byElementId[key];
+        out[key] = @{
+            @"enabled": @(e.enabled),
+            @"accuracy": @(e.accuracy),
+            @"isGroup": @(e.isGroup),
+            @"assetKey": e.assetKey ?: @"",
+            @"startTimeMs": @(e.startTimeMs),
+            @"endTimeMs": @(e.endTimeMs)
+        };
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:out forKey:kAMOpticalFlowDefaultsKey];
+}
+
+- (AMOpticalFlowLayerEntry *)entryForElementId:(uint64_t)elementId {
+    if (elementId == 0) return nil;
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)elementId];
+    os_unfair_lock_lock(&_lock);
+    AMOpticalFlowLayerEntry *e = _byElementId[key];
+    AMOpticalFlowLayerEntry *copy = nil;
+    if (e) {
+        copy = [[AMOpticalFlowLayerEntry alloc] init];
+        copy.elementId = e.elementId;
+        copy.enabled = e.enabled;
+        copy.accuracy = e.accuracy;
+        copy.isGroup = e.isGroup;
+        copy.assetKey = e.assetKey;
+        copy.startTimeMs = e.startTimeMs;
+        copy.endTimeMs = e.endTimeMs;
+    }
+    os_unfair_lock_unlock(&_lock);
+    return copy;
+}
+
+- (void)setEnabled:(BOOL)enabled
+          accuracy:(AMOpticalFlowAccuracy)accuracy
+      forElementId:(uint64_t)elementId
+           isGroup:(BOOL)isGroup
+          assetKey:(NSString *)assetKey
+       startTimeMs:(int64_t)startTimeMs
+         endTimeMs:(int64_t)endTimeMs
+{
+    if (elementId == 0) return;
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)elementId];
+    os_unfair_lock_lock(&_lock);
+    AMOpticalFlowLayerEntry *e = _byElementId[key];
+    if (!e) {
+        e = [[AMOpticalFlowLayerEntry alloc] init];
+        e.elementId = elementId;
+        _byElementId[key] = e;
+    }
+    e.enabled = enabled;
+    e.accuracy = accuracy;
+    e.isGroup = isGroup;
+    if (assetKey.length > 0) e.assetKey = assetKey;
+    e.startTimeMs = startTimeMs;
+    e.endTimeMs = endTimeMs;
+    [self saveToDefaultsLocked];
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (BOOL)hasAnyEnabled {
+    os_unfair_lock_lock(&_lock);
+    BOOL any = NO;
+    for (AMOpticalFlowLayerEntry *e in _byElementId.allValues) {
+        if (e.enabled) { any = YES; break; }
+    }
+    os_unfair_lock_unlock(&_lock);
+    return any;
+}
+
+- (BOOL)resolveForAssetKey:(NSString *)assetKey
+                compTimeMs:(int64_t)compTimeMs
+               outAccuracy:(AMOpticalFlowAccuracy *)outAccuracy
+{
+    BOOL matched = NO;
+    AMOpticalFlowAccuracy acc = AMOpticalFlowAccuracyMedium;
+    os_unfair_lock_lock(&_lock);
+
+    // Pass 1: Direct Video layer match (assetKey + time range)
+    BOOL foundExplicitVideo = NO;
+    for (AMOpticalFlowLayerEntry *e in _byElementId.allValues) {
+        if (e.isGroup) continue;
+        if (assetKey.length > 0 && e.assetKey.length > 0 && [e.assetKey isEqualToString:assetKey]) {
+            BOOL inRange = (e.endTimeMs <= e.startTimeMs) ||
+                           (compTimeMs >= e.startTimeMs - 100 && compTimeMs <= e.endTimeMs + 100);
+            if (inRange) {
+                foundExplicitVideo = YES;
+                matched = e.enabled;
+                acc = e.accuracy;
+                if (e.enabled) break;
+            }
+        }
+    }
+
+    // Pass 2: Enclosing Group layer match (only if not explicitly disabled on the video)
+    if (!matched && !foundExplicitVideo) {
+        for (AMOpticalFlowLayerEntry *e in _byElementId.allValues) {
+            if (!e.isGroup || !e.enabled) continue;
+            BOOL inRange = (e.endTimeMs <= e.startTimeMs) ||
+                           (compTimeMs >= e.startTimeMs - 100 && compTimeMs <= e.endTimeMs + 100);
+            if (inRange) {
+                matched = YES;
+                acc = e.accuracy;
+                break;
+            }
+        }
+    }
+
+    os_unfair_lock_unlock(&_lock);
+    if (outAccuracy) *outAccuracy = acc;
+    return matched;
+}
+
+@end
+
+// --- AVComposition Video Track Segment Tracker ---
+
+@interface AMOpticalFlowTrackSeg : NSObject
+@property (nonatomic, assign) uintptr_t trackPtr;
+@property (nonatomic, assign) CMPersistentTrackID trackID;
+@property (nonatomic, strong) NSURL *assetURL;
+@property (nonatomic, copy) NSString *assetKey;
+@property (nonatomic, assign) double srcStartSec;
+@property (nonatomic, assign) double srcDurSec;
+@property (nonatomic, assign) double compStartSec;
+@property (nonatomic, assign) double compDurSec;
+@property (nonatomic, assign) double nominalFPS;
+@end
+
+@implementation AMOpticalFlowTrackSeg
+@end
+
+static os_unfair_lock gAMOFTrackLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<AMOpticalFlowTrackSeg *> *gAMOFTrackSegs = nil;
+
+static void AMOpticalFlowRecordVideoTrackInsert(AVMutableCompositionTrack *compTrack,
+                                                CMTimeRange srcRange,
+                                                AVAssetTrack *srcTrack,
+                                                CMTime atTime)
+{
+    if (!compTrack || !srcTrack) return;
+    NSURL *url = nil;
+    if ([srcTrack.asset isKindOfClass:[AVURLAsset class]]) {
+        url = ((AVURLAsset *)srcTrack.asset).URL;
+    }
+    if (!url) return;
+
+    double srcStart = CMTIME_IS_NUMERIC(srcRange.start) ? CMTimeGetSeconds(srcRange.start) : 0.0;
+    double srcDur = CMTIME_IS_NUMERIC(srcRange.duration) ? CMTimeGetSeconds(srcRange.duration) : 0.0;
+    double compStart = CMTIME_IS_NUMERIC(atTime) ? CMTimeGetSeconds(atTime) : 0.0;
+    if (srcDur <= 0.001) return;
+
+    double fps = (double)srcTrack.nominalFrameRate;
+    if (!isfinite(fps) || fps < 1.0 || fps > 240.0) fps = 30.0;
+
+    AMOpticalFlowTrackSeg *seg = [[AMOpticalFlowTrackSeg alloc] init];
+    seg.trackPtr = (uintptr_t)(__bridge void *)compTrack;
+    seg.trackID = compTrack.trackID;
+    seg.assetURL = url;
+    seg.assetKey = url.lastPathComponent ?: url.path ?: @"";
+    seg.srcStartSec = srcStart;
+    seg.srcDurSec = srcDur;
+    seg.compStartSec = compStart;
+    seg.compDurSec = srcDur;
+    seg.nominalFPS = fps;
+
+    os_unfair_lock_lock(&gAMOFTrackLock);
+    if (!gAMOFTrackSegs) gAMOFTrackSegs = [NSMutableArray array];
+    // Replace any stale segment on same (trackPtr, compStart)
+    for (NSInteger i = (NSInteger)gAMOFTrackSegs.count - 1; i >= 0; --i) {
+        AMOpticalFlowTrackSeg *old = gAMOFTrackSegs[i];
+        if (old.trackPtr == seg.trackPtr && fabs(old.compStartSec - seg.compStartSec) < 0.01) {
+            [gAMOFTrackSegs removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+    if (gAMOFTrackSegs.count > 256) {
+        [gAMOFTrackSegs removeObjectsInRange:NSMakeRange(0, gAMOFTrackSegs.count - 192)];
+    }
+    [gAMOFTrackSegs addObject:seg];
+    os_unfair_lock_unlock(&gAMOFTrackLock);
+}
+
+static IMP gOrigCompTrackScaleTimeRange = NULL;
+
+static void AMHook_compTrackScaleTimeRange(id self, SEL _cmd, CMTimeRange timeRange, CMTime duration) {
+    if (gOrigCompTrackScaleTimeRange) {
+        ((void (*)(id, SEL, CMTimeRange, CMTime))gOrigCompTrackScaleTimeRange)(self, _cmd, timeRange, duration);
+    }
+    if (!CMTIME_IS_NUMERIC(timeRange.start) || !CMTIME_IS_NUMERIC(duration)) return;
+    double rangeStart = CMTimeGetSeconds(timeRange.start);
+    double newDur = CMTimeGetSeconds(duration);
+    if (newDur <= 0.001) return;
+
+    uintptr_t ptr = (uintptr_t)(__bridge void *)self;
+    os_unfair_lock_lock(&gAMOFTrackLock);
+    for (NSInteger i = (NSInteger)gAMOFTrackSegs.count - 1; i >= 0; --i) {
+        AMOpticalFlowTrackSeg *seg = gAMOFTrackSegs[i];
+        if (seg.trackPtr == ptr && fabs(seg.compStartSec - rangeStart) < 0.05) {
+            seg.compDurSec = newDur;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gAMOFTrackLock);
+}
+
+static AMOpticalFlowTrackSeg *AMOpticalFlowFindSeg(CMPersistentTrackID trackID, double compTimeSec) {
+    AMOpticalFlowTrackSeg *found = nil;
+    os_unfair_lock_lock(&gAMOFTrackLock);
+    for (NSInteger i = (NSInteger)gAMOFTrackSegs.count - 1; i >= 0; --i) {
+        AMOpticalFlowTrackSeg *seg = gAMOFTrackSegs[i];
+        if (seg.trackID == trackID &&
+            compTimeSec >= seg.compStartSec - 0.02 &&
+            compTimeSec <= seg.compStartSec + seg.compDurSec + 0.02) {
+            found = seg;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gAMOFTrackLock);
+    return found;
+}
+
+// --- Sequential + Random-Access Source Frame Ring Buffer Decoder ---
+
+typedef struct {
+    double ptsSec;
+    CVPixelBufferRef pixelBuffer;
+} AMOFDecodedFrame;
+
+@interface AMOpticalFlowAssetDecoder : NSObject {
+    NSURL *_url;
+    AVAssetReader *_reader;
+    AVAssetReaderTrackOutput *_output;
+    std::vector<AMOFDecodedFrame> _ring;
+    double _lastReadPts;
+}
+- (instancetype)initWithURL:(NSURL *)url;
+- (BOOL)copyBracketingFramesAtTime:(double)targetSec
+                              fps:(double)fps
+                         outFrame0:(CVPixelBufferRef *)outF0
+                         outFrame1:(CVPixelBufferRef *)outF1
+                          outAlpha:(float *)outAlpha
+                        outIdx0:(int64_t *)outIdx0;
+@end
+
+@implementation AMOpticalFlowAssetDecoder
+
+- (instancetype)initWithURL:(NSURL *)url {
+    self = [super init];
+    if (self) {
+        _url = url;
+        _lastReadPts = -1e9;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self resetReader];
+    [self clearRing];
+}
+
+- (void)clearRing {
+    for (auto &f : _ring) {
+        if (f.pixelBuffer) CVPixelBufferRelease(f.pixelBuffer);
+    }
+    _ring.clear();
+}
+
+- (void)resetReader {
+    if (_reader) {
+        [_reader cancelReading];
+        _reader = nil;
+    }
+    _output = nil;
+    _lastReadPts = -1e9;
+}
+
+- (BOOL)startReaderAtSec:(double)startSec {
+    [self resetReader];
+    [self clearRing];
+    if (!_url) return NO;
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:_url options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+    if (tracks.count == 0) return NO;
+
+    NSError *err = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
+    if (!reader || err) return NO;
+
+    double clampedStart = fmax(0.0, startSec - 0.08);
+    reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(clampedStart, 600), kCMTimePositiveInfinity);
+
+    NSDictionary *outSettings = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES
+    };
+    AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:tracks[0]
+                                                                                  outputSettings:outSettings];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return NO;
+    [reader addOutput:output];
+    if (![reader startReading]) return NO;
+
+    _reader = reader;
+    _output = output;
+    _lastReadPts = clampedStart;
+    return YES;
+}
+
+- (BOOL)advanceOneFrame {
+    if (!_reader || !_output || _reader.status != AVAssetReaderStatusReading) return NO;
+    CMSampleBufferRef sample = [_output copyNextSampleBuffer];
+    if (!sample) return NO;
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sample);
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+    double ptsSec = CMTIME_IS_NUMERIC(pts) ? CMTimeGetSeconds(pts) : _lastReadPts;
+    if (pb) {
+        CVPixelBufferRetain(pb);
+        _ring.push_back({ptsSec, pb});
+        _lastReadPts = ptsSec;
+        if (_ring.size() > 8) {
+            if (_ring[0].pixelBuffer) CVPixelBufferRelease(_ring[0].pixelBuffer);
+            _ring.erase(_ring.begin());
+        }
+    }
+    CFRelease(sample);
+    return (pb != NULL);
+}
+
+- (BOOL)copyBracketingFramesAtTime:(double)targetSec
+                              fps:(double)fps
+                         outFrame0:(CVPixelBufferRef *)outF0
+                         outFrame1:(CVPixelBufferRef *)outF1
+                          outAlpha:(float *)outAlpha
+                        outIdx0:(int64_t *)outIdx0
+{
+    if (!outF0 || !outF1 || !outAlpha || !outIdx0) return NO;
+    *outF0 = NULL;
+    *outF1 = NULL;
+    *outAlpha = 0.0f;
+    *outIdx0 = 0;
+
+    double clampedTarget = fmax(0.0, targetSec);
+    double frameDur = (fps > 1.0) ? (1.0 / fps) : (1.0 / 30.0);
+
+    BOOL needSeek = (!_reader || _ring.empty());
+    if (!needSeek) {
+        double ringMin = _ring.front().ptsSec;
+        double ringMax = _ring.back().ptsSec;
+        if (clampedTarget < ringMin - 0.002 || clampedTarget > ringMax + 1.5) {
+            needSeek = YES;
+        }
+    }
+    if (needSeek) {
+        if (![self startReaderAtSec:clampedTarget]) return NO;
+    }
+
+    int guard = 0;
+    while ((_ring.size() < 2 || _ring.back().ptsSec < clampedTarget) && guard < 90) {
+        if (![self advanceOneFrame]) break;
+        guard++;
+    }
+    if (_ring.size() < 2) return NO;
+
+    // Find pair [i, i+1] bracketing clampedTarget
+    for (size_t i = 0; i + 1 < _ring.size(); ++i) {
+        double t0 = _ring[i].ptsSec;
+        double t1 = _ring[i + 1].ptsSec;
+        if (clampedTarget >= t0 - 0.001 && clampedTarget <= t1 + 0.001 && t1 > t0 + 1e-5) {
+            float alpha = (float)((clampedTarget - t0) / (t1 - t0));
+            alpha = fminf(fmaxf(alpha, 0.0f), 1.0f);
+            *outF0 = CVPixelBufferRetain(_ring[i].pixelBuffer);
+            *outF1 = CVPixelBufferRetain(_ring[i + 1].pixelBuffer);
+            *outAlpha = alpha;
+            *outIdx0 = (int64_t)llround(t0 / frameDur);
+            return YES;
+        }
+    }
+    return NO;
+}
+
+@end
+
+// --- Metal Optical Flow Compute Engine ---
+
+@interface AMOFFlowCacheItem : NSObject
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, strong) id<MTLTexture> flow01;
+@property (nonatomic, strong) id<MTLTexture> flow10;
+@property (nonatomic, assign) NSUInteger flowWidth;
+@property (nonatomic, assign) NSUInteger flowHeight;
+@end
+
+@implementation AMOFFlowCacheItem
+@end
+
+@interface AMOpticalFlowMetalEngine : NSObject {
+    os_unfair_lock _lock;
+    id<MTLDevice> _device;
+    id<MTLCommandQueue> _queue;
+    CVMetalTextureCacheRef _texCache;
+    id<MTLComputePipelineState> _psoRgbaToLuma;
+    id<MTLComputePipelineState> _psoLumaDown;
+    id<MTLComputePipelineState> _psoPyrLK;
+    id<MTLComputePipelineState> _psoSmooth;
+    id<MTLComputePipelineState> _psoInterpLow;
+    id<MTLComputePipelineState> _psoInterpBidir;
+    BOOL _initAttempted;
+    BOOL _ready;
+    CVPixelBufferPoolRef _pool;
+    size_t _poolW;
+    size_t _poolH;
+    NSMutableArray<AMOFFlowCacheItem *> *_flowCache;
+    NSMutableDictionary<NSString *, AMOpticalFlowAssetDecoder *> *_decoders;
+}
++ (instancetype)shared;
+- (void)invalidateCaches;
+- (CVPixelBufferRef)synthesizeFrameForAssetURL:(NSURL *)url
+                                      assetKey:(NSString *)assetKey
+                                  targetSrcSec:(double)targetSrcSec
+                                    nominalFPS:(double)nominalFPS
+                                      accuracy:(AMOpticalFlowAccuracy)accuracy;
+@end
+
+@implementation AMOpticalFlowMetalEngine
+
++ (instancetype)shared {
+    static AMOpticalFlowMetalEngine *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[AMOpticalFlowMetalEngine alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _flowCache = [NSMutableArray array];
+        _decoders = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_pool) CVPixelBufferPoolRelease(_pool);
+    if (_texCache) CFRelease(_texCache);
+}
+
+- (void)invalidateCaches {
+    os_unfair_lock_lock(&_lock);
+    [_flowCache removeAllObjects];
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (BOOL)ensureMetalReadyLocked {
+    if (_initAttempted) return _ready;
+    _initAttempted = YES;
+
+    _device = MTLCreateSystemDefaultDevice();
+    if (!_device) return NO;
+    _queue = [_device newCommandQueue];
+    if (!_queue) return NO;
+
+    CVReturn cvr = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, _device, NULL, &_texCache);
+    if (cvr != kCVReturnSuccess || !_texCache) return NO;
+
+    NSError *err = nil;
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.fastMathEnabled = YES;
+    id<MTLLibrary> lib = [_device newLibraryWithSource:kAMOpticalFlowMetalSource options:opts error:&err];
+    if (!lib || err) return NO;
+
+    auto makePSO = [&](NSString *name) -> id<MTLComputePipelineState> {
+        id<MTLFunction> fn = [lib newFunctionWithName:name];
+        if (!fn) return nil;
+        NSError *pe = nil;
+        return [_device newComputePipelineStateWithFunction:fn error:&pe];
+    };
+
+    _psoRgbaToLuma = makePSO(@"of_rgba_to_luma");
+    _psoLumaDown   = makePSO(@"of_luma_downscale");
+    _psoPyrLK      = makePSO(@"of_pyr_lk_refine");
+    _psoSmooth     = makePSO(@"of_flow_smooth");
+    _psoInterpLow  = makePSO(@"of_interpolate_low");
+    _psoInterpBidir = makePSO(@"of_interpolate_bidir");
+
+    _ready = (_psoRgbaToLuma && _psoLumaDown && _psoPyrLK && _psoSmooth && _psoInterpLow && _psoInterpBidir);
+    return _ready;
+}
+
+- (CVPixelBufferRef)allocOutputBufferLockedWidth:(size_t)w height:(size_t)h {
+    if (_pool && (_poolW != w || _poolH != h)) {
+        CVPixelBufferPoolRelease(_pool);
+        _pool = NULL;
+    }
+    if (!_pool) {
+        NSDictionary *pbAttrs = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferWidthKey: @(w),
+            (id)kCVPixelBufferHeightKey: @(h),
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+        NSDictionary *poolAttrs = @{
+            (id)kCVPixelBufferPoolMinimumBufferCountKey: @4
+        };
+        if (CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                    (__bridge CFDictionaryRef)poolAttrs,
+                                    (__bridge CFDictionaryRef)pbAttrs,
+                                    &_pool) != kCVReturnSuccess) {
+            return NULL;
+        }
+        _poolW = w;
+        _poolH = h;
+    }
+    CVPixelBufferRef outPB = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _pool, &outPB) != kCVReturnSuccess) {
+        return NULL;
+    }
+    return outPB;
+}
+
+- (id<MTLTexture>)makeTextureLockedFormat:(MTLPixelFormat)fmt width:(NSUInteger)w height:(NSUInteger)h {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                 width:w
+                                                                                height:h
+                                                                             mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.storageMode = MTLStorageModePrivate;
+    return [_device newTextureWithDescriptor:d];
+}
+
+- (void)dispatch2D:(id<MTLComputeCommandEncoder>)enc
+               pso:(id<MTLComputePipelineState>)pso
+             width:(NSUInteger)w
+            height:(NSUInteger)h
+{
+    [enc setComputePipelineState:pso];
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+    MTLSize grid = MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+}
+
+- (id<MTLTexture>)computeSingleDirFlowLocked:(id<MTLCommandBuffer>)cmd
+                                      pyrSrc:(NSArray<id<MTLTexture>> *)pyrSrc
+                                      pyrDst:(NSArray<id<MTLTexture>> *)pyrDst
+                                    accuracy:(AMOpticalFlowAccuracy)accuracy
+{
+    NSInteger numLevels = (NSInteger)pyrSrc.count;
+    int32_t radius = (accuracy == AMOpticalFlowAccuracyLow) ? 1 : 2;
+    int iters = (accuracy == AMOpticalFlowAccuracyLow) ? 2 :
+                (accuracy == AMOpticalFlowAccuracyMedium ? 3 : 5);
+    int smoothPasses = (accuracy == AMOpticalFlowAccuracyLow) ? 1 :
+                       (accuracy == AMOpticalFlowAccuracyMedium ? 2 : 3);
+    float lambda = (accuracy == AMOpticalFlowAccuracyLow) ? 0.015f :
+                   (accuracy == AMOpticalFlowAccuracyMedium ? 0.008f : 0.005f);
+    float sigmaLuma = (accuracy == AMOpticalFlowAccuracyHigh) ? 0.08f : 0.12f;
+
+    id<MTLTexture> currentFlow = nil;
+    for (NSInteger lvl = numLevels - 1; lvl >= 0; --lvl) {
+        id<MTLTexture> l0 = pyrSrc[(NSUInteger)lvl];
+        id<MTLTexture> l1 = pyrDst[(NSUInteger)lvl];
+        NSUInteger lw = l0.width;
+        NSUInteger lh = l0.height;
+
+        id<MTLTexture> ping = [self makeTextureLockedFormat:MTLPixelFormatRG16Float width:lw height:lh];
+        id<MTLTexture> pong = [self makeTextureLockedFormat:MTLPixelFormatRG16Float width:lw height:lh];
+        if (!ping || !pong) return nil;
+
+        id<MTLTexture> prior = currentFlow;
+        int32_t priorMode = (prior != nil) ? 2 : 0; // 2 = upsample x2 from coarser level
+
+        for (int it = 0; it < iters; ++it) {
+            id<MTLTexture> outTex = (it % 2 == 0) ? ping : pong;
+            id<MTLTexture> inPrior = (it == 0) ? (prior ?: ping) : ((it % 2 == 0) ? pong : ping);
+
+            AMOFRefineParamsCPU rp;
+            rp.width = (uint32_t)lw;
+            rp.height = (uint32_t)lh;
+            rp.radius = radius;
+            rp.lambda = lambda;
+            rp.maxDisp = fmaxf(12.0f, (float)lw * 0.15f);
+            rp.hasPrior = (it == 0) ? priorMode : 1;
+
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setTexture:l0 atIndex:0];
+            [enc setTexture:l1 atIndex:1];
+            [enc setTexture:inPrior atIndex:2];
+            [enc setTexture:outTex atIndex:3];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:0];
+            [self dispatch2D:enc pso:_psoPyrLK width:lw height:lh];
+            [enc endEncoding];
+
+            currentFlow = outTex;
+        }
+
+        // Edge-preserving bilateral smoothing after each level
+        for (int sp = 0; sp < smoothPasses; ++sp) {
+            id<MTLTexture> outTex = (currentFlow == ping) ? pong : ping;
+            AMOFSmoothParamsCPU spParams;
+            spParams.width = (uint32_t)lw;
+            spParams.height = (uint32_t)lh;
+            spParams.sigmaLuma = sigmaLuma;
+
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setTexture:currentFlow atIndex:0];
+            [enc setTexture:l0 atIndex:1];
+            [enc setTexture:outTex atIndex:2];
+            [enc setBytes:&spParams length:sizeof(spParams) atIndex:0];
+            [self dispatch2D:enc pso:_psoSmooth width:lw height:lh];
+            [enc endEncoding];
+            currentFlow = outTex;
+        }
+    }
+    return currentFlow;
+}
+
+- (CVPixelBufferRef)synthesizeFrameForAssetURL:(NSURL *)url
+                                      assetKey:(NSString *)assetKey
+                                  targetSrcSec:(double)targetSrcSec
+                                    nominalFPS:(double)nominalFPS
+                                      accuracy:(AMOpticalFlowAccuracy)accuracy
+{
+    if (!url || !assetKey.length) return NULL;
+
+    os_unfair_lock_lock(&_lock);
+    if (![self ensureMetalReadyLocked]) {
+        os_unfair_lock_unlock(&_lock);
+        return NULL;
+    }
+
+    AMOpticalFlowAssetDecoder *decoder = _decoders[assetKey];
+    if (!decoder) {
+        if (_decoders.count >= 6) {
+            [_decoders removeAllObjects];
+        }
+        decoder = [[AMOpticalFlowAssetDecoder alloc] initWithURL:url];
+        _decoders[assetKey] = decoder;
+    }
+
+    CVPixelBufferRef pb0 = NULL;
+    CVPixelBufferRef pb1 = NULL;
+    float alpha = 0.0f;
+    int64_t idx0 = 0;
+    BOOL gotFrames = [decoder copyBracketingFramesAtTime:targetSrcSec
+                                                     fps:nominalFPS
+                                               outFrame0:&pb0
+                                               outFrame1:&pb1
+                                                outAlpha:&alpha
+                                                 outIdx0:&idx0];
+    if (!gotFrames || !pb0 || !pb1) {
+        if (pb0) CVPixelBufferRelease(pb0);
+        if (pb1) CVPixelBufferRelease(pb1);
+        os_unfair_lock_unlock(&_lock);
+        return NULL;
+    }
+
+    // Skip optical flow when landing directly on an original source frame
+    if (alpha < 0.02f || alpha > 0.98f) {
+        CVPixelBufferRelease(pb0);
+        CVPixelBufferRelease(pb1);
+        os_unfair_lock_unlock(&_lock);
+        return NULL;
+    }
+
+    size_t w = CVPixelBufferGetWidth(pb0);
+    size_t h = CVPixelBufferGetHeight(pb0);
+    if (w < 16 || h < 16 || w != CVPixelBufferGetWidth(pb1) || h != CVPixelBufferGetHeight(pb1)) {
+        CVPixelBufferRelease(pb0);
+        CVPixelBufferRelease(pb1);
+        os_unfair_lock_unlock(&_lock);
+        return NULL;
+    }
+
+    CVPixelBufferRef outPB = [self allocOutputBufferLockedWidth:w height:h];
+    if (!outPB) {
+        CVPixelBufferRelease(pb0);
+        CVPixelBufferRelease(pb1);
+        os_unfair_lock_unlock(&_lock);
+        return NULL;
+    }
+
+    CVMetalTextureRef cvTex0 = NULL, cvTex1 = NULL, cvTexOut = NULL;
+    CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, pb0, NULL, MTLPixelFormatBGRA8Unorm, w, h, 0, &cvTex0);
+    CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, pb1, NULL, MTLPixelFormatBGRA8Unorm, w, h, 0, &cvTex1);
+    CVReturn rO = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _texCache, outPB, NULL, MTLPixelFormatBGRA8Unorm, w, h, 0, &cvTexOut);
+
+    if (r0 != kCVReturnSuccess || r1 != kCVReturnSuccess || rO != kCVReturnSuccess || !cvTex0 || !cvTex1 || !cvTexOut) {
+        if (cvTex0) CFRelease(cvTex0);
+        if (cvTex1) CFRelease(cvTex1);
+        if (cvTexOut) CFRelease(cvTexOut);
+        CVPixelBufferRelease(pb0);
+        CVPixelBufferRelease(pb1);
+        CVPixelBufferRelease(outPB);
+        os_unfair_lock_unlock(&_lock);
+        return NULL;
+    }
+
+    id<MTLTexture> tex0 = CVMetalTextureGetTexture(cvTex0);
+    id<MTLTexture> tex1 = CVMetalTextureGetTexture(cvTex1);
+    id<MTLTexture> texOut = CVMetalTextureGetTexture(cvTexOut);
+
+    NSString *cacheKey = [NSString stringWithFormat:@"%@:%lld:%ld:%zux%zu",
+                          assetKey, (long long)idx0, (long)accuracy, w, h];
+    AMOFFlowCacheItem *cached = nil;
+    for (AMOFFlowCacheItem *item in _flowCache) {
+        if ([item.key isEqualToString:cacheKey]) {
+            cached = item;
+            break;
+        }
+    }
+
+    id<MTLCommandBuffer> cmd = [_queue commandBuffer];
+    id<MTLTexture> flow01 = cached.flow01;
+    id<MTLTexture> flow10 = cached.flow10;
+    NSUInteger flowW = cached.flowWidth;
+    NSUInteger flowH = cached.flowHeight;
+
+    if (!flow01) {
+        // Compute base flow resolution & pyramid depth per accuracy tier
+        NSUInteger baseDiv = (accuracy == AMOpticalFlowAccuracyLow) ? 2 : 2;
+        NSInteger levels = (accuracy == AMOpticalFlowAccuracyLow) ? 2 :
+                           (accuracy == AMOpticalFlowAccuracyMedium ? 3 : 4);
+        if (accuracy == AMOpticalFlowAccuracyHigh && w <= 1280) {
+            baseDiv = 1; // Full-res finest level on <= 720p/1280px High preset
+        }
+
+        NSUInteger fw = MAX((NSUInteger)32, w / baseDiv);
+        NSUInteger fh = MAX((NSUInteger)32, h / baseDiv);
+        flowW = fw;
+        flowH = fh;
+
+        NSMutableArray<id<MTLTexture>> *pyr0 = [NSMutableArray arrayWithCapacity:(NSUInteger)levels];
+        NSMutableArray<id<MTLTexture>> *pyr1 = [NSMutableArray arrayWithCapacity:(NSUInteger)levels];
+
+        id<MTLTexture> l0_0 = [self makeTextureLockedFormat:MTLPixelFormatR16Float width:fw height:fh];
+        id<MTLTexture> l1_0 = [self makeTextureLockedFormat:MTLPixelFormatR16Float width:fw height:fh];
+        if (l0_0 && l1_0) {
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setTexture:tex0 atIndex:0];
+            [enc setTexture:l0_0 atIndex:1];
+            [self dispatch2D:enc pso:_psoRgbaToLuma width:fw height:fh];
+            [enc setTexture:tex1 atIndex:0];
+            [enc setTexture:l1_0 atIndex:1];
+            [self dispatch2D:enc pso:_psoRgbaToLuma width:fw height:fh];
+            [enc endEncoding];
+            [pyr0 addObject:l0_0];
+            [pyr1 addObject:l1_0];
+
+            NSUInteger cw = fw, ch = fh;
+            for (NSInteger lv = 1; lv < levels; ++lv) {
+                cw = MAX((NSUInteger)16, cw / 2);
+                ch = MAX((NSUInteger)16, ch / 2);
+                id<MTLTexture> d0 = [self makeTextureLockedFormat:MTLPixelFormatR16Float width:cw height:ch];
+                id<MTLTexture> d1 = [self makeTextureLockedFormat:MTLPixelFormatR16Float width:cw height:ch];
+                if (!d0 || !d1) break;
+                id<MTLComputeCommandEncoder> denc = [cmd computeCommandEncoder];
+                [denc setTexture:pyr0.lastObject atIndex:0];
+                [denc setTexture:d0 atIndex:1];
+                [self dispatch2D:denc pso:_psoLumaDown width:cw height:ch];
+                [denc setTexture:pyr1.lastObject atIndex:0];
+                [denc setTexture:d1 atIndex:1];
+                [self dispatch2D:denc pso:_psoLumaDown width:cw height:ch];
+                [denc endEncoding];
+                [pyr0 addObject:d0];
+                [pyr1 addObject:d1];
+            }
+
+            flow01 = [self computeSingleDirFlowLocked:cmd pyrSrc:pyr0 pyrDst:pyr1 accuracy:accuracy];
+            if (accuracy != AMOpticalFlowAccuracyLow) {
+                flow10 = [self computeSingleDirFlowLocked:cmd pyrSrc:pyr1 pyrDst:pyr0 accuracy:accuracy];
+            }
+
+            if (flow01) {
+                AMOFFlowCacheItem *entry = [[AMOFFlowCacheItem alloc] init];
+                entry.key = cacheKey;
+                entry.flow01 = flow01;
+                entry.flow10 = flow10;
+                entry.flowWidth = flowW;
+                entry.flowHeight = flowH;
+                if (_flowCache.count >= 4) {
+                    [_flowCache removeObjectAtIndex:0];
+                }
+                [_flowCache addObject:entry];
+            }
+        }
+    }
+
+    BOOL ok = NO;
+    if (flow01 && flowW > 0 && flowH > 0) {
+        AMOFInterpParamsCPU ip;
+        ip.width = (uint32_t)w;
+        ip.height = (uint32_t)h;
+        ip.alpha = alpha;
+        ip.flowScaleX = (float)w / (float)flowW;
+        ip.flowScaleY = (float)h / (float)flowH;
+        ip.fbThreshold = (accuracy == AMOpticalFlowAccuracyHigh) ? 1.5f : 2.5f;
+        ip.photoWeight = (accuracy == AMOpticalFlowAccuracyHigh) ? 2.2f : 1.5f;
+
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (accuracy == AMOpticalFlowAccuracyLow || !flow10) {
+            [enc setTexture:tex0 atIndex:0];
+            [enc setTexture:tex1 atIndex:1];
+            [enc setTexture:flow01 atIndex:2];
+            [enc setTexture:texOut atIndex:3];
+            [enc setBytes:&ip length:sizeof(ip) atIndex:0];
+            [self dispatch2D:enc pso:_psoInterpLow width:w height:h];
+        } else {
+            [enc setTexture:tex0 atIndex:0];
+            [enc setTexture:tex1 atIndex:1];
+            [enc setTexture:flow01 atIndex:2];
+            [enc setTexture:flow10 atIndex:3];
+            [enc setTexture:texOut atIndex:4];
+            [enc setBytes:&ip length:sizeof(ip) atIndex:0];
+            [self dispatch2D:enc pso:_psoInterpBidir width:w height:h];
+        }
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        ok = (cmd.status == MTLCommandBufferStatusCompleted);
+    }
+
+    CFRelease(cvTex0);
+    CFRelease(cvTex1);
+    CFRelease(cvTexOut);
+    CVPixelBufferRelease(pb0);
+    CVPixelBufferRelease(pb1);
+    CVMetalTextureCacheFlush(_texCache, 0);
+    os_unfair_lock_unlock(&_lock);
+
+    if (!ok) {
+        CVPixelBufferRelease(outPB);
+        return NULL;
+    }
+    return outPB;
+}
+
+@end
+
+// --- AVAsynchronousVideoCompositionRequest sourceFrameByTrackID: Hook ---
+
+static IMP gOrigAVCompReqSourceFrameByTrackID = NULL;
+
+static CVPixelBufferRef AMHook_avCompReqSourceFrameByTrackID(id self, SEL _cmd, CMPersistentTrackID trackID) {
+    CVPixelBufferRef origFrame = NULL;
+    if (gOrigAVCompReqSourceFrameByTrackID) {
+        origFrame = ((CVPixelBufferRef (*)(id, SEL, CMPersistentTrackID))gOrigAVCompReqSourceFrameByTrackID)(self, _cmd, trackID);
+    }
+    if (!origFrame) return NULL;
+    if (![[AMOpticalFlowStore shared] hasAnyEnabled]) return origFrame;
+
+    @try {
+        AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)self;
+        CMTime compTime = req.compositionTime;
+        if (!CMTIME_IS_NUMERIC(compTime)) return origFrame;
+
+        double compSec = CMTimeGetSeconds(compTime);
+        AMOpticalFlowTrackSeg *seg = AMOpticalFlowFindSeg(trackID, compSec);
+        if (!seg || !seg.assetURL || seg.compDurSec <= 0.001) return origFrame;
+
+        AMOpticalFlowAccuracy acc = AMOpticalFlowAccuracyMedium;
+        int64_t compMs = (int64_t)llround(compSec * 1000.0);
+        if (![[AMOpticalFlowStore shared] resolveForAssetKey:seg.assetKey compTimeMs:compMs outAccuracy:&acc]) {
+            return origFrame;
+        }
+
+        double speed = seg.srcDurSec / seg.compDurSec;
+        if (!isfinite(speed) || speed <= 0.001 || speed > 32.0) return origFrame;
+
+        double targetSrcSec = seg.srcStartSec + (compSec - seg.compStartSec) * speed;
+        CVPixelBufferRef synth = [[AMOpticalFlowMetalEngine shared] synthesizeFrameForAssetURL:seg.assetURL
+                                                                                      assetKey:seg.assetKey
+                                                                                  targetSrcSec:targetSrcSec
+                                                                                    nominalFPS:seg.nominalFPS
+                                                                                      accuracy:acc];
+        if (!synth) return origFrame;
+
+        // Bind synthesized CVPixelBuffer lifetime to the request so it returns to pool when request finishes
+        NSMutableArray *retained = objc_getAssociatedObject(req, kAMOpticalFlowReqRetainKey);
+        if (!retained) {
+            retained = [NSMutableArray arrayWithCapacity:2];
+            objc_setAssociatedObject(req, kAMOpticalFlowReqRetainKey, retained, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [retained addObject:CFBridgingRelease(synth)];
+        return synth;
+    } @catch (__unused NSException *ex) {
+        return origFrame;
+    }
+}
+
+// --- Selected Layer Inspection (Video or Group Only) ---
+
+typedef struct {
+    BOOL eligible;
+    BOOL isVideo;
+    BOOL isGroup;
+    uint64_t elementId;
+    int64_t startTimeMs;
+    int64_t endTimeMs;
+    __unsafe_unretained NSString *assetKey;
+} AMOpticalFlowSelectedLayerInfo;
+
+static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
+                                           AMOpticalFlowSelectedLayerInfo *outInfo,
+                                           NSString **outAssetKey)
+{
+    if (!outInfo) return NO;
+    memset(outInfo, 0, sizeof(*outInfo));
+    if (outAssetKey) *outAssetKey = @"";
+    if (!speedVC) return NO;
+
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(speedVC, slide);
+    if (!holder) return NO;
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    BOOL gotSel = AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    if (!gotSel || selCount != 1 || !selIds || selIds[0] == 0) {
+        if (selIds) free(selIds);
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+    uint64_t targetId = selIds[0];
+    free(selIds);
+
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef unsigned (*GetEnumTagSPFn)(const void *, unsigned, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    void *urlMeta = ((MetaFn)(0x1025b2098ULL + slide))(0);
+    if (!sceneMeta || !elMeta || !urlMeta) {
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) {
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    // Call holder.currentScene (0x10039109c) read-only
+    struct { uint64_t outBuf, holderPtr, fn; } csArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&csArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
+    int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
+
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t elHdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        uint8_t *basePtr = (uint8_t *)arrStorage + elHdrOff;
+        for (int64_t i = 0; i < count; ++i) {
+            uint8_t *elPtr = basePtr + (size_t)i * elStride;
+            uint64_t eid = *(uint64_t *)(elPtr + idOff);
+            if (eid != targetId) continue;
+
+            uint8_t elType = *(uint8_t *)(elPtr + typeOff);
+            outInfo->elementId = eid;
+            outInfo->startTimeMs = *(int64_t *)(elPtr + startOff);
+            outInfo->endTimeMs = *(int64_t *)(elPtr + endOff);
+
+            if (elType == 2) {
+                // SceneElementType.scene == Group
+                outInfo->isGroup = YES;
+                outInfo->eligible = YES;
+            } else if (elType == 0) {
+                // SceneElementType.shape with fillVideo != nil == Video layer
+                void *urlVWT = *(void **)((uint8_t *)urlMeta - 8);
+                GetEnumTagSPFn getTag = *(GetEnumTagSPFn *)((uint8_t *)urlVWT + 0x30);
+                if (getTag && getTag(elPtr + fillVideoOff, 1, urlMeta) == 0) {
+                    void *bridged = NULL;
+                    struct { uint64_t urlPtr, fn; } brArgs = {
+                        (uint64_t)(elPtr + fillVideoOff), (uint64_t)(0x1025b1f60ULL + slide)
+                    };
+                    __asm__ volatile(
+                        "mov x9, %1\n"
+                        "ldr x20, [x9, #0]\n"
+                        "ldr x16, [x9, #8]\n"
+                        "blr x16\n"
+                        "mov %0, x0\n"
+                        : "=r"(bridged)
+                        : "r"(&brArgs)
+                        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                          "x16", "x17", "x20", "x30", "memory"
+                    );
+                    if (bridged) {
+                        NSURL *u = CFBridgingRelease(bridged);
+                        NSURL *resolved = AMResolveExistingAudioURL(u);
+                        NSString *key = resolved.lastPathComponent ?: u.lastPathComponent ?: @"";
+                        if (outAssetKey) *outAssetKey = key;
+                        outInfo->isVideo = YES;
+                        outInfo->eligible = YES;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, (void *)(0x1003c6b10ULL + slide));
+    free(sceneBuf);
+    return outInfo->eligible;
+}
+
+// --- Native SpeedControl GUI Card (Injected into EditSpeedVC) ---
+
+@interface AMOpticalFlowPanelView : UIView
+@property (nonatomic, assign) uint64_t elementId;
+@property (nonatomic, assign) BOOL isGroup;
+@property (nonatomic, copy) NSString *assetKey;
+@property (nonatomic, assign) int64_t startTimeMs;
+@property (nonatomic, assign) int64_t endTimeMs;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *badgeLabel;
+@property (nonatomic, strong) UISwitch *toggleSwitch;
+@property (nonatomic, strong) UISegmentedControl *accuracySegment;
+@property (nonatomic, strong) UILabel *descLabel;
+- (void)refreshForSpeedVC:(UIViewController *)speedVC;
+@end
+
+@implementation AMOpticalFlowPanelView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        self.backgroundColor = AMSurfaceColor();
+        self.layer.cornerRadius = 10.0;
+        self.layer.borderWidth = 0.75;
+        self.layer.borderColor = AMBorderColor().CGColor;
+
+        UIStackView *vStack = [[UIStackView alloc] init];
+        vStack.translatesAutoresizingMaskIntoConstraints = NO;
+        vStack.axis = UILayoutConstraintAxisVertical;
+        vStack.spacing = 8.0;
+        [self addSubview:vStack];
+
+        UIStackView *topRow = [[UIStackView alloc] init];
+        topRow.axis = UILayoutConstraintAxisHorizontal;
+        topRow.alignment = UIStackViewAlignmentCenter;
+        topRow.spacing = 6.0;
+
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.text = @"Optical Flow";
+        _titleLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
+        _titleLabel.textColor = [UIColor whiteColor];
+        [_titleLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+        _badgeLabel = [[UILabel alloc] init];
+        _badgeLabel.text = @" VIDEO ";
+        _badgeLabel.font = AMThemeFont(9.5, UIFontWeightBold);
+        _badgeLabel.textColor = AMAccentGreenColor();
+        _badgeLabel.backgroundColor = AMInputSurfaceColor();
+        _badgeLabel.layer.cornerRadius = 4.0;
+        _badgeLabel.layer.masksToBounds = YES;
+        [_badgeLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+        UIView *spacer = [[UIView alloc] init];
+        [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+        _toggleSwitch = [[UISwitch alloc] init];
+        _toggleSwitch.onTintColor = AMAccentGreenColor();
+        _toggleSwitch.transform = CGAffineTransformMakeScale(0.78, 0.78);
+        [_toggleSwitch addTarget:self action:@selector(onToggleChanged:) forControlEvents:UIControlEventValueChanged];
+
+        [topRow addArrangedSubview:_titleLabel];
+        [topRow addArrangedSubview:_badgeLabel];
+        [topRow addArrangedSubview:spacer];
+        [topRow addArrangedSubview:_toggleSwitch];
+
+        _accuracySegment = [[UISegmentedControl alloc] initWithItems:@[@"Low", @"Medium", @"High"]];
+        _accuracySegment.selectedSegmentIndex = AMOpticalFlowAccuracyMedium;
+        _accuracySegment.backgroundColor = AMInputSurfaceColor();
+        if (@available(iOS 13.0, *)) {
+            _accuracySegment.selectedSegmentTintColor = AMAccentGreenColor();
+        }
+        [_accuracySegment setTitleTextAttributes:@{
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.78 alpha:1.0],
+            NSFontAttributeName: AMThemeFont(11.5, UIFontWeightMedium)
+        } forState:UIControlStateNormal];
+        [_accuracySegment setTitleTextAttributes:@{
+            NSForegroundColorAttributeName: [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0],
+            NSFontAttributeName: AMThemeFont(11.5, UIFontWeightBold)
+        } forState:UIControlStateSelected];
+        [_accuracySegment addTarget:self action:@selector(onAccuracyChanged:) forControlEvents:UIControlEventValueChanged];
+
+        _descLabel = [[UILabel alloc] init];
+        _descLabel.font = AMThemeFont(10.5, UIFontWeightRegular);
+        _descLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+        _descLabel.text = @"Smoothness: Medium (Bidirectional Metal)";
+
+        [vStack addArrangedSubview:topRow];
+        [vStack addArrangedSubview:_accuracySegment];
+        [vStack addArrangedSubview:_descLabel];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [vStack.topAnchor constraintEqualToAnchor:self.topAnchor constant:8.0],
+            [vStack.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-8.0],
+            [vStack.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:10.0],
+            [vStack.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-10.0],
+            [_accuracySegment.heightAnchor constraintEqualToConstant:26.0]
+        ]];
+    }
+    return self;
+}
+
+- (void)updateControlsVisualState {
+    BOOL on = _toggleSwitch.isOn;
+    _accuracySegment.enabled = on;
+    _accuracySegment.alpha = on ? 1.0 : 0.42;
+    _descLabel.alpha = on ? 1.0 : 0.48;
+    if (!on) {
+        _descLabel.text = @"Off — using original video frames";
+        return;
+    }
+    switch ((AMOpticalFlowAccuracy)_accuracySegment.selectedSegmentIndex) {
+        case AMOpticalFlowAccuracyLow:
+            _descLabel.text = @"Low — Fast light smoothing";
+            break;
+        case AMOpticalFlowAccuracyHigh:
+            _descLabel.text = @"High — Ultra-smooth bidirectional Metal";
+            break;
+        default:
+            _descLabel.text = @"Medium — Balanced smooth optical flow";
+            break;
+    }
+}
+
+- (void)commitState {
+    if (_elementId == 0) return;
+    AMOpticalFlowAccuracy acc = (AMOpticalFlowAccuracy)_accuracySegment.selectedSegmentIndex;
+    [[AMOpticalFlowStore shared] setEnabled:_toggleSwitch.isOn
+                                   accuracy:acc
+                               forElementId:_elementId
+                                    isGroup:_isGroup
+                                   assetKey:_assetKey ?: @""
+                                startTimeMs:_startTimeMs
+                                  endTimeMs:_endTimeMs];
+    [[AMOpticalFlowMetalEngine shared] invalidateCaches];
+    [self updateControlsVisualState];
+}
+
+- (void)onToggleChanged:(UISwitch *)sender {
+    (void)sender;
+    [self commitState];
+}
+
+- (void)onAccuracyChanged:(UISegmentedControl *)sender {
+    (void)sender;
+    [self commitState];
+}
+
+- (void)refreshForSpeedVC:(UIViewController *)speedVC {
+    // Respect native speedControlCover (hidden when speed control unavailable)
+    BOOL coverVisible = NO;
+    @try {
+        if ([speedVC respondsToSelector:@selector(speedControlCover)]) {
+            UIView *cover = [speedVC valueForKey:@"speedControlCover"];
+            if ([cover isKindOfClass:[UIView class]] && !cover.hidden && cover.alpha > 0.05) {
+                coverVisible = YES;
+            }
+        }
+    } @catch (__unused NSException *ex) {}
+
+    AMOpticalFlowSelectedLayerInfo info;
+    NSString *assetKey = @"";
+    BOOL eligible = !coverVisible && AMOpticalFlowReadSelectedLayer(speedVC, &info, &assetKey);
+
+    if (!eligible) {
+        self.hidden = YES;
+        self.elementId = 0;
+        return;
+    }
+
+    self.hidden = NO;
+    self.elementId = info.elementId;
+    self.isGroup = info.isGroup;
+    self.assetKey = assetKey ?: @"";
+    self.startTimeMs = info.startTimeMs;
+    self.endTimeMs = info.endTimeMs;
+    _badgeLabel.text = info.isGroup ? @" GROUP " : @" VIDEO ";
+
+    AMOpticalFlowLayerEntry *saved = [[AMOpticalFlowStore shared] entryForElementId:info.elementId];
+    if (saved) {
+        _toggleSwitch.on = saved.enabled;
+        _accuracySegment.selectedSegmentIndex = (NSInteger)saved.accuracy;
+        // Keep metadata fresh (in case clip was trimmed/moved)
+        [[AMOpticalFlowStore shared] setEnabled:saved.enabled
+                                       accuracy:saved.accuracy
+                                   forElementId:info.elementId
+                                        isGroup:info.isGroup
+                                       assetKey:assetKey ?: saved.assetKey ?: @""
+                                    startTimeMs:info.startTimeMs
+                                      endTimeMs:info.endTimeMs];
+    } else {
+        _toggleSwitch.on = NO;
+        _accuracySegment.selectedSegmentIndex = AMOpticalFlowAccuracyMedium;
+    }
+    [self updateControlsVisualState];
+}
+
+@end
+
+static void AMAttachOpticalFlowToEditSpeedVC(UIViewController *vc) {
+    if (!vc || !vc.view) return;
+    AMOpticalFlowPanelView *panel = objc_getAssociatedObject(vc, kAMOpticalFlowPanelAssocKey);
+    if (!panel) {
+        panel = [[AMOpticalFlowPanelView alloc] initWithFrame:CGRectZero];
+        objc_setAssociatedObject(vc, kAMOpticalFlowPanelAssocKey, panel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        UIStackView *stack = nil;
+        @try {
+            if ([vc respondsToSelector:@selector(containerStackView)]) {
+                id obj = [vc valueForKey:@"containerStackView"];
+                if ([obj isKindOfClass:[UIStackView class]]) {
+                    stack = (UIStackView *)obj;
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+
+        if (stack) {
+            [stack addArrangedSubview:panel];
+            [panel.widthAnchor constraintEqualToAnchor:stack.widthAnchor multiplier:0.96].active = YES;
+        } else {
+            [vc.view addSubview:panel];
+            [NSLayoutConstraint activateConstraints:@[
+                [panel.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:12.0],
+                [panel.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-12.0],
+                [panel.bottomAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.bottomAnchor constant:-8.0]
+            ]];
+        }
+    }
+    [panel refreshForSpeedVC:vc];
+}
+
+static IMP gOrigEditSpeedVCViewDidLoad = NULL;
+static IMP gOrigEditSpeedVCViewWillAppear = NULL;
+
+static void AMHook_editSpeedVCViewDidLoad(id self, SEL _cmd) {
+    if (gOrigEditSpeedVCViewDidLoad) {
+        ((void (*)(id, SEL))gOrigEditSpeedVCViewDidLoad)(self, _cmd);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        AMAttachOpticalFlowToEditSpeedVC((UIViewController *)self);
+    }
+}
+
+static void AMHook_editSpeedVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditSpeedVCViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditSpeedVCViewWillAppear)(self, _cmd, animated);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        AMAttachOpticalFlowToEditSpeedVC((UIViewController *)self);
+    }
+}
+
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
     @autoreleasepool {
@@ -25547,6 +27226,22 @@ static void AlightMotionModsInit(void) {
                     @"insertTimeRange:ofTrack:atTime:error:",
                     (IMP)AMHook_compTrackInsertTimeRange,
                     &gOrigCompTrackInsertTimeRange);
+    AMSwizzleMethod(@"AVMutableCompositionTrack",
+                    @"scaleTimeRange:toDuration:",
+                    (IMP)AMHook_compTrackScaleTimeRange,
+                    &gOrigCompTrackScaleTimeRange);
+    AMSwizzleMethod(@"AVAsynchronousVideoCompositionRequest",
+                    @"sourceFrameByTrackID:",
+                    (IMP)AMHook_avCompReqSourceFrameByTrackID,
+                    &gOrigAVCompReqSourceFrameByTrackID);
+    AMSwizzleMethod(@"_TtC12AlightMotion11EditSpeedVC",
+                    @"viewDidLoad",
+                    (IMP)AMHook_editSpeedVCViewDidLoad,
+                    &gOrigEditSpeedVCViewDidLoad);
+    AMSwizzleMethod(@"_TtC12AlightMotion11EditSpeedVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_editSpeedVCViewWillAppear,
+                    &gOrigEditSpeedVCViewWillAppear);
     AMSwizzleMethod(@"AVPlayerItem",
                     @"setAudioMix:",
                     (IMP)AMHook_playerItemSetAudioMix,
@@ -25791,7 +27486,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-3";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
