@@ -60,7 +60,7 @@ struct AC_ImageParams {
     AC_ImageInfo inputImg;
 };
 
-        const float PI = 3.14159;
+        constant float PI = 3.14159;
 
         
 fragment float4 fragment_main(VertexOut in [[stage_in]], constant AC_FragShaderInput &ac [[buffer(0)]], constant AC_ShaderParams &p [[buffer(1)]]
