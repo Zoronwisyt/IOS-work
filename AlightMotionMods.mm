@@ -10547,11 +10547,30 @@ static void AMOpticalFlowRecordVideoTrackInsert(AVMutableCompositionTrack *compT
                                                 CMTimeRange srcRange,
                                                 AVAssetTrack *srcTrack,
                                                 CMTime atTime);
+static BOOL AMTimeRemapTryInsertAudioTrack(AVMutableCompositionTrack *compTrack,
+                                           CMTimeRange srcRange,
+                                           AVAssetTrack *srcTrack,
+                                           CMTime atTime,
+                                           NSError **outError);
 
 static BOOL AMHook_compTrackInsertTimeRange(
     id self, SEL _cmd, CMTimeRange timeRange, AVAssetTrack *track, CMTime startTime, NSError **outError)
 {
     uintptr_t retAddr = (uintptr_t)__builtin_return_address(0);
+
+    static uintptr_t kAudioInsertRet = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kAudioInsertRet = 0x100224008ULL + (uintptr_t)AMMainBinarySlide();
+    });
+
+    if (retAddr == kAudioInsertRet && track &&
+        [self isKindOfClass:[AVMutableCompositionTrack class]] &&
+        AMTimeRemapTryInsertAudioTrack((AVMutableCompositionTrack *)self, timeRange, track, startTime, outError)) {
+        gPendingAudioSpeed = 1.0f;
+        return YES;
+    }
+
     BOOL ok = ((BOOL (*)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **))gOrigCompTrackInsertTimeRange)(
         self, _cmd, timeRange, track, startTime, outError);
 
@@ -10559,12 +10578,6 @@ static BOOL AMHook_compTrackInsertTimeRange(
         [self isKindOfClass:[AVMutableCompositionTrack class]]) {
         AMOpticalFlowRecordVideoTrackInsert((AVMutableCompositionTrack *)self, timeRange, track, startTime);
     }
-
-    static uintptr_t kAudioInsertRet = 0;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        kAudioInsertRet = 0x100224008ULL + (uintptr_t)AMMainBinarySlide();
-    });
 
     if (retAddr == kAudioInsertRet) {
         float spd = gPendingAudioSpeed;
@@ -26134,6 +26147,8 @@ typedef struct {
                          outFrame1:(CVPixelBufferRef *)outF1
                           outAlpha:(float *)outAlpha
                         outIdx0:(int64_t *)outIdx0;
+- (CVPixelBufferRef)copyNearestFrameAtTime:(double)targetSec
+                                       fps:(double)fps;
 @end
 
 @implementation AMOpticalFlowAssetDecoder
@@ -26211,7 +26226,7 @@ typedef struct {
         CVPixelBufferRetain(pb);
         _ring.push_back({ptsSec, pb});
         _lastReadPts = ptsSec;
-        if (_ring.size() > 8) {
+        if (_ring.size() > 24) {
             if (_ring[0].pixelBuffer) CVPixelBufferRelease(_ring[0].pixelBuffer);
             _ring.erase(_ring.begin());
         }
@@ -26272,6 +26287,49 @@ typedef struct {
     return NO;
 }
 
+- (CVPixelBufferRef)copyNearestFrameAtTime:(double)targetSec
+                                       fps:(double)fps
+{
+    (void)fps;
+    double clampedTarget = fmax(0.0, targetSec);
+
+    BOOL needSeek = (!_reader || _ring.empty());
+    double seekStart = clampedTarget;
+    if (!needSeek) {
+        double ringMin = _ring.front().ptsSec;
+        double ringMax = _ring.back().ptsSec;
+        if (clampedTarget < ringMin - 0.002) {
+            // Reverse playback or backward scrub: seek back 0.40s so upcoming reversed frames hit ring cache
+            needSeek = YES;
+            seekStart = fmax(0.0, clampedTarget - 0.40);
+        } else if (clampedTarget > ringMax + 1.5) {
+            needSeek = YES;
+            seekStart = clampedTarget;
+        }
+    }
+    if (needSeek) {
+        if (![self startReaderAtSec:seekStart]) return NULL;
+    }
+
+    int guard = 0;
+    while ((_ring.empty() || _ring.back().ptsSec < clampedTarget) && guard < 120) {
+        if (![self advanceOneFrame]) break;
+        guard++;
+    }
+    if (_ring.empty()) return NULL;
+
+    size_t bestIdx = 0;
+    double bestDist = fabs(_ring[0].ptsSec - clampedTarget);
+    for (size_t i = 1; i < _ring.size(); ++i) {
+        double d = fabs(_ring[i].ptsSec - clampedTarget);
+        if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+        }
+    }
+    return _ring[bestIdx].pixelBuffer ? CVPixelBufferRetain(_ring[bestIdx].pixelBuffer) : NULL;
+}
+
 @end
 
 // --- Metal Optical Flow Compute Engine ---
@@ -26313,6 +26371,10 @@ typedef struct {
                                   targetSrcSec:(double)targetSrcSec
                                     nominalFPS:(double)nominalFPS
                                       accuracy:(AMOpticalFlowAccuracy)accuracy;
+- (CVPixelBufferRef)copyRemappedFrameForAssetURL:(NSURL *)url
+                                        assetKey:(NSString *)assetKey
+                                    targetSrcSec:(double)targetSrcSec
+                                      nominalFPS:(double)nominalFPS;
 @end
 
 @implementation AMOpticalFlowMetalEngine
@@ -26730,7 +26792,38 @@ typedef struct {
     return outPB;
 }
 
+- (CVPixelBufferRef)copyRemappedFrameForAssetURL:(NSURL *)url
+                                        assetKey:(NSString *)assetKey
+                                    targetSrcSec:(double)targetSrcSec
+                                      nominalFPS:(double)nominalFPS
+{
+    if (!url || !assetKey.length) return NULL;
+    os_unfair_lock_lock(&_lock);
+    AMOpticalFlowAssetDecoder *decoder = _decoders[assetKey];
+    if (!decoder) {
+        if (_decoders.count >= 6) {
+            [_decoders removeAllObjects];
+        }
+        decoder = [[AMOpticalFlowAssetDecoder alloc] initWithURL:url];
+        _decoders[assetKey] = decoder;
+    }
+    CVPixelBufferRef pb = [decoder copyNearestFrameAtTime:targetSrcSec fps:nominalFPS];
+    os_unfair_lock_unlock(&_lock);
+    return pb;
+}
+
 @end
+
+// Forward declarations for Module 21B (After Effects Time Remapping)
+static BOOL AMTimeRemapHasAnyEnabledFast(void);
+static BOOL AMTimeRemapResolveVideoSourceSec(NSString *assetKey,
+                                             int64_t compTimeMs,
+                                             double compSec,
+                                             double segCompStartSec,
+                                             double segCompDurSec,
+                                             double segSrcStartSec,
+                                             double segSrcDurSec,
+                                             double *outTargetSrcSec);
 
 // --- AVAsynchronousVideoCompositionRequest sourceFrameByTrackID: Hook ---
 
@@ -26742,7 +26835,9 @@ static CVPixelBufferRef AMHook_avCompReqSourceFrameByTrackID(id self, SEL _cmd, 
         origFrame = ((CVPixelBufferRef (*)(id, SEL, CMPersistentTrackID))gOrigAVCompReqSourceFrameByTrackID)(self, _cmd, trackID);
     }
     if (!origFrame) return NULL;
-    if (![[AMOpticalFlowStore shared] hasAnyEnabled]) return origFrame;
+    BOOL ofEnabled = [[AMOpticalFlowStore shared] hasAnyEnabled];
+    BOOL trEnabled = AMTimeRemapHasAnyEnabledFast();
+    if (!ofEnabled && !trEnabled) return origFrame;
 
     @try {
         AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)self;
@@ -26753,21 +26848,47 @@ static CVPixelBufferRef AMHook_avCompReqSourceFrameByTrackID(id self, SEL _cmd, 
         AMOpticalFlowTrackSeg *seg = AMOpticalFlowFindSeg(trackID, compSec);
         if (!seg || !seg.assetURL || seg.compDurSec <= 0.001) return origFrame;
 
-        AMOpticalFlowAccuracy acc = AMOpticalFlowAccuracyMedium;
         int64_t compMs = (int64_t)llround(compSec * 1000.0);
-        if (![[AMOpticalFlowStore shared] resolveForAssetKey:seg.assetKey compTimeMs:compMs outAccuracy:&acc]) {
-            return origFrame;
+        double remappedSrcSec = 0.0;
+        BOOL hasTimeRemap = trEnabled && AMTimeRemapResolveVideoSourceSec(seg.assetKey,
+                                                                          compMs,
+                                                                          compSec,
+                                                                          seg.compStartSec,
+                                                                          seg.compDurSec,
+                                                                          seg.srcStartSec,
+                                                                          seg.srcDurSec,
+                                                                          &remappedSrcSec);
+
+        AMOpticalFlowAccuracy acc = AMOpticalFlowAccuracyMedium;
+        BOOL hasFlow = ofEnabled && [[AMOpticalFlowStore shared] resolveForAssetKey:seg.assetKey
+                                                                         compTimeMs:compMs
+                                                                        outAccuracy:&acc];
+
+        if (!hasTimeRemap && !hasFlow) return origFrame;
+
+        double targetSrcSec = 0.0;
+        if (hasTimeRemap) {
+            targetSrcSec = remappedSrcSec;
+        } else {
+            double speed = seg.srcDurSec / seg.compDurSec;
+            if (!isfinite(speed) || speed <= 0.001 || speed > 32.0) return origFrame;
+            targetSrcSec = seg.srcStartSec + (compSec - seg.compStartSec) * speed;
         }
 
-        double speed = seg.srcDurSec / seg.compDurSec;
-        if (!isfinite(speed) || speed <= 0.001 || speed > 32.0) return origFrame;
-
-        double targetSrcSec = seg.srcStartSec + (compSec - seg.compStartSec) * speed;
-        CVPixelBufferRef synth = [[AMOpticalFlowMetalEngine shared] synthesizeFrameForAssetURL:seg.assetURL
-                                                                                      assetKey:seg.assetKey
-                                                                                  targetSrcSec:targetSrcSec
-                                                                                    nominalFPS:seg.nominalFPS
-                                                                                      accuracy:acc];
+        CVPixelBufferRef synth = NULL;
+        if (hasFlow) {
+            synth = [[AMOpticalFlowMetalEngine shared] synthesizeFrameForAssetURL:seg.assetURL
+                                                                         assetKey:seg.assetKey
+                                                                     targetSrcSec:targetSrcSec
+                                                                       nominalFPS:seg.nominalFPS
+                                                                         accuracy:acc];
+        }
+        if (!synth && hasTimeRemap) {
+            synth = [[AMOpticalFlowMetalEngine shared] copyRemappedFrameForAssetURL:seg.assetURL
+                                                                           assetKey:seg.assetKey
+                                                                       targetSrcSec:targetSrcSec
+                                                                         nominalFPS:seg.nominalFPS];
+        }
         if (!synth) return origFrame;
 
         // Bind synthesized CVPixelBuffer lifetime to the request so it returns to pool when request finishes
@@ -26792,6 +26913,9 @@ typedef struct {
     uint64_t elementId;
     int64_t startTimeMs;
     int64_t endTimeMs;
+    int64_t inTimeMs;
+    int64_t outTimeMs;
+    double srcDurSec;
     __unsafe_unretained NSString *assetKey;
 } AMOpticalFlowSelectedLayerInfo;
 
@@ -26868,6 +26992,8 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
     int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
     int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
     int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
+    int32_t inTimeOff = *(int32_t *)((uint8_t *)elMeta + 0x50);
+    int32_t outTimeOff = *(int32_t *)((uint8_t *)elMeta + 0x54);
 
     void *arrStorage = *(void **)(sceneBuf + elementsOff);
     if (arrStorage) {
@@ -26883,11 +27009,18 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
             outInfo->elementId = eid;
             outInfo->startTimeMs = *(int64_t *)(elPtr + startOff);
             outInfo->endTimeMs = *(int64_t *)(elPtr + endOff);
+            outInfo->inTimeMs = *(int64_t *)(elPtr + inTimeOff);
+            outInfo->outTimeMs = *(int64_t *)(elPtr + outTimeOff);
+            double layerDurSec = fmax(0.05, (double)(outInfo->endTimeMs - outInfo->startTimeMs) / 1000.0);
+            outInfo->srcDurSec = layerDurSec;
 
             if (elType == 2) {
                 // SceneElementType.scene == Group
                 outInfo->isGroup = YES;
                 outInfo->eligible = YES;
+                if (outInfo->outTimeMs > outInfo->inTimeMs && (outInfo->outTimeMs - outInfo->inTimeMs) <= 3600000LL) {
+                    outInfo->srcDurSec = fmax(0.05, (double)(outInfo->outTimeMs - outInfo->inTimeMs) / 1000.0);
+                }
             } else if (elType == 0) {
                 // SceneElementType.shape with fillVideo != nil == Video layer
                 void *urlVWT = *(void **)((uint8_t *)urlMeta - 8);
@@ -26914,6 +27047,17 @@ static BOOL AMOpticalFlowReadSelectedLayer(id speedVC,
                         NSURL *resolved = AMResolveExistingAudioURL(u);
                         NSString *key = resolved.lastPathComponent ?: u.lastPathComponent ?: @"";
                         if (outAssetKey) *outAssetKey = key;
+                        NSURL *assetURL = resolved ?: u;
+                        if (assetURL) {
+                            AVURLAsset *av = [AVURLAsset URLAssetWithURL:assetURL options:nil];
+                            CMTime dur = av.duration;
+                            if (CMTIME_IS_NUMERIC(dur)) {
+                                double d = CMTimeGetSeconds(dur);
+                                if (isfinite(d) && d > 0.05 && d < 7200.0) {
+                                    outInfo->srcDurSec = d;
+                                }
+                            }
+                        }
                         outInfo->isVideo = YES;
                         outInfo->eligible = YES;
                     }
@@ -27125,8 +27269,1546 @@ static void AMAttachOpticalFlowToEditSpeedVC(UIViewController *vc) {
     [panel refreshForSpeedVC:vc];
 }
 
+// ============================================================================
+// MODULE 21B: After Effects Time Remapping (Video & Group Layers)
+// ============================================================================
+// - True AE Value Graph: X-axis = Comp Time (normalized layer time),
+//   Y-axis = Source Time (exact timestamp in video or grouped child scene).
+// - Decouples playback from layer bar length (fixed layer duration).
+// - Cubic Bezier handles per segment:
+//     * Steep upward slope   -> Fast playback
+//     * Gentle upward slope  -> Slow playback
+//     * Flat horizontal line -> Freeze frame
+//     * Downward slope       -> Reverse playback
+// - Video layers: AVAsynchronousVideoCompositionRequest sourceFrameByTrackID:
+//   (integrates with Optical Flow when both enabled; fast ring-cached decode
+//   otherwise) + piecewise varispeed audio sync in compTrackInsertTimeRange.
+// - Group layers: __TEXT cave at 0x102F18200 (hooked from 0x1004C0D7C) calls
+//   AMGroupTimeRemapOverride via RW __DATA slot 0x103538800 + slide.
+// - Native GUI embedded directly inside _TtC12AlightMotion11EditSpeedVC via
+//   a [Speed | Time Remap] switcher (zero overlap with Optical Flow controls).
+
+static NSString *const kAMTimeRemapDefaultsKey = @"AMModTimeRemapV1";
+static const void *kAMTimeRemapPanelAssocKey = &kAMTimeRemapPanelAssocKey;
+
+static volatile uint8_t gAMTimeRemapAnyEnabledFlag = 0;
+static volatile uint8_t gAMTimeRemapAnyGroupEnabledFlag = 0;
+static int32_t gAMTimeRemapSceneElIdOff = -1;
+
+@interface AMTimeRemapKeyframe : NSObject <NSCopying>
+@property (nonatomic, assign) double compNorm; // [0.0, 1.0] X-axis (comp time fraction on layer)
+@property (nonatomic, assign) double srcSec;   // [0.0, srcDurSec] Y-axis (source timestamp in seconds)
+@property (nonatomic, assign) double outX;     // Outgoing cubic Bezier handle 1 X in [0.0, 1.0]
+@property (nonatomic, assign) double outY;     // Outgoing cubic Bezier handle 1 Y in [-0.25, 1.25]
+@property (nonatomic, assign) double inX;      // Incoming cubic Bezier handle 2 X in [0.0, 1.0]
+@property (nonatomic, assign) double inY;      // Incoming cubic Bezier handle 2 Y in [-0.25, 1.25]
++ (instancetype)kfWithCompNorm:(double)cn srcSec:(double)ss;
++ (instancetype)kfWithCompNorm:(double)cn srcSec:(double)ss outX:(double)ox outY:(double)oy inX:(double)ix inY:(double)iy;
+- (NSDictionary *)toDict;
++ (instancetype)fromDict:(NSDictionary *)d;
+@end
+
+@implementation AMTimeRemapKeyframe
+
++ (instancetype)kfWithCompNorm:(double)cn srcSec:(double)ss {
+    return [self kfWithCompNorm:cn srcSec:ss outX:0.333333 outY:0.333333 inX:0.666667 inY:0.666667];
+}
+
++ (instancetype)kfWithCompNorm:(double)cn srcSec:(double)ss outX:(double)ox outY:(double)oy inX:(double)ix inY:(double)iy {
+    AMTimeRemapKeyframe *kf = [[AMTimeRemapKeyframe alloc] init];
+    kf.compNorm = fmin(fmax(cn, 0.0), 1.0);
+    kf.srcSec = fmax(0.0, ss);
+    kf.outX = fmin(fmax(ox, 0.0), 1.0);
+    kf.outY = fmin(fmax(oy, -0.25), 1.25);
+    kf.inX = fmin(fmax(ix, 0.0), 1.0);
+    kf.inY = fmin(fmax(iy, -0.25), 1.25);
+    return kf;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    return [AMTimeRemapKeyframe kfWithCompNorm:_compNorm srcSec:_srcSec outX:_outX outY:_outY inX:_inX inY:_inY];
+}
+
+- (NSDictionary *)toDict {
+    return @{
+        @"t": @(_compNorm),
+        @"v": @(_srcSec),
+        @"ox": @(_outX),
+        @"oy": @(_outY),
+        @"ix": @(_inX),
+        @"iy": @(_inY)
+    };
+}
+
++ (instancetype)fromDict:(NSDictionary *)d {
+    if (![d isKindOfClass:[NSDictionary class]]) return nil;
+    double cn = [d[@"t"] doubleValue];
+    double ss = [d[@"v"] doubleValue];
+    double ox = d[@"ox"] ? [d[@"ox"] doubleValue] : 0.333333;
+    double oy = d[@"oy"] ? [d[@"oy"] doubleValue] : 0.333333;
+    double ix = d[@"ix"] ? [d[@"ix"] doubleValue] : 0.666667;
+    double iy = d[@"iy"] ? [d[@"iy"] doubleValue] : 0.666667;
+    return [self kfWithCompNorm:cn srcSec:ss outX:ox outY:oy inX:ix inY:iy];
+}
+
+@end
+
+@interface AMTimeRemapEntry : NSObject <NSCopying>
+@property (nonatomic, assign) uint64_t elementId;
+@property (nonatomic, assign) BOOL enabled;
+@property (nonatomic, assign) BOOL isGroup;
+@property (nonatomic, copy) NSString *assetKey;
+@property (nonatomic, assign) int64_t startTimeMs;
+@property (nonatomic, assign) int64_t endTimeMs;
+@property (nonatomic, assign) double srcDurSec;
+@property (nonatomic, strong) NSMutableArray<AMTimeRemapKeyframe *> *keyframes;
++ (instancetype)defaultEntryForElementId:(uint64_t)eid
+                                 isGroup:(BOOL)isGroup
+                                assetKey:(NSString *)assetKey
+                             startTimeMs:(int64_t)startMs
+                               endTimeMs:(int64_t)endMs
+                               srcDurSec:(double)srcDur;
+- (void)sortAndNormalizeKeyframes;
+@end
+
+@implementation AMTimeRemapEntry
+
++ (instancetype)defaultEntryForElementId:(uint64_t)eid
+                                 isGroup:(BOOL)isGroup
+                                assetKey:(NSString *)assetKey
+                             startTimeMs:(int64_t)startMs
+                               endTimeMs:(int64_t)endMs
+                               srcDurSec:(double)srcDur
+{
+    AMTimeRemapEntry *e = [[AMTimeRemapEntry alloc] init];
+    e.elementId = eid;
+    e.enabled = NO;
+    e.isGroup = isGroup;
+    e.assetKey = assetKey ?: @"";
+    e.startTimeMs = startMs;
+    e.endTimeMs = endMs;
+    double layerDur = fmax(0.05, (double)(endMs - startMs) / 1000.0);
+    e.srcDurSec = (isfinite(srcDur) && srcDur > 0.05) ? srcDur : layerDur;
+    double endSrc = fmin(layerDur, e.srcDurSec);
+    e.keyframes = [NSMutableArray arrayWithObjects:
+        [AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:0.0],
+        [AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:endSrc],
+        nil];
+    return e;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    AMTimeRemapEntry *c = [[AMTimeRemapEntry alloc] init];
+    c.elementId = _elementId;
+    c.enabled = _enabled;
+    c.isGroup = _isGroup;
+    c.assetKey = [_assetKey copy] ?: @"";
+    c.startTimeMs = _startTimeMs;
+    c.endTimeMs = _endTimeMs;
+    c.srcDurSec = _srcDurSec;
+    c.keyframes = [NSMutableArray arrayWithCapacity:_keyframes.count];
+    for (AMTimeRemapKeyframe *kf in _keyframes) {
+        [c.keyframes addObject:[kf copy]];
+    }
+    return c;
+}
+
+- (void)sortAndNormalizeKeyframes {
+    if (!_keyframes) _keyframes = [NSMutableArray array];
+    if (_keyframes.count < 2) {
+        double dur = fmax(0.05, _srcDurSec);
+        [_keyframes removeAllObjects];
+        [_keyframes addObject:[AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:0.0]];
+        [_keyframes addObject:[AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:dur]];
+        return;
+    }
+    [_keyframes sortUsingComparator:^NSComparisonResult(AMTimeRemapKeyframe *a, AMTimeRemapKeyframe *b) {
+        if (a.compNorm < b.compNorm) return NSOrderedAscending;
+        if (a.compNorm > b.compNorm) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (AMTimeRemapKeyframe *kf in _keyframes) {
+        kf.compNorm = fmin(fmax(kf.compNorm, 0.0), 1.0);
+        kf.srcSec = fmin(fmax(kf.srcSec, 0.0), fmax(0.05, _srcDurSec));
+        kf.outX = fmin(fmax(kf.outX, 0.0), 1.0);
+        kf.outY = fmin(fmax(kf.outY, -0.25), 1.25);
+        kf.inX = fmin(fmax(kf.inX, 0.0), 1.0);
+        kf.inY = fmin(fmax(kf.inY, -0.25), 1.25);
+    }
+}
+
+@end
+
+// --- Cubic Bezier Value Graph Math (Exact AE Value Graph Semantics) ---
+
+static inline double AMTimeRemapCubicEval(double s, double p1, double p2) {
+    double inv = 1.0 - s;
+    return 3.0 * inv * inv * s * p1 + 3.0 * inv * s * s * p2 + s * s * s;
+}
+
+static inline double AMTimeRemapCubicDeriv(double s, double p1, double p2) {
+    double inv = 1.0 - s;
+    return 3.0 * inv * inv * p1 + 6.0 * inv * s * (p2 - p1) + 3.0 * s * s * (1.0 - p2);
+}
+
+static double AMTimeRemapSolveBezierS(double u, double p1x, double p2x) {
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    double x1 = fmin(fmax(p1x, 0.0), 1.0);
+    double x2 = fmin(fmax(p2x, 0.0), 1.0);
+    double s = u;
+    for (int i = 0; i < 6; ++i) {
+        double err = AMTimeRemapCubicEval(s, x1, x2) - u;
+        if (fabs(err) < 1e-7) return s;
+        double d = AMTimeRemapCubicDeriv(s, x1, x2);
+        if (fabs(d) < 1e-6) break;
+        double next = s - err / d;
+        if (next < 0.0 || next > 1.0) break;
+        s = next;
+    }
+    double lo = 0.0, hi = 1.0;
+    s = u;
+    for (int i = 0; i < 16; ++i) {
+        double val = AMTimeRemapCubicEval(s, x1, x2);
+        if (fabs(val - u) < 1e-7) break;
+        if (val < u) lo = s; else hi = s;
+        s = 0.5 * (lo + hi);
+    }
+    return s;
+}
+
+static double AMTimeRemapEvalCurve(AMTimeRemapEntry *entry, double compNorm, double *outInstSpeed) {
+    if (outInstSpeed) *outInstSpeed = 1.0;
+    if (!entry || entry.keyframes.count == 0) return 0.0;
+
+    NSArray<AMTimeRemapKeyframe *> *kfs = entry.keyframes;
+    double srcMax = fmax(0.05, entry.srcDurSec);
+    double layerDur = fmax(0.05, (double)(entry.endTimeMs - entry.startTimeMs) / 1000.0);
+
+    if (kfs.count == 1) {
+        if (outInstSpeed) *outInstSpeed = 0.0;
+        return fmin(fmax(kfs[0].srcSec, 0.0), srcMax);
+    }
+
+    double cn = fmin(fmax(compNorm, 0.0), 1.0);
+    if (cn <= kfs.firstObject.compNorm) {
+        if (outInstSpeed) *outInstSpeed = 0.0;
+        return fmin(fmax(kfs.firstObject.srcSec, 0.0), srcMax);
+    }
+    if (cn >= kfs.lastObject.compNorm) {
+        if (outInstSpeed) *outInstSpeed = 0.0;
+        return fmin(fmax(kfs.lastObject.srcSec, 0.0), srcMax);
+    }
+
+    AMTimeRemapKeyframe *k0 = kfs[0];
+    AMTimeRemapKeyframe *k1 = kfs[1];
+    for (NSUInteger i = 0; i + 1 < kfs.count; ++i) {
+        if (cn >= kfs[i].compNorm && cn <= kfs[i + 1].compNorm) {
+            k0 = kfs[i];
+            k1 = kfs[i + 1];
+            break;
+        }
+    }
+
+    double dt = k1.compNorm - k0.compNorm;
+    if (dt < 1e-6) {
+        if (outInstSpeed) *outInstSpeed = 0.0;
+        return fmin(fmax(k1.srcSec, 0.0), srcMax);
+    }
+
+    double dv = k1.srcSec - k0.srcSec;
+    if (fabs(dv) < 1e-6) {
+        // Flat horizontal line -> exact freeze frame
+        if (outInstSpeed) *outInstSpeed = 0.0;
+        return fmin(fmax(k0.srcSec, 0.0), srcMax);
+    }
+
+    double u = (cn - k0.compNorm) / dt;
+    double s = AMTimeRemapSolveBezierS(u, k0.outX, k0.inX);
+    double e = AMTimeRemapCubicEval(s, k0.outY, k0.inY);
+    double val = k0.srcSec + dv * e;
+
+    if (outInstSpeed) {
+        double dxds = AMTimeRemapCubicDeriv(s, k0.outX, k0.inX);
+        double dyds = AMTimeRemapCubicDeriv(s, k0.outY, k0.inY);
+        double slopeNorm = (fabs(dxds) > 1e-4) ? (dyds / dxds) : (dyds >= 0.0 ? 20.0 : -20.0);
+        double speed = (dv / (dt * layerDur)) * slopeNorm;
+        *outInstSpeed = fmin(fmax(speed, -32.0), 32.0);
+    }
+    return fmin(fmax(val, 0.0), srcMax);
+}
+
+// --- Thread-Safe Persistent Store for Time Remap Curves ---
+
+@interface AMTimeRemapStore : NSObject {
+    os_unfair_lock _lock;
+    NSMutableDictionary<NSString *, AMTimeRemapEntry *> *_byElementId;
+}
++ (instancetype)shared;
+- (AMTimeRemapEntry *)entryForElementId:(uint64_t)elementId;
+- (void)saveEntry:(AMTimeRemapEntry *)entry;
+- (BOOL)hasAnyEnabled;
+- (AMTimeRemapEntry *)resolveVideoOrGroupForAssetKey:(NSString *)assetKey
+                                          compTimeMs:(int64_t)compTimeMs
+                                      outIsFromGroup:(BOOL *)outIsFromGroup;
+- (AMTimeRemapEntry *)resolveGroupForElementId:(uint64_t)elementId;
+@end
+
+@implementation AMTimeRemapStore
+
++ (instancetype)shared {
+    static AMTimeRemapStore *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[AMTimeRemapStore alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _byElementId = [NSMutableDictionary dictionary];
+        [self loadFromDefaultsLocked];
+        [self refreshAtomicFlagsLocked];
+    }
+    return self;
+}
+
+- (void)refreshAtomicFlagsLocked {
+    uint8_t any = 0;
+    uint8_t anyGroup = 0;
+    for (AMTimeRemapEntry *e in _byElementId.allValues) {
+        if (e.enabled && e.keyframes.count >= 2) {
+            any = 1;
+            if (e.isGroup) anyGroup = 1;
+        }
+    }
+    __atomic_store_n(&gAMTimeRemapAnyEnabledFlag, any, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAMTimeRemapAnyGroupEnabledFlag, anyGroup, __ATOMIC_RELEASE);
+}
+
+- (void)loadFromDefaultsLocked {
+    NSDictionary *raw = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kAMTimeRemapDefaultsKey];
+    if (![raw isKindOfClass:[NSDictionary class]]) return;
+    for (NSString *key in raw) {
+        NSDictionary *d = raw[key];
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        AMTimeRemapEntry *e = [[AMTimeRemapEntry alloc] init];
+        e.elementId = (uint64_t)strtoull(key.UTF8String ?: "0", NULL, 10);
+        e.enabled = [d[@"enabled"] boolValue];
+        e.isGroup = [d[@"isGroup"] boolValue];
+        e.assetKey = [d[@"assetKey"] isKindOfClass:[NSString class]] ? d[@"assetKey"] : @"";
+        e.startTimeMs = [d[@"startTimeMs"] longLongValue];
+        e.endTimeMs = [d[@"endTimeMs"] longLongValue];
+        e.srcDurSec = [d[@"srcDurSec"] doubleValue];
+        if (!isfinite(e.srcDurSec) || e.srcDurSec < 0.05) {
+            e.srcDurSec = fmax(0.05, (double)(e.endTimeMs - e.startTimeMs) / 1000.0);
+        }
+        e.keyframes = [NSMutableArray array];
+        NSArray *kfs = d[@"keyframes"];
+        if ([kfs isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *kd in kfs) {
+                AMTimeRemapKeyframe *kf = [AMTimeRemapKeyframe fromDict:kd];
+                if (kf) [e.keyframes addObject:kf];
+            }
+        }
+        [e sortAndNormalizeKeyframes];
+        if (e.elementId != 0) _byElementId[key] = e;
+    }
+}
+
+- (void)saveToDefaultsLocked {
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:_byElementId.count];
+    for (NSString *key in _byElementId) {
+        AMTimeRemapEntry *e = _byElementId[key];
+        NSMutableArray *kfs = [NSMutableArray arrayWithCapacity:e.keyframes.count];
+        for (AMTimeRemapKeyframe *kf in e.keyframes) {
+            [kfs addObject:[kf toDict]];
+        }
+        out[key] = @{
+            @"enabled": @(e.enabled),
+            @"isGroup": @(e.isGroup),
+            @"assetKey": e.assetKey ?: @"",
+            @"startTimeMs": @(e.startTimeMs),
+            @"endTimeMs": @(e.endTimeMs),
+            @"srcDurSec": @(e.srcDurSec),
+            @"keyframes": kfs
+        };
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:out forKey:kAMTimeRemapDefaultsKey];
+}
+
+- (AMTimeRemapEntry *)entryForElementId:(uint64_t)elementId {
+    if (elementId == 0) return nil;
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)elementId];
+    os_unfair_lock_lock(&_lock);
+    AMTimeRemapEntry *e = _byElementId[key];
+    AMTimeRemapEntry *copy = e ? [e copy] : nil;
+    os_unfair_lock_unlock(&_lock);
+    return copy;
+}
+
+- (void)saveEntry:(AMTimeRemapEntry *)entry {
+    if (!entry || entry.elementId == 0) return;
+    AMTimeRemapEntry *stored = [entry copy];
+    [stored sortAndNormalizeKeyframes];
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)stored.elementId];
+    os_unfair_lock_lock(&_lock);
+    _byElementId[key] = stored;
+    [self saveToDefaultsLocked];
+    [self refreshAtomicFlagsLocked];
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (BOOL)hasAnyEnabled {
+    return __atomic_load_n(&gAMTimeRemapAnyEnabledFlag, __ATOMIC_ACQUIRE) != 0;
+}
+
+- (AMTimeRemapEntry *)resolveVideoOrGroupForAssetKey:(NSString *)assetKey
+                                          compTimeMs:(int64_t)compTimeMs
+                                      outIsFromGroup:(BOOL *)outIsFromGroup
+{
+    if (outIsFromGroup) *outIsFromGroup = NO;
+    AMTimeRemapEntry *found = nil;
+    BOOL fromGroup = NO;
+    os_unfair_lock_lock(&_lock);
+    // 1. Direct video layer match (assetKey + time window)
+    if (assetKey.length > 0) {
+        for (AMTimeRemapEntry *e in _byElementId.allValues) {
+            if (!e.enabled || e.isGroup || e.keyframes.count < 2) continue;
+            if (e.assetKey.length > 0 && [e.assetKey isEqualToString:assetKey]) {
+                if (e.endTimeMs > e.startTimeMs) {
+                    if (compTimeMs >= e.startTimeMs - 50 && compTimeMs <= e.endTimeMs + 50) {
+                        found = [e copy];
+                        fromGroup = NO;
+                        break;
+                    }
+                } else {
+                    found = [e copy];
+                    fromGroup = NO;
+                    break;
+                }
+            }
+        }
+    }
+    // 2. Fallback: active Group layer covering compTimeMs (propagates Group Time Remap to nested videos)
+    if (!found) {
+        for (AMTimeRemapEntry *e in _byElementId.allValues) {
+            if (!e.enabled || !e.isGroup || e.keyframes.count < 2) continue;
+            if (e.endTimeMs > e.startTimeMs &&
+                compTimeMs >= e.startTimeMs - 50 && compTimeMs <= e.endTimeMs + 50) {
+                found = [e copy];
+                fromGroup = YES;
+                break;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (outIsFromGroup) *outIsFromGroup = fromGroup;
+    return found;
+}
+
+- (AMTimeRemapEntry *)resolveGroupForElementId:(uint64_t)elementId {
+    if (elementId == 0) return nil;
+    NSString *key = [NSString stringWithFormat:@"%llu", (unsigned long long)elementId];
+    os_unfair_lock_lock(&_lock);
+    AMTimeRemapEntry *e = _byElementId[key];
+    AMTimeRemapEntry *copy = (e && e.enabled && e.isGroup && e.keyframes.count >= 2) ? [e copy] : nil;
+    os_unfair_lock_unlock(&_lock);
+    return copy;
+}
+
+@end
+
+// --- Fast Helpers & Runtime Hooks (Video, Audio, Group) ---
+
+static BOOL AMTimeRemapHasAnyEnabledFast(void) {
+    return __atomic_load_n(&gAMTimeRemapAnyEnabledFlag, __ATOMIC_ACQUIRE) != 0;
+}
+
+static BOOL AMTimeRemapResolveVideoSourceSec(NSString *assetKey,
+                                             int64_t compTimeMs,
+                                             double compSec,
+                                             double segCompStartSec,
+                                             double segCompDurSec,
+                                             double segSrcStartSec,
+                                             double segSrcDurSec,
+                                             double *outTargetSrcSec)
+{
+    if (!outTargetSrcSec) return NO;
+    BOOL fromGroup = NO;
+    AMTimeRemapEntry *entry = [[AMTimeRemapStore shared] resolveVideoOrGroupForAssetKey:assetKey
+                                                                             compTimeMs:compTimeMs
+                                                                         outIsFromGroup:&fromGroup];
+    if (!entry) return NO;
+
+    double layerStartSec = (double)entry.startTimeMs / 1000.0;
+    double layerDurSec = (double)(entry.endTimeMs - entry.startTimeMs) / 1000.0;
+    if (layerDurSec <= 0.001) {
+        layerStartSec = segCompStartSec;
+        layerDurSec = fmax(0.05, segCompDurSec);
+    }
+
+    double compNorm = (compSec - layerStartSec) / layerDurSec;
+    compNorm = fmin(fmax(compNorm, 0.0), 1.0);
+    double remappedSec = AMTimeRemapEvalCurve(entry, compNorm, NULL);
+
+    if (fromGroup) {
+        // Map group's remapped child timestamp into the nested video's source time
+        double speed = (segCompDurSec > 0.001) ? (segSrcDurSec / segCompDurSec) : 1.0;
+        if (!isfinite(speed) || speed <= 0.001 || speed > 32.0) speed = 1.0;
+        double nestedCompSec = layerStartSec + remappedSec;
+        double rel = fmax(0.0, nestedCompSec - segCompStartSec);
+        *outTargetSrcSec = fmax(0.0, segSrcStartSec + rel * speed);
+    } else {
+        *outTargetSrcSec = fmax(0.0, remappedSec);
+    }
+    return YES;
+}
+
+static BOOL AMTimeRemapTryInsertAudioTrack(AVMutableCompositionTrack *compTrack,
+                                           CMTimeRange srcRange,
+                                           AVAssetTrack *srcTrack,
+                                           CMTime atTime,
+                                           NSError **outError)
+{
+    if (!AMTimeRemapHasAnyEnabledFast()) return NO;
+    if (!compTrack || !srcTrack || ![srcTrack.asset isKindOfClass:[AVURLAsset class]]) return NO;
+
+    NSURL *url = ((AVURLAsset *)srcTrack.asset).URL;
+    NSString *assetKey = url.lastPathComponent ?: url.path ?: @"";
+    if (!assetKey.length) return NO;
+
+    double compStartSec = CMTIME_IS_NUMERIC(atTime) ? CMTimeGetSeconds(atTime) : 0.0;
+    int64_t compMs = (int64_t)llround(compStartSec * 1000.0);
+    BOOL fromGroup = NO;
+    AMTimeRemapEntry *entry = [[AMTimeRemapStore shared] resolveVideoOrGroupForAssetKey:assetKey
+                                                                             compTimeMs:compMs + 25
+                                                                         outIsFromGroup:&fromGroup];
+    if (!entry || fromGroup) return NO;
+
+    double layerDurSec = (double)(entry.endTimeMs - entry.startTimeMs) / 1000.0;
+    if (layerDurSec <= 0.05) {
+        layerDurSec = CMTIME_IS_NUMERIC(srcRange.duration) ? CMTimeGetSeconds(srcRange.duration) : 0.0;
+    }
+    if (layerDurSec <= 0.05) return NO;
+
+    double assetDurSec = CMTIME_IS_NUMERIC(srcTrack.timeRange.duration)
+        ? CMTimeGetSeconds(CMTimeRangeGetEnd(srcTrack.timeRange))
+        : entry.srcDurSec;
+    if (!isfinite(assetDurSec) || assetDurSec <= 0.05) assetDurSec = entry.srcDurSec;
+
+    const int kSlices = 48;
+    const int32_t kTS = 60000;
+    double sliceCompDur = layerDurSec / (double)kSlices;
+    CMTime cursor = CMTimeConvertScale(atTime, kTS, kCMTimeRoundingMethod_Default);
+
+    for (int i = 0; i < kSlices; ++i) {
+        double u0 = (double)i / (double)kSlices;
+        double u1 = (double)(i + 1) / (double)kSlices;
+        double s0 = AMTimeRemapEvalCurve(entry, u0, NULL);
+        double s1 = AMTimeRemapEvalCurve(entry, u1, NULL);
+        CMTime dstDur = CMTimeMakeWithSeconds(sliceCompDur, kTS);
+        if (CMTimeCompare(dstDur, kCMTimeZero) <= 0) continue;
+
+        double ds = s1 - s0;
+        if (ds > 0.002 && s0 < assetDurSec - 0.002) {
+            double clampedS0 = fmin(fmax(s0, 0.0), assetDurSec - 0.002);
+            double clampedS1 = fmin(fmax(s1, clampedS0 + 0.002), assetDurSec);
+            CMTime srcStart = CMTimeMakeWithSeconds(clampedS0, kTS);
+            CMTime srcDur = CMTimeMakeWithSeconds(clampedS1 - clampedS0, kTS);
+            if (CMTimeCompare(srcDur, kCMTimeZero) > 0) {
+                BOOL insOk = ((BOOL (*)(id, SEL, CMTimeRange, AVAssetTrack *, CMTime, NSError **))gOrigCompTrackInsertTimeRange)(
+                    compTrack,
+                    @selector(insertTimeRange:ofTrack:atTime:error:),
+                    CMTimeRangeMake(srcStart, srcDur),
+                    srcTrack,
+                    cursor,
+                    outError);
+                if (insOk) {
+                    [compTrack scaleTimeRange:CMTimeRangeMake(cursor, srcDur) toDuration:dstDur];
+                } else {
+                    [compTrack insertEmptyTimeRange:CMTimeRangeMake(cursor, dstDur)];
+                }
+            } else {
+                [compTrack insertEmptyTimeRange:CMTimeRangeMake(cursor, dstDur)];
+            }
+        } else {
+            // Freeze frame or reverse playback: insert clean silence to keep exact sync
+            [compTrack insertEmptyTimeRange:CMTimeRangeMake(cursor, dstDur)];
+        }
+        cursor = CMTimeAdd(cursor, dstDur);
+    }
+    return YES;
+}
+
+typedef struct {
+    int64_t frameIdx;
+    int64_t isVisible;
+} AMGroupTimeRemapResult;
+
+static AMGroupTimeRemapResult AMGroupTimeRemapOverride(void *elPtr,
+                                                       int64_t localTimeMs,
+                                                       int64_t layerDurMs,
+                                                       int64_t childFps100,
+                                                       int64_t origFrameIdx,
+                                                       uint32_t origVisible)
+{
+    AMGroupTimeRemapResult res = { origFrameIdx, (int64_t)origVisible };
+    if (!__atomic_load_n(&gAMTimeRemapAnyGroupEnabledFlag, __ATOMIC_ACQUIRE)) return res;
+    if (!elPtr || layerDurMs <= 0) return res;
+
+    int32_t idOff = gAMTimeRemapSceneElIdOff;
+    if (idOff < 0) {
+        typedef void *(*MetaFn)(uintptr_t);
+        intptr_t slide = AMMainBinarySlide();
+        void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+        if (!elMeta) return res;
+        idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+        gAMTimeRemapSceneElIdOff = idOff;
+    }
+
+    uint64_t elementId = *(uint64_t *)((uint8_t *)elPtr + idOff);
+    if (elementId == 0) return res;
+
+    @autoreleasepool {
+        AMTimeRemapEntry *entry = [[AMTimeRemapStore shared] resolveGroupForElementId:elementId];
+        if (!entry) return res;
+
+        // Only override while playhead is inside the Group's layer bar
+        if (localTimeMs < 0 || localTimeMs > layerDurMs) return res;
+
+        double compNorm = (double)localTimeMs / (double)layerDurMs;
+        double targetSrcSec = AMTimeRemapEvalCurve(entry, compNorm, NULL);
+        double childFps = (childFps100 >= 100 && childFps100 <= 24000) ? ((double)childFps100 / 100.0) : 30.0;
+        int64_t remappedFrame = (int64_t)llround(fmax(0.0, targetSrcSec) * childFps);
+        res.frameIdx = remappedFrame;
+        res.isVisible = 1;
+        return res;
+    }
+}
+
+static void AMTimeRemapRegisterGroupHook(void) {
+    intptr_t slide = AMMainBinarySlide();
+    volatile uintptr_t *slot = (volatile uintptr_t *)(0x103538800ULL + (uintptr_t)slide);
+    *slot = (uintptr_t)&AMGroupTimeRemapOverride;
+}
+
+// --- Interactive After Effects Bezier Value Graph View ---
+
+typedef NS_ENUM(NSInteger, AMTRDragMode) {
+    AMTRDragNone = 0,
+    AMTRDragKeyframe = 1,
+    AMTRDragOutHandle = 2,
+    AMTRDragInHandle = 3
+};
+
+@interface AMTimeRemapGraphView : UIView
+@property (nonatomic, strong) AMTimeRemapEntry *entry;
+@property (nonatomic, assign) double playheadNorm; // [0, 1]
+@property (nonatomic, assign) NSInteger selectedKfIndex;
+@property (nonatomic, copy) void (^onCurveChanged)(BOOL finished);
+@property (nonatomic, copy) void (^onSelectionChanged)(void);
+- (void)reloadGraph;
+@end
+
+@implementation AMTimeRemapGraphView {
+    AMTRDragMode _dragMode;
+    NSInteger _dragIdx;
+    UITapGestureRecognizer *_doubleTapGR;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = AMBgColor();
+        self.layer.cornerRadius = 8.0;
+        self.layer.borderWidth = 0.75;
+        self.layer.borderColor = AMBorderColor().CGColor;
+        self.clipsToBounds = YES;
+        self.multipleTouchEnabled = NO;
+        _selectedKfIndex = 0;
+        _playheadNorm = 0.0;
+        _dragMode = AMTRDragNone;
+        _dragIdx = -1;
+
+        _doubleTapGR = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onDoubleTap:)];
+        _doubleTapGR.numberOfTapsRequired = 2;
+        [self addGestureRecognizer:_doubleTapGR];
+    }
+    return self;
+}
+
+- (void)reloadGraph {
+    if (_entry && _selectedKfIndex >= (NSInteger)_entry.keyframes.count) {
+        _selectedKfIndex = MAX(0, (NSInteger)_entry.keyframes.count - 1);
+    }
+    [self setNeedsDisplay];
+}
+
+- (CGRect)plotRect {
+    return CGRectInset(self.bounds, 26.0, 16.0);
+}
+
+- (CGPoint)pointForCompNorm:(double)cn srcSec:(double)ss {
+    CGRect r = [self plotRect];
+    double srcMax = fmax(0.05, _entry ? _entry.srcDurSec : 1.0);
+    CGFloat x = r.origin.x + (CGFloat)fmin(fmax(cn, 0.0), 1.0) * r.size.width;
+    CGFloat y = CGRectGetMaxY(r) - (CGFloat)fmin(fmax(ss / srcMax, 0.0), 1.0) * r.size.height;
+    return CGPointMake(x, y);
+}
+
+- (void)compNorm:(double *)outCN srcSec:(double *)outSS forPoint:(CGPoint)pt {
+    CGRect r = [self plotRect];
+    double srcMax = fmax(0.05, _entry ? _entry.srcDurSec : 1.0);
+    double cn = (r.size.width > 1.0) ? ((pt.x - r.origin.x) / r.size.width) : 0.0;
+    double yn = (r.size.height > 1.0) ? ((CGRectGetMaxY(r) - pt.y) / r.size.height) : 0.0;
+    if (outCN) *outCN = fmin(fmax(cn, 0.0), 1.0);
+    if (outSS) *outSS = fmin(fmax(yn, 0.0), 1.0) * srcMax;
+}
+
+- (NSInteger)activeSegmentIndex {
+    if (!_entry || _entry.keyframes.count < 2) return -1;
+    if (_selectedKfIndex >= 0 && _selectedKfIndex < (NSInteger)_entry.keyframes.count - 1) {
+        return _selectedKfIndex;
+    }
+    return (NSInteger)_entry.keyframes.count - 2;
+}
+
+- (CGPoint)handlePointForSegment:(NSInteger)segIdx isOut:(BOOL)isOut {
+    AMTimeRemapKeyframe *k0 = _entry.keyframes[(NSUInteger)segIdx];
+    AMTimeRemapKeyframe *k1 = _entry.keyframes[(NSUInteger)(segIdx + 1)];
+    CGPoint p0 = [self pointForCompNorm:k0.compNorm srcSec:k0.srcSec];
+    CGPoint p1 = [self pointForCompNorm:k1.compNorm srcSec:k1.srcSec];
+    double hx = isOut ? k0.outX : k0.inX;
+    double hy = isOut ? k0.outY : k0.inY;
+    CGFloat x = p0.x + (p1.x - p0.x) * (CGFloat)hx;
+    CGFloat y = p0.y + (p1.y - p0.y) * (CGFloat)hy;
+    return CGPointMake(x, y);
+}
+
+- (void)onDoubleTap:(UITapGestureRecognizer *)gr {
+    if (!_entry || !_entry.enabled) return;
+    CGPoint pt = [gr locationInView:self];
+    double cn = 0.0, ss = 0.0;
+    [self compNorm:&cn srcSec:&ss forPoint:pt];
+    cn = fmin(fmax(cn, 0.02), 0.98);
+    // Avoid duplicating an existing keyframe within 2%
+    for (AMTimeRemapKeyframe *kf in _entry.keyframes) {
+        if (fabs(kf.compNorm - cn) < 0.025) return;
+    }
+    AMTimeRemapKeyframe *newKf = [AMTimeRemapKeyframe kfWithCompNorm:cn srcSec:ss outX:0.42 outY:0.0 inX:0.58 inY:1.0];
+    [_entry.keyframes addObject:newKf];
+    [_entry sortAndNormalizeKeyframes];
+    NSUInteger idx = [_entry.keyframes indexOfObject:newKf];
+    _selectedKfIndex = (idx != NSNotFound) ? (NSInteger)idx : 0;
+    [self setNeedsDisplay];
+    if (self.onSelectionChanged) self.onSelectionChanged();
+    if (self.onCurveChanged) self.onCurveChanged(YES);
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (!_entry || _entry.keyframes.count < 2) return;
+    CGPoint pt = [[touches anyObject] locationInView:self];
+
+    _dragMode = AMTRDragNone;
+    _dragIdx = -1;
+
+    // 1. Check active segment Bezier handles first (32pt hit radius)
+    NSInteger segIdx = [self activeSegmentIndex];
+    if (segIdx >= 0 && _entry.enabled) {
+        CGPoint hOut = [self handlePointForSegment:segIdx isOut:YES];
+        CGPoint hIn = [self handlePointForSegment:segIdx isOut:NO];
+        CGFloat dOut = hypot(pt.x - hOut.x, pt.y - hOut.y);
+        CGFloat dIn = hypot(pt.x - hIn.x, pt.y - hIn.y);
+        if (dOut <= 28.0 && dOut <= dIn) {
+            _dragMode = AMTRDragOutHandle;
+            _dragIdx = segIdx;
+            return;
+        }
+        if (dIn <= 28.0) {
+            _dragMode = AMTRDragInHandle;
+            _dragIdx = segIdx;
+            return;
+        }
+    }
+
+    // 2. Check keyframe diamonds (30pt hit radius)
+    CGFloat bestDist = 30.0;
+    NSInteger bestKf = -1;
+    for (NSUInteger i = 0; i < _entry.keyframes.count; ++i) {
+        AMTimeRemapKeyframe *kf = _entry.keyframes[i];
+        CGPoint kp = [self pointForCompNorm:kf.compNorm srcSec:kf.srcSec];
+        CGFloat d = hypot(pt.x - kp.x, pt.y - kp.y);
+        if (d < bestDist) {
+            bestDist = d;
+            bestKf = (NSInteger)i;
+        }
+    }
+    if (bestKf >= 0) {
+        _selectedKfIndex = bestKf;
+        _dragMode = AMTRDragKeyframe;
+        _dragIdx = bestKf;
+        [self setNeedsDisplay];
+        if (self.onSelectionChanged) self.onSelectionChanged();
+        return;
+    }
+
+    // 3. Tap near a segment -> select its left keyframe to reveal its Bezier handles
+    double tapCN = 0.0;
+    [self compNorm:&tapCN srcSec:NULL forPoint:pt];
+    for (NSUInteger i = 0; i + 1 < _entry.keyframes.count; ++i) {
+        if (tapCN >= _entry.keyframes[i].compNorm && tapCN <= _entry.keyframes[i + 1].compNorm) {
+            _selectedKfIndex = (NSInteger)i;
+            [self setNeedsDisplay];
+            if (self.onSelectionChanged) self.onSelectionChanged();
+            break;
+        }
+    }
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (_dragMode == AMTRDragNone || !_entry || !_entry.enabled) return;
+    CGPoint pt = [[touches anyObject] locationInView:self];
+
+    if (_dragMode == AMTRDragKeyframe && _dragIdx >= 0 && _dragIdx < (NSInteger)_entry.keyframes.count) {
+        AMTimeRemapKeyframe *kf = _entry.keyframes[(NSUInteger)_dragIdx];
+        double cn = 0.0, ss = 0.0;
+        [self compNorm:&cn srcSec:&ss forPoint:pt];
+
+        // First & last keyframes stay pinned to comp start/end X (0.0 / 1.0) and move freely in Y (Source Time)
+        // Interior keyframes move freely in both X (clamped between neighbors) and Y (Source Time)
+        if (_dragIdx == 0) {
+            kf.compNorm = 0.0;
+        } else if (_dragIdx == (NSInteger)_entry.keyframes.count - 1) {
+            kf.compNorm = 1.0;
+        } else {
+            double minCN = _entry.keyframes[(NSUInteger)(_dragIdx - 1)].compNorm + 0.02;
+            double maxCN = _entry.keyframes[(NSUInteger)(_dragIdx + 1)].compNorm - 0.02;
+            kf.compNorm = fmin(fmax(cn, minCN), maxCN);
+        }
+        kf.srcSec = fmin(fmax(ss, 0.0), fmax(0.05, _entry.srcDurSec));
+        [self setNeedsDisplay];
+        if (self.onCurveChanged) self.onCurveChanged(NO);
+    } else if ((_dragMode == AMTRDragOutHandle || _dragMode == AMTRDragInHandle) &&
+               _dragIdx >= 0 && _dragIdx + 1 < (NSInteger)_entry.keyframes.count) {
+        AMTimeRemapKeyframe *k0 = _entry.keyframes[(NSUInteger)_dragIdx];
+        AMTimeRemapKeyframe *k1 = _entry.keyframes[(NSUInteger)(_dragIdx + 1)];
+        CGPoint p0 = [self pointForCompNorm:k0.compNorm srcSec:k0.srcSec];
+        CGPoint p1 = [self pointForCompNorm:k1.compNorm srcSec:k1.srcSec];
+        CGFloat dx = p1.x - p0.x;
+        CGFloat dy = p1.y - p0.y;
+        double hx = (fabs(dx) > 1.0) ? ((pt.x - p0.x) / dx) : 0.5;
+        double hy = (fabs(dy) > 1.0) ? ((pt.y - p0.y) / dy) : 0.5;
+        hx = fmin(fmax(hx, 0.0), 1.0);
+        hy = fmin(fmax(hy, -0.25), 1.25);
+        if (_dragMode == AMTRDragOutHandle) {
+            k0.outX = hx;
+            k0.outY = hy;
+        } else {
+            k0.inX = hx;
+            k0.inY = hy;
+        }
+        [self setNeedsDisplay];
+        if (self.onCurveChanged) self.onCurveChanged(NO);
+    }
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)touches; (void)event;
+    BOOL wasDragging = (_dragMode != AMTRDragNone);
+    _dragMode = AMTRDragNone;
+    _dragIdx = -1;
+    if (wasDragging && self.onCurveChanged) self.onCurveChanged(YES);
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self touchesEnded:touches withEvent:event];
+}
+
+- (void)drawRect:(CGRect)rect {
+    (void)rect;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    CGRect r = [self plotRect];
+    if (r.size.width < 10.0 || r.size.height < 10.0) return;
+
+    // 1. Subtle 4x4 grid
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.08].CGColor);
+    CGContextSetLineWidth(ctx, 0.75);
+    for (int i = 0; i <= 4; ++i) {
+        CGFloat gx = r.origin.x + r.size.width * ((CGFloat)i / 4.0f);
+        CGFloat gy = r.origin.y + r.size.height * ((CGFloat)i / 4.0f);
+        CGContextMoveToPoint(ctx, gx, r.origin.y);
+        CGContextAddLineToPoint(ctx, gx, CGRectGetMaxY(r));
+        CGContextMoveToPoint(ctx, r.origin.x, gy);
+        CGContextAddLineToPoint(ctx, CGRectGetMaxX(r), gy);
+    }
+    CGContextStrokePath(ctx);
+
+    // 2. Dashed 1.0x reference line
+    CGFloat dash[] = {3.0f, 3.0f};
+    CGContextSaveGState(ctx);
+    CGContextSetLineDash(ctx, 0.0, dash, 2);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.16].CGColor);
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextMoveToPoint(ctx, r.origin.x, CGRectGetMaxY(r));
+    CGContextAddLineToPoint(ctx, CGRectGetMaxX(r), r.origin.y);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // 3. Axis labels
+    NSDictionary *axisAttrs = @{
+        NSFontAttributeName: AMThemeFont(8.5, UIFontWeightMedium),
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.55 alpha:1.0]
+    };
+    double srcMax = fmax(0.05, _entry ? _entry.srcDurSec : 1.0);
+    double layerDur = _entry ? fmax(0.05, (double)(_entry.endTimeMs - _entry.startTimeMs) / 1000.0) : 1.0;
+    [[NSString stringWithFormat:@"%.1fs", srcMax] drawAtPoint:CGPointMake(3.0, r.origin.y - 4.0) withAttributes:axisAttrs];
+    [@"0s" drawAtPoint:CGPointMake(6.0, CGRectGetMaxY(r) - 6.0) withAttributes:axisAttrs];
+    [[NSString stringWithFormat:@"%.1fs", layerDur] drawAtPoint:CGPointMake(CGRectGetMaxX(r) - 20.0, CGRectGetMaxY(r) + 2.0) withAttributes:axisAttrs];
+    [@"Comp" drawAtPoint:CGPointMake(CGRectGetMidX(r) - 12.0, CGRectGetMaxY(r) + 2.0) withAttributes:axisAttrs];
+
+    if (!_entry || _entry.keyframes.count < 2) return;
+
+    BOOL active = _entry.enabled;
+    NSArray<AMTimeRemapKeyframe *> *kfs = _entry.keyframes;
+
+    // 4. Draw Bezier Value Curve segment-by-segment (color coded: green=fwd, amber=freeze, red=reverse)
+    for (NSUInteger i = 0; i + 1 < kfs.count; ++i) {
+        AMTimeRemapKeyframe *k0 = kfs[i];
+        AMTimeRemapKeyframe *k1 = kfs[i + 1];
+        double dv = k1.srcSec - k0.srcSec;
+        UIColor *segColor = nil;
+        if (!active) {
+            segColor = [UIColor colorWithWhite:0.55 alpha:0.6];
+        } else if (fabs(dv) < 0.005) {
+            segColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.10 alpha:1.0]; // Freeze (amber)
+        } else if (dv < 0.0) {
+            segColor = [UIColor colorWithRed:1.0 green:0.32 blue:0.28 alpha:1.0]; // Reverse (red-orange)
+        } else {
+            segColor = AMAccentGreenColor(); // Forward
+        }
+
+        CGContextSaveGState(ctx);
+        CGContextSetStrokeColorWithColor(ctx, segColor.CGColor);
+        CGContextSetLineWidth(ctx, ((NSInteger)i == [self activeSegmentIndex]) ? 2.6 : 2.0);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+
+        const int steps = 40;
+        for (int sIdx = 0; sIdx <= steps; ++sIdx) {
+            double u = (double)sIdx / (double)steps;
+            double cn = k0.compNorm + (k1.compNorm - k0.compNorm) * u;
+            double ss = 0.0;
+            if (fabs(dv) < 1e-6) {
+                ss = k0.srcSec;
+            } else {
+                double bs = AMTimeRemapSolveBezierS(u, k0.outX, k0.inX);
+                double be = AMTimeRemapCubicEval(bs, k0.outY, k0.inY);
+                ss = fmin(fmax(k0.srcSec + dv * be, 0.0), srcMax);
+            }
+            CGPoint pt = [self pointForCompNorm:cn srcSec:ss];
+            if (sIdx == 0) CGContextMoveToPoint(ctx, pt.x, pt.y);
+            else CGContextAddLineToPoint(ctx, pt.x, pt.y);
+        }
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+    }
+
+    // 5. Playhead vertical line
+    CGFloat phX = r.origin.x + (CGFloat)fmin(fmax(_playheadNorm, 0.0), 1.0) * r.size.width;
+    CGContextSaveGState(ctx);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.65].CGColor);
+    CGContextSetLineWidth(ctx, 1.2);
+    CGContextMoveToPoint(ctx, phX, r.origin.y);
+    CGContextAddLineToPoint(ctx, phX, CGRectGetMaxY(r));
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // 6. Active segment Bezier tangent lines & draggable handles
+    NSInteger segIdx = [self activeSegmentIndex];
+    if (active && segIdx >= 0 && segIdx + 1 < (NSInteger)kfs.count) {
+        AMTimeRemapKeyframe *k0 = kfs[(NSUInteger)segIdx];
+        AMTimeRemapKeyframe *k1 = kfs[(NSUInteger)(segIdx + 1)];
+        CGPoint p0 = [self pointForCompNorm:k0.compNorm srcSec:k0.srcSec];
+        CGPoint p1 = [self pointForCompNorm:k1.compNorm srcSec:k1.srcSec];
+        CGPoint hOut = [self handlePointForSegment:segIdx isOut:YES];
+        CGPoint hIn = [self handlePointForSegment:segIdx isOut:NO];
+
+        UIColor *handleColor = [UIColor colorWithRed:0.35 green:0.82 blue:1.0 alpha:1.0];
+        CGContextSetStrokeColorWithColor(ctx, [handleColor colorWithAlphaComponent:0.75].CGColor);
+        CGContextSetLineWidth(ctx, 1.25);
+        CGContextMoveToPoint(ctx, p0.x, p0.y);
+        CGContextAddLineToPoint(ctx, hOut.x, hOut.y);
+        CGContextMoveToPoint(ctx, p1.x, p1.y);
+        CGContextAddLineToPoint(ctx, hIn.x, hIn.y);
+        CGContextStrokePath(ctx);
+
+        CGPoint handles[2] = { hOut, hIn };
+        for (int h = 0; h < 2; ++h) {
+            CGRect hr = CGRectMake(handles[h].x - 5.5, handles[h].y - 5.5, 11.0, 11.0);
+            CGContextSetFillColorWithColor(ctx, handleColor.CGColor);
+            CGContextFillEllipseInRect(ctx, hr);
+            CGContextSetStrokeColorWithColor(ctx, [UIColor whiteColor].CGColor);
+            CGContextSetLineWidth(ctx, 1.2);
+            CGContextStrokeEllipseInRect(ctx, hr);
+        }
+    }
+
+    // 7. Keyframe diamonds
+    for (NSUInteger i = 0; i < kfs.count; ++i) {
+        AMTimeRemapKeyframe *kf = kfs[i];
+        CGPoint kp = [self pointForCompNorm:kf.compNorm srcSec:kf.srcSec];
+        BOOL isSel = ((NSInteger)i == _selectedKfIndex);
+        CGFloat rad = isSel ? 6.5 : 5.0;
+
+        CGContextSaveGState(ctx);
+        CGContextMoveToPoint(ctx, kp.x, kp.y - rad);
+        CGContextAddLineToPoint(ctx, kp.x + rad, kp.y);
+        CGContextAddLineToPoint(ctx, kp.x, kp.y + rad);
+        CGContextAddLineToPoint(ctx, kp.x - rad, kp.y);
+        CGContextClosePath(ctx);
+
+        UIColor *fill = !active ? [UIColor colorWithWhite:0.5 alpha:1.0]
+                                : (isSel ? AMAccentGreenColor() : [UIColor whiteColor]);
+        CGContextSetFillColorWithColor(ctx, fill.CGColor);
+        CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.08 alpha:0.9].CGColor);
+        CGContextSetLineWidth(ctx, 1.2);
+        CGContextDrawPath(ctx, kCGPathFillStroke);
+        CGContextRestoreGState(ctx);
+    }
+}
+
+@end
+
+// --- Native SpeedControl Time Remap Panel Controller ---
+
+@interface AMTimeRemapPanelController : NSObject
+@property (nonatomic, weak) UIViewController *speedVC;
+@property (nonatomic, strong) UISegmentedControl *modeSegment;
+@property (nonatomic, strong) UIView *remapContainer;
+@property (nonatomic, strong) UIButton *enableButton;
+@property (nonatomic, strong) UIButton *prevKfButton;
+@property (nonatomic, strong) UIButton *kfToggleButton;
+@property (nonatomic, strong) UIButton *nextKfButton;
+@property (nonatomic, strong) UILabel *readoutLabel;
+@property (nonatomic, strong) UIButton *presetButton;
+@property (nonatomic, strong) AMTimeRemapGraphView *graphView;
+@property (nonatomic, strong) AMTimeRemapEntry *currentEntry;
+@property (nonatomic, strong) NSTimer *playheadTimer;
+@property (nonatomic, assign) BOOL eligible;
+- (void)attachToSpeedVC:(UIViewController *)vc;
+- (void)refreshForSpeedVC:(UIViewController *)vc;
+- (void)stopTimer;
+@end
+
+@implementation AMTimeRemapPanelController
+
+static UIButton *AMTRMakeMiniButton(NSString *title, id target, SEL action) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    b.backgroundColor = AMSurfaceColor();
+    b.layer.cornerRadius = 6.0;
+    b.layer.borderWidth = 0.75;
+    b.layer.borderColor = AMBorderColor().CGColor;
+    b.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:0.90 alpha:1.0] forState:UIControlStateNormal];
+    [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _modeSegment = [[UISegmentedControl alloc] initWithItems:@[@"Speed", @"Time Remap"]];
+        _modeSegment.translatesAutoresizingMaskIntoConstraints = NO;
+        _modeSegment.selectedSegmentIndex = 0;
+        _modeSegment.backgroundColor = AMInputSurfaceColor();
+        if (@available(iOS 13.0, *)) {
+            _modeSegment.selectedSegmentTintColor = AMAccentGreenColor();
+        }
+        [_modeSegment setTitleTextAttributes:@{
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.80 alpha:1.0],
+            NSFontAttributeName: AMThemeFont(11.0, UIFontWeightMedium)
+        } forState:UIControlStateNormal];
+        [_modeSegment setTitleTextAttributes:@{
+            NSForegroundColorAttributeName: [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0],
+            NSFontAttributeName: AMThemeFont(11.0, UIFontWeightBold)
+        } forState:UIControlStateSelected];
+        [_modeSegment addTarget:self action:@selector(onModeChanged:) forControlEvents:UIControlEventValueChanged];
+
+        _remapContainer = [[UIView alloc] init];
+        _remapContainer.translatesAutoresizingMaskIntoConstraints = NO;
+        _remapContainer.backgroundColor = [UIColor clearColor];
+        _remapContainer.hidden = YES;
+
+        _enableButton = AMTRMakeMiniButton(@"○ OFF", self, @selector(onToggleEnable:));
+        _enableButton.contentEdgeInsets = UIEdgeInsetsMake(0, 7, 0, 7);
+
+        _prevKfButton = AMTRMakeMiniButton(@"◀", self, @selector(onPrevKf:));
+        _kfToggleButton = AMTRMakeMiniButton(@"+◆", self, @selector(onToggleKf:));
+        _nextKfButton = AMTRMakeMiniButton(@"▶", self, @selector(onNextKf:));
+        _presetButton = AMTRMakeMiniButton(@"Ease ▾", self, @selector(onPresetsTapped:));
+        _presetButton.contentEdgeInsets = UIEdgeInsetsMake(0, 7, 0, 7);
+
+        _readoutLabel = [[UILabel alloc] init];
+        _readoutLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _readoutLabel.font = AMThemeFont(10.5, UIFontWeightMedium);
+        _readoutLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+        _readoutLabel.textAlignment = NSTextAlignmentCenter;
+        _readoutLabel.adjustsFontSizeToFitWidth = YES;
+        _readoutLabel.minimumScaleFactor = 0.75;
+        _readoutLabel.text = @"1.0x";
+
+        _graphView = [[AMTimeRemapGraphView alloc] initWithFrame:CGRectZero];
+        _graphView.translatesAutoresizingMaskIntoConstraints = NO;
+
+        __weak typeof(self) weakSelf = self;
+        _graphView.onCurveChanged = ^(BOOL finished) {
+            [weakSelf commitCurrentEntryAndRedraw:finished];
+        };
+        _graphView.onSelectionChanged = ^{
+            [weakSelf updateReadout];
+        };
+
+        [_remapContainer addSubview:_enableButton];
+        [_remapContainer addSubview:_prevKfButton];
+        [_remapContainer addSubview:_kfToggleButton];
+        [_remapContainer addSubview:_nextKfButton];
+        [_remapContainer addSubview:_readoutLabel];
+        [_remapContainer addSubview:_presetButton];
+        [_remapContainer addSubview:_graphView];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_enableButton.leadingAnchor constraintEqualToAnchor:_remapContainer.leadingAnchor],
+            [_enableButton.topAnchor constraintEqualToAnchor:_remapContainer.topAnchor],
+            [_enableButton.heightAnchor constraintEqualToConstant:24.0],
+
+            [_prevKfButton.leadingAnchor constraintEqualToAnchor:_enableButton.trailingAnchor constant:5.0],
+            [_prevKfButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
+            [_prevKfButton.widthAnchor constraintEqualToConstant:24.0],
+            [_prevKfButton.heightAnchor constraintEqualToConstant:24.0],
+
+            [_kfToggleButton.leadingAnchor constraintEqualToAnchor:_prevKfButton.trailingAnchor constant:3.0],
+            [_kfToggleButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
+            [_kfToggleButton.widthAnchor constraintEqualToConstant:30.0],
+            [_kfToggleButton.heightAnchor constraintEqualToConstant:24.0],
+
+            [_nextKfButton.leadingAnchor constraintEqualToAnchor:_kfToggleButton.trailingAnchor constant:3.0],
+            [_nextKfButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
+            [_nextKfButton.widthAnchor constraintEqualToConstant:24.0],
+            [_nextKfButton.heightAnchor constraintEqualToConstant:24.0],
+
+            [_presetButton.trailingAnchor constraintEqualToAnchor:_remapContainer.trailingAnchor],
+            [_presetButton.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
+            [_presetButton.heightAnchor constraintEqualToConstant:24.0],
+
+            [_readoutLabel.leadingAnchor constraintEqualToAnchor:_nextKfButton.trailingAnchor constant:4.0],
+            [_readoutLabel.trailingAnchor constraintEqualToAnchor:_presetButton.leadingAnchor constant:-4.0],
+            [_readoutLabel.centerYAnchor constraintEqualToAnchor:_enableButton.centerYAnchor],
+
+            [_graphView.topAnchor constraintEqualToAnchor:_enableButton.bottomAnchor constant:5.0],
+            [_graphView.leadingAnchor constraintEqualToAnchor:_remapContainer.leadingAnchor],
+            [_graphView.trailingAnchor constraintEqualToAnchor:_remapContainer.trailingAnchor],
+            [_graphView.bottomAnchor constraintEqualToAnchor:_remapContainer.bottomAnchor],
+            [_graphView.heightAnchor constraintGreaterThanOrEqualToConstant:96.0]
+        ]];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self stopTimer];
+}
+
+- (void)stopTimer {
+    if (_playheadTimer) {
+        [_playheadTimer invalidate];
+        _playheadTimer = nil;
+    }
+}
+
+- (void)startTimerIfNeeded {
+    if (_playheadTimer) return;
+    __weak typeof(self) weakSelf = self;
+    _playheadTimer = [NSTimer scheduledTimerWithTimeInterval:0.06
+                                                     repeats:YES
+                                                       block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        [weakSelf syncPlayhead];
+    }];
+}
+
+- (double)currentPlayheadNorm {
+    if (!_speedVC || !_currentEntry) return 0.0;
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(_speedVC, slide);
+    if (!holder) return _graphView.playheadNorm;
+    int64_t curMs = AMReadHolderCurrentTime(holder, slide);
+    AMSwiftRelease(holder, slide);
+    int64_t dur = _currentEntry.endTimeMs - _currentEntry.startTimeMs;
+    if (dur <= 0) return 0.0;
+    return fmin(fmax((double)(curMs - _currentEntry.startTimeMs) / (double)dur, 0.0), 1.0);
+}
+
+- (void)syncPlayhead {
+    if (_remapContainer.hidden || !_currentEntry) return;
+    double norm = [self currentPlayheadNorm];
+    if (fabs(norm - _graphView.playheadNorm) > 0.002) {
+        _graphView.playheadNorm = norm;
+        [_graphView setNeedsDisplay];
+        [self updateReadout];
+    }
+}
+
+- (void)attachToSpeedVC:(UIViewController *)vc {
+    self.speedVC = vc;
+    if (!vc || !vc.view || _modeSegment.superview) return;
+
+    UIView *cover = nil;
+    @try {
+        if ([vc respondsToSelector:@selector(speedControlCover)]) {
+            id obj = [vc valueForKey:@"speedControlCover"];
+            if ([obj isKindOfClass:[UIView class]]) cover = (UIView *)obj;
+        }
+    } @catch (__unused NSException *ex) {}
+
+    if (cover && cover.superview == vc.view) {
+        [vc.view insertSubview:_modeSegment belowSubview:cover];
+        [vc.view insertSubview:_remapContainer belowSubview:cover];
+    } else {
+        [vc.view addSubview:_modeSegment];
+        [vc.view addSubview:_remapContainer];
+    }
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_modeSegment.topAnchor constraintEqualToAnchor:vc.view.topAnchor constant:2.0],
+        [_modeSegment.centerXAnchor constraintEqualToAnchor:vc.view.centerXAnchor],
+        [_modeSegment.widthAnchor constraintEqualToConstant:196.0],
+        [_modeSegment.heightAnchor constraintEqualToConstant:24.0],
+
+        [_remapContainer.topAnchor constraintEqualToAnchor:_modeSegment.bottomAnchor constant:5.0],
+        [_remapContainer.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor constant:10.0],
+        [_remapContainer.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-10.0],
+        [_remapContainer.bottomAnchor constraintEqualToAnchor:vc.view.bottomAnchor constant:-6.0]
+    ]];
+}
+
+- (void)applyModeVisibility {
+    UIViewController *vc = self.speedVC;
+    if (!vc) return;
+
+    BOOL showRemap = (_eligible && _modeSegment.selectedSegmentIndex == 1);
+    _remapContainer.hidden = !showRemap;
+
+    // Hide/show native containerStackView and Optical Flow controls without overlapping
+    @try {
+        if ([vc respondsToSelector:@selector(containerStackView)]) {
+            UIView *stack = [vc valueForKey:@"containerStackView"];
+            if ([stack isKindOfClass:[UIView class]]) {
+                stack.hidden = showRemap;
+            }
+        }
+    } @catch (__unused NSException *ex) {}
+
+    AMOpticalFlowPanelView *ofPanel = objc_getAssociatedObject(vc, kAMOpticalFlowPanelAssocKey);
+    if (ofPanel) {
+        if (showRemap) {
+            ofPanel.toggleButton.hidden = YES;
+            ofPanel.accuracySegment.hidden = YES;
+        } else if (_eligible) {
+            ofPanel.toggleButton.hidden = NO;
+            ofPanel.accuracySegment.hidden = NO;
+        }
+    }
+
+    if (showRemap) {
+        [self startTimerIfNeeded];
+        [self syncPlayhead];
+    } else {
+        [self stopTimer];
+    }
+}
+
+- (void)updateToolbarVisualState {
+    BOOL on = _currentEntry && _currentEntry.enabled;
+    if (on) {
+        [_enableButton setTitle:@"● ON" forState:UIControlStateNormal];
+        [_enableButton setTitleColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
+        _enableButton.backgroundColor = AMAccentGreenColor();
+        _enableButton.layer.borderColor = AMAccentGreenColor().CGColor;
+        [_modeSegment setTitle:@"● Time Remap" forSegmentAtIndex:1];
+    } else {
+        [_enableButton setTitle:@"○ OFF" forState:UIControlStateNormal];
+        [_enableButton setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
+        _enableButton.backgroundColor = AMSurfaceColor();
+        _enableButton.layer.borderColor = AMBorderColor().CGColor;
+        [_modeSegment setTitle:@"Time Remap" forSegmentAtIndex:1];
+    }
+    _prevKfButton.enabled = on;
+    _kfToggleButton.enabled = on;
+    _nextKfButton.enabled = on;
+    _presetButton.enabled = on;
+    CGFloat a = on ? 1.0 : 0.42;
+    _prevKfButton.alpha = a;
+    _kfToggleButton.alpha = a;
+    _nextKfButton.alpha = a;
+    _presetButton.alpha = a;
+    [self updateReadout];
+}
+
+- (void)updateReadout {
+    if (!_currentEntry) {
+        _readoutLabel.text = @"";
+        return;
+    }
+    double norm = _graphView.playheadNorm;
+    double speed = 1.0;
+    double srcSec = AMTimeRemapEvalCurve(_currentEntry, norm, &speed);
+    if (!_currentEntry.enabled) {
+        _readoutLabel.text = @"Off (1.0x)";
+    } else if (fabs(speed) < 0.03) {
+        _readoutLabel.text = [NSString stringWithFormat:@"FREEZE %.2fs", srcSec];
+    } else if (speed < 0.0) {
+        _readoutLabel.text = [NSString stringWithFormat:@"%.1fx REV %.2fs", speed, srcSec];
+    } else {
+        _readoutLabel.text = [NSString stringWithFormat:@"%.2fx → %.2fs", speed, srcSec];
+    }
+
+    // Update +◆ / -◆ label depending on whether playhead sits on a deletable interior keyframe
+    BOOL onInteriorKf = NO;
+    for (NSUInteger i = 1; i + 1 < _currentEntry.keyframes.count; ++i) {
+        if (fabs(_currentEntry.keyframes[i].compNorm - norm) < 0.025) {
+            onInteriorKf = YES;
+            break;
+        }
+    }
+    [_kfToggleButton setTitle:(onInteriorKf ? @"−◆" : @"+◆") forState:UIControlStateNormal];
+}
+
+- (void)commitCurrentEntryAndRedraw:(BOOL)finished {
+    (void)finished;
+    if (!_currentEntry) return;
+    [[AMTimeRemapStore shared] saveEntry:_currentEntry];
+    [[AMOpticalFlowMetalEngine shared] invalidateCaches];
+    [self updateToolbarVisualState];
+    AMRequestCoalescedPreviewRedraw();
+}
+
+- (void)onModeChanged:(UISegmentedControl *)sender {
+    (void)sender;
+    [self applyModeVisibility];
+}
+
+- (void)onToggleEnable:(UIButton *)sender {
+    (void)sender;
+    if (!_currentEntry) return;
+    _currentEntry.enabled = !_currentEntry.enabled;
+    [_graphView reloadGraph];
+    [self commitCurrentEntryAndRedraw:YES];
+}
+
+- (void)onPrevKf:(UIButton *)sender {
+    (void)sender;
+    if (!_currentEntry || _currentEntry.keyframes.count < 2) return;
+    _graphView.selectedKfIndex = MAX(0, _graphView.selectedKfIndex - 1);
+    [_graphView reloadGraph];
+    [self updateReadout];
+}
+
+- (void)onNextKf:(UIButton *)sender {
+    (void)sender;
+    if (!_currentEntry || _currentEntry.keyframes.count < 2) return;
+    _graphView.selectedKfIndex = MIN((NSInteger)_currentEntry.keyframes.count - 1, _graphView.selectedKfIndex + 1);
+    [_graphView reloadGraph];
+    [self updateReadout];
+}
+
+- (void)onToggleKf:(UIButton *)sender {
+    (void)sender;
+    if (!_currentEntry || !_currentEntry.enabled) return;
+    double norm = [self currentPlayheadNorm];
+    norm = fmin(fmax(norm, 0.02), 0.98);
+
+    // If on an interior keyframe, remove it
+    for (NSUInteger i = 1; i + 1 < _currentEntry.keyframes.count; ++i) {
+        if (fabs(_currentEntry.keyframes[i].compNorm - norm) < 0.025) {
+            [_currentEntry.keyframes removeObjectAtIndex:i];
+            _graphView.selectedKfIndex = MIN(_graphView.selectedKfIndex, (NSInteger)_currentEntry.keyframes.count - 1);
+            [_graphView reloadGraph];
+            [self commitCurrentEntryAndRedraw:YES];
+            return;
+        }
+    }
+
+    // Otherwise add a keyframe at current playhead preserving current remapped source time
+    double curSrc = AMTimeRemapEvalCurve(_currentEntry, norm, NULL);
+    AMTimeRemapKeyframe *kf = [AMTimeRemapKeyframe kfWithCompNorm:norm srcSec:curSrc outX:0.42 outY:0.0 inX:0.58 inY:1.0];
+    [_currentEntry.keyframes addObject:kf];
+    [_currentEntry sortAndNormalizeKeyframes];
+    NSUInteger idx = [_currentEntry.keyframes indexOfObject:kf];
+    _graphView.selectedKfIndex = (idx != NSNotFound) ? (NSInteger)idx : 0;
+    [_graphView reloadGraph];
+    [self commitCurrentEntryAndRedraw:YES];
+}
+
+- (void)applyBezierPresetOutX:(double)ox outY:(double)oy inX:(double)ix inY:(double)iy {
+    if (!_currentEntry || _currentEntry.keyframes.count < 2) return;
+    NSInteger seg = [_graphView activeSegmentIndex];
+    if (seg < 0 || seg + 1 >= (NSInteger)_currentEntry.keyframes.count) seg = 0;
+    AMTimeRemapKeyframe *k0 = _currentEntry.keyframes[(NSUInteger)seg];
+    k0.outX = ox; k0.outY = oy; k0.inX = ix; k0.inY = iy;
+    [_graphView reloadGraph];
+    [self commitCurrentEntryAndRedraw:YES];
+}
+
+- (void)onPresetsTapped:(UIButton *)sender {
+    (void)sender;
+    if (!_currentEntry) return;
+    UIViewController *host = self.speedVC ?: AMTopMostViewController();
+    if (!host) return;
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Time Remap Curve"
+                                                                   message:@"After Effects Value Graph presets (fixed layer length)"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Smooth Ramp (S-Curve / Easy Ease)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf applyBezierPresetOutX:0.70 outY:0.0 inX:0.30 inY:1.0];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Speeding Up (Slow → Fast)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf applyBezierPresetOutX:0.78 outY:0.0 inX:0.92 inY:0.35];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Slowing Down (Fast → Slow)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf applyBezierPresetOutX:0.08 outY:0.65 inX:0.22 inY:1.0];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Freeze Mid (Hold Frame)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.currentEntry) return;
+        double dur = fmax(0.05, s.currentEntry.srcDurSec);
+        double mid = dur * 0.5;
+        s.currentEntry.keyframes = [NSMutableArray arrayWithObjects:
+            [AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:0.0 outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            [AMTimeRemapKeyframe kfWithCompNorm:0.35 srcSec:mid outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            [AMTimeRemapKeyframe kfWithCompNorm:0.65 srcSec:mid outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            [AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:dur outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            nil];
+        s.graphView.selectedKfIndex = 1;
+        [s.graphView reloadGraph];
+        [s commitCurrentEntryAndRedraw:YES];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Reverse Playback" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.currentEntry) return;
+        double dur = fmax(0.05, s.currentEntry.srcDurSec);
+        s.currentEntry.keyframes = [NSMutableArray arrayWithObjects:
+            [AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:dur outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            [AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:0.0 outX:0.333 outY:0.333 inX:0.667 inY:0.667],
+            nil];
+        s.graphView.selectedKfIndex = 0;
+        [s.graphView reloadGraph];
+        [s commitCurrentEntryAndRedraw:YES];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Linear (Reset)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.currentEntry) return;
+        double layerDur = fmax(0.05, (double)(s.currentEntry.endTimeMs - s.currentEntry.startTimeMs) / 1000.0);
+        double endSrc = fmin(layerDur, fmax(0.05, s.currentEntry.srcDurSec));
+        s.currentEntry.keyframes = [NSMutableArray arrayWithObjects:
+            [AMTimeRemapKeyframe kfWithCompNorm:0.0 srcSec:0.0],
+            [AMTimeRemapKeyframe kfWithCompNorm:1.0 srcSec:endSrc],
+            nil];
+        s.graphView.selectedKfIndex = 0;
+        [s.graphView reloadGraph];
+        [s commitCurrentEntryAndRedraw:YES];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = _presetButton;
+        sheet.popoverPresentationController.sourceRect = _presetButton.bounds;
+    }
+    [host presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)refreshForSpeedVC:(UIViewController *)vc {
+    self.speedVC = vc;
+    BOOL coverVisible = NO;
+    @try {
+        if ([vc respondsToSelector:@selector(speedControlCover)]) {
+            UIView *cover = [vc valueForKey:@"speedControlCover"];
+            if ([cover isKindOfClass:[UIView class]] && !cover.hidden && cover.alpha > 0.05) {
+                coverVisible = YES;
+            }
+        }
+    } @catch (__unused NSException *ex) {}
+
+    AMOpticalFlowSelectedLayerInfo info;
+    NSString *assetKey = @"";
+    BOOL eligible = !coverVisible && AMOpticalFlowReadSelectedLayer(vc, &info, &assetKey);
+    self.eligible = eligible;
+
+    if (!eligible) {
+        _modeSegment.hidden = YES;
+        _remapContainer.hidden = YES;
+        self.currentEntry = nil;
+        [self stopTimer];
+        return;
+    }
+
+    _modeSegment.hidden = NO;
+    AMTimeRemapEntry *saved = [[AMTimeRemapStore shared] entryForElementId:info.elementId];
+    if (saved) {
+        saved.isGroup = info.isGroup;
+        if (assetKey.length > 0) saved.assetKey = assetKey;
+        saved.startTimeMs = info.startTimeMs;
+        saved.endTimeMs = info.endTimeMs;
+        if (info.srcDurSec > 0.05) saved.srcDurSec = info.srcDurSec;
+        self.currentEntry = saved;
+    } else {
+        self.currentEntry = [AMTimeRemapEntry defaultEntryForElementId:info.elementId
+                                                               isGroup:info.isGroup
+                                                              assetKey:assetKey
+                                                           startTimeMs:info.startTimeMs
+                                                             endTimeMs:info.endTimeMs
+                                                             srcDurSec:info.srcDurSec];
+    }
+
+    _graphView.entry = self.currentEntry;
+    _graphView.playheadNorm = [self currentPlayheadNorm];
+    [_graphView reloadGraph];
+    [self updateToolbarVisualState];
+    [self applyModeVisibility];
+}
+
+@end
+
+static void AMAttachTimeRemapToEditSpeedVC(UIViewController *vc) {
+    if (!vc || !vc.view) return;
+    AMTimeRemapPanelController *ctrl = objc_getAssociatedObject(vc, kAMTimeRemapPanelAssocKey);
+    if (!ctrl) {
+        ctrl = [[AMTimeRemapPanelController alloc] init];
+        objc_setAssociatedObject(vc, kAMTimeRemapPanelAssocKey, ctrl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [ctrl attachToSpeedVC:vc];
+    [ctrl refreshForSpeedVC:vc];
+}
+
 static IMP gOrigEditSpeedVCViewDidLoad = NULL;
 static IMP gOrigEditSpeedVCViewWillAppear = NULL;
+static IMP gOrigEditSpeedVCViewWillDisappear = NULL;
 
 static void AMHook_editSpeedVCViewDidLoad(id self, SEL _cmd) {
     if (gOrigEditSpeedVCViewDidLoad) {
@@ -27134,6 +28816,7 @@ static void AMHook_editSpeedVCViewDidLoad(id self, SEL _cmd) {
     }
     if ([self isKindOfClass:[UIViewController class]]) {
         AMAttachOpticalFlowToEditSpeedVC((UIViewController *)self);
+        AMAttachTimeRemapToEditSpeedVC((UIViewController *)self);
     }
 }
 
@@ -27143,6 +28826,17 @@ static void AMHook_editSpeedVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
     }
     if ([self isKindOfClass:[UIViewController class]]) {
         AMAttachOpticalFlowToEditSpeedVC((UIViewController *)self);
+        AMAttachTimeRemapToEditSpeedVC((UIViewController *)self);
+    }
+}
+
+static void AMHook_editSpeedVCViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditSpeedVCViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditSpeedVCViewWillDisappear)(self, _cmd, animated);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        AMTimeRemapPanelController *ctrl = objc_getAssociatedObject(self, kAMTimeRemapPanelAssocKey);
+        [ctrl stopTimer];
     }
 }
 
@@ -27208,6 +28902,11 @@ static void AlightMotionModsInit(void) {
                     @"viewWillAppear:",
                     (IMP)AMHook_editSpeedVCViewWillAppear,
                     &gOrigEditSpeedVCViewWillAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion11EditSpeedVC",
+                    @"viewWillDisappear:",
+                    (IMP)AMHook_editSpeedVCViewWillDisappear,
+                    &gOrigEditSpeedVCViewWillDisappear);
+    AMTimeRemapRegisterGroupHook();
     AMSwizzleMethod(@"AVPlayerItem",
                     @"setAudioMix:",
                     (IMP)AMHook_playerItemSetAudioMix,
@@ -27452,7 +29151,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-5";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-6";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
