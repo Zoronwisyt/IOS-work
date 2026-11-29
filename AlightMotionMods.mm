@@ -21511,6 +21511,45 @@ static NSString *AMMPHexSHA256OfData(NSData *data) {
     return hex;
 }
 
+static NSString *AMMPUUIDForRoomCode(NSString *roomCode) {
+    NSString *key = [NSString stringWithFormat:@"AMMP-ROOM-V1:%@", roomCode.length ? roomCode : @"studio1"];
+    NSData *d = [key dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(d.bytes, (CC_LONG)d.length, digest);
+    digest[6] = (digest[6] & 0x0F) | 0x40;
+    digest[8] = (digest[8] & 0x3F) | 0x80;
+    return [NSString stringWithFormat:
+            @"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5],
+            digest[6], digest[7],
+            digest[8], digest[9],
+            digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]];
+}
+
+static void AMMPMigrateLegacyXMLFiles(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *libDir = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+    if (libDir.length == 0) return;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:libDir error:nil];
+    for (NSString *name in items) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"xml"]) continue;
+        NSString *stem = [name stringByDeletingPathExtension];
+        if ([[NSUUID alloc] initWithUUIDString:stem] != nil) continue;
+        if ([stem hasPrefix:@"MP_"]) {
+            NSString *oldPath = [libDir stringByAppendingPathComponent:name];
+            NSString *room = [stem substringFromIndex:3];
+            NSString *newUUID = AMMPUUIDForRoomCode(room);
+            NSString *newPath = [libDir stringByAppendingPathComponent:[newUUID stringByAppendingString:@".xml"]];
+            if ([fm fileExistsAtPath:newPath]) {
+                [fm removeItemAtPath:oldPath error:nil];
+            } else {
+                [fm moveItemAtPath:oldPath toPath:newPath error:nil];
+            }
+        }
+    }
+}
+
 static UIColor *AMMPColorFromHex(NSString *hexStr) {
     if (![hexStr isKindOfClass:[NSString class]] || hexStr.length < 6) {
         return AMAccentGreenColor();
@@ -21534,6 +21573,28 @@ static UIWindow * _Nullable AMMPKeyWindow(void) {
         }
     }
     return [UIApplication sharedApplication].keyWindow;
+}
+
+static void AMMPOpenPulledProject(NSString *projPath, UIViewController * _Nullable fromVC) {
+    if (projPath.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = AMMPKeyWindow();
+        UIViewController *mainVC = AMFindMainVCInHierarchy(win.rootViewController, 0);
+        void (^openBlock)(void) = ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!AMOpenLocalProjectInMainVC(projPath)) {
+                    AMOpenLocalFileInApp([NSURL fileURLWithPath:projPath]);
+                }
+            });
+        };
+        if (mainVC && mainVC.presentedViewController) {
+            [mainVC dismissViewControllerAnimated:YES completion:openBlock];
+        } else if (fromVC && fromVC.presentingViewController) {
+            [fromVC dismissViewControllerAnimated:YES completion:openBlock];
+        } else {
+            openBlock();
+        }
+    });
 }
 
 static void AMMPShowToast(NSString *message, UIColor *accent) {
@@ -21613,7 +21674,14 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 @property (nonatomic, strong, nullable) NSTimer *presenceTimer;
 @property (nonatomic, strong, nullable) NSTimer *pingTimer;
 @property (nonatomic, assign) NSInteger reconnectAttempts;
+@property (nonatomic, weak, nullable) UIViewController *activeControlBarVC;
+@property (nonatomic, copy, nullable) NSString *activeProjectPath;
+@property (nonatomic, copy, nullable) NSString *activeProjectTitle;
+@property (nonatomic, assign) BOOL isPushing;
+@property (nonatomic, assign) BOOL isPulling;
 + (instancetype)shared;
+- (BOOL)isInsideEditor;
+- (void)noteEnteredEditorControlBar:(UIViewController *)controlBarVC;
 - (void)connect;
 - (void)disconnect;
 - (void)acquireLockForLayer:(uint64_t)layerId;
@@ -21622,8 +21690,9 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 - (void)pushActiveProjectFromVC:(UIViewController *)vc
                        progress:(void (^ _Nullable)(NSString *status))progress
                      completion:(void (^)(BOOL ok, NSString *message))completion;
-- (void)pullLatestRevisionWithProgress:(void (^ _Nullable)(NSString *status))progress
-                            completion:(void (^)(BOOL ok, NSString *message))completion;
+- (void)pullLatestRevisionFromVC:(UIViewController * _Nullable)fromVC
+                        progress:(void (^ _Nullable)(NSString *status))progress
+                      completion:(void (^)(BOOL ok, NSString *message))completion;
 @end
 
 @implementation AMMultiplayerClient
@@ -21994,6 +22063,40 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
     return respData;
 }
 
+- (BOOL)isInsideEditor {
+    return (self.activeControlBarVC != nil && self.activeControlBarVC.view.window != nil);
+}
+
+- (void)noteEnteredEditorControlBar:(UIViewController *)controlBarVC {
+    self.activeControlBarVC = controlBarVC;
+    __weak AMMultiplayerClient *weakSelf = self;
+    __weak UIViewController *weakBar = controlBarVC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        AMMultiplayerClient *s = weakSelf;
+        UIViewController *bar = weakBar;
+        if (!s || !bar || !bar.view.window) return;
+        NSDictionary *proj = AMResolveActiveEditorProject(bar);
+        NSString *pPath = [proj[@"path"] isKindOfClass:[NSString class]] ? proj[@"path"] : nil;
+        NSString *pTitle = [proj[@"title"] isKindOfClass:[NSString class]] ? proj[@"title"] : nil;
+        if (pPath.length > 0) {
+            s.activeProjectPath = pPath;
+            s.activeProjectTitle = pTitle.length > 0 ? pTitle : @"Shared Project";
+            [s postStateChanged];
+        }
+        // If connected to a room that has no shared project yet, auto-host this project so peers can enter it in UI
+        if (s.isConnected && !s.latestRevision && !s.isPushing && s.activeProjectPath.length > 0) {
+            [s pushActiveProjectFromVC:bar progress:nil completion:^(BOOL ok, NSString *msg) {
+                if (ok) {
+                    AMMPShowToast([NSString stringWithFormat:@"Hosted '%@' in room %@", s.activeProjectTitle ?: @"Project", s.roomCode],
+                                  AMAccentGreenColor());
+                } else {
+                    (void)msg;
+                }
+            }];
+        }
+    });
+}
+
 - (void)pushActiveProjectFromVC:(UIViewController *)vc
                        progress:(void (^ _Nullable)(NSString *status))progress
                      completion:(void (^)(BOOL ok, NSString *message))completion {
@@ -22002,22 +22105,39 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         completion(NO, @"Set Server URL and Room Code first.");
         return;
     }
-    NSDictionary *activeProj = AMResolveActiveEditorProject(vc);
-    NSString *xmlPath = [activeProj[@"path"] isKindOfClass:[NSString class]] ? activeProj[@"path"] : @"";
-    NSString *title = [activeProj[@"title"] isKindOfClass:[NSString class]] ? activeProj[@"title"] : @"Shared Project";
+    if (self.isPushing) {
+        completion(NO, @"Push already in progress...");
+        return;
+    }
+    if (![self isInsideEditor]) {
+        completion(NO, @"Open a project first, then host or push it.");
+        return;
+    }
+    NSDictionary *activeProj = AMResolveActiveEditorProject(self.activeControlBarVC ?: vc);
+    NSString *xmlPath = [activeProj[@"path"] isKindOfClass:[NSString class]] ? activeProj[@"path"] : (self.activeProjectPath ?: @"");
+    NSString *title = [activeProj[@"title"] isKindOfClass:[NSString class]] ? activeProj[@"title"] : (self.activeProjectTitle ?: @"Shared Project");
     if (xmlPath.length == 0) {
         completion(NO, @"No active project found on disk.");
         return;
     }
+    self.activeProjectPath = xmlPath;
+    self.activeProjectTitle = title;
+    self.isPushing = YES;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto finish = ^(BOOL ok, NSString *msg) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.isPushing = NO;
+                completion(ok, msg);
+            });
+        };
         auto report = ^(NSString *s) {
             if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(s); });
         };
         report(@"Reading project XML...");
         NSString *xml = [NSString stringWithContentsOfFile:xmlPath encoding:NSUTF8StringEncoding error:nil];
         if (xml.length == 0 || ![xml containsString:@"<scene"]) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"Project XML unreadable."); });
+            finish(NO, @"Project XML unreadable.");
             return;
         }
 
@@ -22085,9 +22205,7 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
             NSInteger code = 0; NSError *err = nil;
             NSData *chkData = [self syncHTTPRequest:chkReq statusCode:&code error:&err];
             if (err || code != 200 || !chkData) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    completion(NO, [NSString stringWithFormat:@"Media check failed (HTTP %ld)", (long)code]);
-                });
+                finish(NO, [NSString stringWithFormat:@"Media check failed (HTTP %ld)", (long)code]);
                 return;
             }
             NSDictionary *chkObj = [NSJSONSerialization JSONObjectWithData:chkData options:0 error:nil];
@@ -22104,9 +22222,7 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
                 NSInteger pCode = 0; NSError *pErr = nil;
                 [self syncHTTPRequest:putReq statusCode:&pCode error:&pErr];
                 if (pErr || pCode != 200) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        completion(NO, [NSString stringWithFormat:@"Upload failed for %@ (HTTP %ld)", lp.lastPathComponent, (long)pCode]);
-                    });
+                    finish(NO, [NSString stringWithFormat:@"Upload failed for %@ (HTTP %ld)", lp.lastPathComponent, (long)pCode]);
                     return;
                 }
             }
@@ -22126,33 +22242,44 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         NSInteger rCode = 0; NSError *rErr = nil;
         NSData *rData = [self syncHTTPRequest:revReq statusCode:&rCode error:&rErr];
         if (rErr || rCode != 200 || !rData) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO, [NSString stringWithFormat:@"Revision push failed (HTTP %ld)", (long)rCode]);
-            });
+            finish(NO, [NSString stringWithFormat:@"Revision push failed (HTTP %ld)", (long)rCode]);
             return;
         }
         NSDictionary *rObj = [NSJSONSerialization JSONObjectWithData:rData options:0 error:nil];
         NSDictionary *revMeta = [rObj[@"revision"] isKindOfClass:[NSDictionary class]] ? rObj[@"revision"] : nil;
         NSInteger revNum = [revMeta[@"rev"] integerValue];
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.isPushing = NO;
             if (revMeta) self.latestRevision = revMeta;
             self.lastPulledRev = revNum;
             self.hasPendingUpdate = NO;
             [self postStateChanged];
-            completion(YES, [NSString stringWithFormat:@"Pushed Rev #%ld (%lu media)", (long)revNum, (unsigned long)mediaMap.count]);
+            completion(YES, [NSString stringWithFormat:@"Hosted '%@' Rev #%ld (%lu media)", title, (long)revNum, (unsigned long)mediaMap.count]);
         });
     });
 }
 
-- (void)pullLatestRevisionWithProgress:(void (^ _Nullable)(NSString *status))progress
-                            completion:(void (^)(BOOL ok, NSString *message))completion {
+- (void)pullLatestRevisionFromVC:(UIViewController * _Nullable)fromVC
+                        progress:(void (^ _Nullable)(NSString *status))progress
+                      completion:(void (^)(BOOL ok, NSString *message))completion {
     NSString *base = [self normalizedHTTPBaseURL];
     if (base.length == 0 || self.roomCode.length == 0) {
         completion(NO, @"Set Server URL and Room Code first.");
         return;
     }
+    if (self.isPulling) {
+        completion(NO, @"Pull already in progress...");
+        return;
+    }
+    self.isPulling = YES;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto finish = ^(BOOL ok, NSString *msg) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.isPulling = NO;
+                completion(ok, msg);
+            });
+        };
         auto report = ^(NSString *s) {
             if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(s); });
         };
@@ -22162,19 +22289,18 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         NSInteger code = 0; NSError *err = nil;
         NSData *data = [self syncHTTPRequest:getReq statusCode:&code error:&err];
         if (err || code != 200 || !data) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO, code == 404 ? @"No revision pushed to this room yet." :
-                           [NSString stringWithFormat:@"Fetch failed (HTTP %ld)", (long)code]);
-            });
+            finish(NO, code == 404 ? @"No project hosted in this room yet." :
+                   [NSString stringWithFormat:@"Fetch failed (HTTP %ld)", (long)code]);
             return;
         }
         NSDictionary *doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         NSString *xml = [doc[@"xml"] isKindOfClass:[NSString class]] ? doc[@"xml"] : @"";
         if (xml.length == 0 || ![xml containsString:@"<scene"]) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"Invalid project XML from server."); });
+            finish(NO, @"Invalid project XML from server.");
             return;
         }
         NSInteger revNum = [doc[@"rev"] integerValue];
+        NSString *projTitle = [doc[@"title"] isKindOfClass:[NSString class]] ? doc[@"title"] : @"Shared Project";
         NSDictionary *mediaMap = [doc[@"mediaMap"] isKindOfClass:[NSDictionary class]] ? doc[@"mediaMap"] : @{};
         NSDictionary *fontMap = [doc[@"fontMap"] isKindOfClass:[NSDictionary class]] ? doc[@"fontMap"] : @{};
 
@@ -22221,22 +22347,24 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
             }
         }
 
-        NSString *safeRoom = [self.roomCode stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-        NSString *projPath = [libDir stringByAppendingPathComponent:[NSString stringWithFormat:@"MP_%@.xml", safeRoom]];
+        // Valid RFC 4122 UUID filename required by Alight Motion's SceneSummaryCache (UUID(uuidString:)!)
+        NSString *projUUID = AMMPUUIDForRoomCode(self.roomCode);
+        NSString *projPath = [libDir stringByAppendingPathComponent:[projUUID stringByAppendingString:@".xml"]];
         NSError *wErr = nil;
         if (![localXML writeToFile:projPath atomically:YES encoding:NSUTF8StringEncoding error:&wErr]) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO, wErr.localizedDescription ?: @"Failed to write local XML.");
-            });
+            finish(NO, wErr.localizedDescription ?: @"Failed to write local XML.");
             return;
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.isPulling = NO;
             self.lastPulledRev = revNum;
             self.hasPendingUpdate = NO;
+            self.activeProjectPath = projPath;
+            self.activeProjectTitle = projTitle;
             [self postStateChanged];
-            AMOpenLocalProjectInMainVC(projPath);
-            completion(YES, [NSString stringWithFormat:@"Pulled Rev #%ld (%lu new blobs)", (long)revNum, (unsigned long)dlCount]);
+            completion(YES, [NSString stringWithFormat:@"Opening '%@' Rev #%ld (%lu new blobs)", projTitle, (long)revNum, (unsigned long)dlCount]);
+            AMMPOpenPulledProject(projPath, fromVC);
         });
     });
 }
@@ -22251,7 +22379,13 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 @property (nonatomic, strong) UITextField *nameField;
 @property (nonatomic, strong) UITextField *tokenField;
 @property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIView *projectCard;
+@property (nonatomic, strong) UILabel *projectTitleLabel;
+@property (nonatomic, strong) UILabel *projectSubLabel;
+@property (nonatomic, strong) UIButton *projectActionBtn;
 @property (nonatomic, strong) UIButton *connectBtn;
+@property (nonatomic, strong) UIButton *pushBtn;
+@property (nonatomic, strong) UIButton *pullBtn;
 @property (nonatomic, strong) UILabel *progressLabel;
 @end
 
@@ -22323,6 +22457,48 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
     [self.statusLabel.heightAnchor constraintEqualToConstant:36.0].active = YES;
     [stack addArrangedSubview:self.statusLabel];
 
+    // Active Room Project Card — shows hosted project with 1-tap Enter Project (or Host This Project)
+    self.projectCard = [[UIView alloc] init];
+    self.projectCard.backgroundColor = AMSurfaceColor();
+    self.projectCard.layer.cornerRadius = 12.0;
+    self.projectCard.layer.borderWidth = 1.0;
+    self.projectCard.layer.borderColor = AMBorderColor().CGColor;
+
+    UIStackView *cardStack = [[UIStackView alloc] init];
+    cardStack.translatesAutoresizingMaskIntoConstraints = NO;
+    cardStack.axis = UILayoutConstraintAxisVertical;
+    cardStack.spacing = 6.0;
+    [self.projectCard addSubview:cardStack];
+
+    self.projectTitleLabel = [[UILabel alloc] init];
+    self.projectTitleLabel.font = AMThemeFont(14.5, UIFontWeightSemibold);
+    self.projectTitleLabel.textColor = [UIColor whiteColor];
+    self.projectTitleLabel.numberOfLines = 2;
+
+    self.projectSubLabel = [[UILabel alloc] init];
+    self.projectSubLabel.font = AMThemeFont(12.0, UIFontWeightRegular);
+    self.projectSubLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    self.projectSubLabel.numberOfLines = 2;
+
+    self.projectActionBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.projectActionBtn.backgroundColor = AMAccentGreenColor();
+    self.projectActionBtn.layer.cornerRadius = 10.0;
+    self.projectActionBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    [self.projectActionBtn setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+    [self.projectActionBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [self.projectActionBtn addTarget:self action:@selector(onTapProjectCardAction) forControlEvents:UIControlEventTouchUpInside];
+
+    [cardStack addArrangedSubview:self.projectTitleLabel];
+    [cardStack addArrangedSubview:self.projectSubLabel];
+    [cardStack addArrangedSubview:self.projectActionBtn];
+    [NSLayoutConstraint activateConstraints:@[
+        [cardStack.topAnchor constraintEqualToAnchor:self.projectCard.topAnchor constant:12.0],
+        [cardStack.leadingAnchor constraintEqualToAnchor:self.projectCard.leadingAnchor constant:12.0],
+        [cardStack.trailingAnchor constraintEqualToAnchor:self.projectCard.trailingAnchor constant:-12.0],
+        [cardStack.bottomAnchor constraintEqualToAnchor:self.projectCard.bottomAnchor constant:-12.0],
+    ]];
+    [stack addArrangedSubview:self.projectCard];
+
     self.serverField = [self makeFieldWithPlaceholder:@"Server URL (e.g. https://xxx.trycloudflare.com)" text:mp.serverURL secure:NO];
     self.serverField.keyboardType = UIKeyboardTypeURL;
     self.roomField = [self makeFieldWithPlaceholder:@"Room Code (e.g. studio1)" text:mp.roomCode secure:NO];
@@ -22346,30 +22522,30 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
     syncRow.distribution = UIStackViewDistributionFillEqually;
     syncRow.spacing = 10.0;
 
-    UIButton *pushBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    pushBtn.backgroundColor = AMSurfaceColor();
-    pushBtn.layer.cornerRadius = 12.0;
-    pushBtn.layer.borderWidth = 1.0;
-    pushBtn.layer.borderColor = AMBorderColor().CGColor;
-    pushBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
-    [pushBtn setTitle:@"Push Project" forState:UIControlStateNormal];
-    [pushBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [pushBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
-    [pushBtn addTarget:self action:@selector(onTapPush) forControlEvents:UIControlEventTouchUpInside];
+    self.pushBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.pushBtn.backgroundColor = AMSurfaceColor();
+    self.pushBtn.layer.cornerRadius = 12.0;
+    self.pushBtn.layer.borderWidth = 1.0;
+    self.pushBtn.layer.borderColor = AMBorderColor().CGColor;
+    self.pushBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    [self.pushBtn setTitle:@"Host / Push" forState:UIControlStateNormal];
+    [self.pushBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.pushBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [self.pushBtn addTarget:self action:@selector(onTapPush) forControlEvents:UIControlEventTouchUpInside];
 
-    UIButton *pullBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    pullBtn.backgroundColor = AMSurfaceColor();
-    pullBtn.layer.cornerRadius = 12.0;
-    pullBtn.layer.borderWidth = 1.0;
-    pullBtn.layer.borderColor = AMBorderColor().CGColor;
-    pullBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
-    [pullBtn setTitle:@"Pull Latest" forState:UIControlStateNormal];
-    [pullBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [pullBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
-    [pullBtn addTarget:self action:@selector(onTapPull) forControlEvents:UIControlEventTouchUpInside];
+    self.pullBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.pullBtn.backgroundColor = AMSurfaceColor();
+    self.pullBtn.layer.cornerRadius = 12.0;
+    self.pullBtn.layer.borderWidth = 1.0;
+    self.pullBtn.layer.borderColor = AMBorderColor().CGColor;
+    self.pullBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    [self.pullBtn setTitle:@"Enter Project" forState:UIControlStateNormal];
+    [self.pullBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.pullBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [self.pullBtn addTarget:self action:@selector(onTapPull) forControlEvents:UIControlEventTouchUpInside];
 
-    [syncRow addArrangedSubview:pushBtn];
-    [syncRow addArrangedSubview:pullBtn];
+    [syncRow addArrangedSubview:self.pushBtn];
+    [syncRow addArrangedSubview:self.pullBtn];
     [stack addArrangedSubview:syncRow];
 
     self.progressLabel = [[UILabel alloc] init];
@@ -22415,6 +22591,41 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
         self.connectBtn.backgroundColor = AMAccentGreenColor();
         [self.connectBtn setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
     }
+
+    NSDictionary *rev = mp.latestRevision;
+    BOOL inEd = [mp isInsideEditor];
+    self.pushBtn.alpha = inEd ? 1.0 : 0.45;
+    if (rev) {
+        NSString *title = [rev[@"title"] isKindOfClass:[NSString class]] ? rev[@"title"] : @"Shared Project";
+        NSString *author = [rev[@"author"] isKindOfClass:[NSString class]] ? rev[@"author"] : @"Host";
+        NSInteger rNum = [rev[@"rev"] integerValue];
+        self.projectTitleLabel.text = [NSString stringWithFormat:@"Room Project: %@", title];
+        self.projectSubLabel.text = [NSString stringWithFormat:@"Hosted by %@ • Rev #%ld%@", author, (long)rNum, mp.hasPendingUpdate ? @" • Update ready" : @""];
+        [self.projectActionBtn setTitle:[NSString stringWithFormat:@"Enter '%@'", title] forState:UIControlStateNormal];
+        self.projectActionBtn.hidden = NO;
+        self.projectCard.layer.borderColor = AMAccentGreenColor().CGColor;
+    } else if (inEd) {
+        NSString *curTitle = mp.activeProjectTitle.length ? mp.activeProjectTitle : @"Current Project";
+        self.projectTitleLabel.text = [NSString stringWithFormat:@"Your Project: %@", curTitle];
+        self.projectSubLabel.text = @"Host this project so a peer can enter it from the UI.";
+        [self.projectActionBtn setTitle:@"Host This Project" forState:UIControlStateNormal];
+        self.projectActionBtn.hidden = NO;
+        self.projectCard.layer.borderColor = AMBorderColor().CGColor;
+    } else {
+        self.projectTitleLabel.text = @"No Active Project in Room";
+        self.projectSubLabel.text = @"One person opens a project to host it — then tap Enter Project here.";
+        self.projectActionBtn.hidden = YES;
+        self.projectCard.layer.borderColor = AMBorderColor().CGColor;
+    }
+}
+
+- (void)onTapProjectCardAction {
+    AMMultiplayerClient *mp = [AMMultiplayerClient shared];
+    if (mp.latestRevision) {
+        [self onTapPull];
+    } else {
+        [self onTapPush];
+    }
 }
 
 - (void)onTapConnect {
@@ -22443,13 +22654,12 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 - (void)onTapPull {
     [self.view endEditing:YES];
     [self applyFields];
-    self.progressLabel.text = @"Starting pull...";
-    [[AMMultiplayerClient shared] pullLatestRevisionWithProgress:^(NSString *s) {
+    self.progressLabel.text = @"Entering room project...";
+    [[AMMultiplayerClient shared] pullLatestRevisionFromVC:self progress:^(NSString *s) {
         self.progressLabel.text = s;
     } completion:^(BOOL ok, NSString *msg) {
         self.progressLabel.text = msg;
         AMMPShowToast(msg, ok ? AMAccentGreenColor() : [UIColor systemRedColor]);
-        if (ok) [self dismissViewControllerAnimated:YES completion:nil];
     }];
 }
 
@@ -22565,11 +22775,16 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 
 - (void)refreshHUD {
     AMMultiplayerClient *mp = [AMMultiplayerClient shared];
-    self.statusLabel.text = mp.isConnected
-        ? [NSString stringWithFormat:@"● %@ • %lu peers • %lu locks", mp.roomCode, (unsigned long)mp.peers.count, (unsigned long)mp.locks.count]
-        : @"○ Not connected — tap Room to join";
+    NSString *pTitle = [mp.latestRevision[@"title"] isKindOfClass:[NSString class]] ? mp.latestRevision[@"title"] : nil;
+    if (mp.isConnected) {
+        self.statusLabel.text = pTitle.length > 0
+            ? [NSString stringWithFormat:@"● %@ • %@ • %lu peers", mp.roomCode, pTitle, (unsigned long)mp.peers.count]
+            : [NSString stringWithFormat:@"● %@ • %lu peers • %lu locks", mp.roomCode, (unsigned long)mp.peers.count, (unsigned long)mp.locks.count];
+    } else {
+        self.statusLabel.text = @"○ Not connected — tap Room to join";
+    }
     NSInteger rev = [mp.latestRevision[@"rev"] integerValue];
-    NSString *pullTitle = rev > 0 ? [NSString stringWithFormat:@"Pull #%ld%@", (long)rev, mp.hasPendingUpdate ? @" •" : @""] : @"Pull Latest";
+    NSString *pullTitle = rev > 0 ? [NSString stringWithFormat:@"Enter #%ld%@", (long)rev, mp.hasPendingUpdate ? @" •" : @""] : @"Enter Project";
     [self.pullBtn setTitle:pullTitle forState:UIControlStateNormal];
     self.pullBtn.layer.borderColor = mp.hasPendingUpdate
         ? [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0].CGColor
@@ -22659,13 +22874,12 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 }
 
 - (void)onTapPull {
-    self.statusLabel.text = @"Pulling...";
-    [[AMMultiplayerClient shared] pullLatestRevisionWithProgress:^(NSString *s) {
+    self.statusLabel.text = @"Entering room project...";
+    [[AMMultiplayerClient shared] pullLatestRevisionFromVC:self progress:^(NSString *s) {
         self.statusLabel.text = s;
     } completion:^(BOOL ok, NSString *msg) {
         self.statusLabel.text = msg;
         AMMPShowToast(msg, ok ? AMAccentGreenColor() : [UIColor systemRedColor]);
-        if (ok) [self dismissViewControllerAnimated:YES completion:nil];
     }];
 }
 
@@ -22799,6 +23013,7 @@ static void AMAttachMultiplayerToolbarButton(UIViewController *controlBarVC, UIB
     }];
 
     objc_setAssociatedObject(controlBarVC, kAMMPControlBarBtnKey, mpBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [[AMMultiplayerClient shared] noteEnteredEditorControlBar:controlBarVC];
 }
 
 static void AMMultiplayerNotifySelectedLayer(uint64_t layerId) {
@@ -22808,6 +23023,9 @@ static void AMMultiplayerNotifySelectedLayer(uint64_t layerId) {
 
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
+    @autoreleasepool {
+        AMMPMigrateLegacyXMLFiles();
+    }
     NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:kAMPreviewQualityKey];
     if (saved >= 1 && saved <= 4) {
         gPreviewDivisor = saved;
@@ -23081,7 +23299,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.28-15";
+                static NSString *const kAMModBuildVersion = @"2026.11.28-16";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
