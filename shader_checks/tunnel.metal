@@ -1,0 +1,124 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct AC_FragShaderInput {
+    float4x4 vToRSpace;
+    float4x4 screenToLayer;
+    float4x4 layerToScreen;
+    float2 screenNorm;
+    float2 layerNorm;
+    float2 screenSize;
+    float2 previewSize;
+    float2 layerSize;
+    float2 layerCenter;
+    float2 layerCenterNorm;
+    float2 layerPivot;
+    float2 velocity;
+    float angularVelocity;
+    float scaleVelocity;
+    float time;
+    float4 fragmentCoord;
+    int32_t pass;
+    bool showGuides;
+};
+
+struct AC_ImageInfo {
+    texture2d<half> texture;
+    float2 size;
+};
+
+struct VertexOut {
+    float4 pos [[position]];
+    float2 texCoord;
+};
+
+typedef float4 vec4;
+typedef float3 vec3;
+typedef float2 vec2;
+typedef float2x2 mat2;
+typedef float3x3 mat3;
+typedef float4x4 mat4;
+
+constexpr sampler textureSampler (mag_filter::linear, min_filter::linear, address::clamp_to_zero);
+
+float mod(float x, float y) { return x - y * floor(x/y); }
+vec2 mod(vec2 x, vec2 y) { return x - y * floor(x/y); }
+vec3 mod(vec3 x, vec3 y) { return x - y * floor(x/y); }
+vec4 mod(vec4 x, vec4 y) { return x - y * floor(x/y); }
+float atan(float x, float y) { return atan2(x, y); }
+
+#define acScreenToLayer (ac__u->screenToLayer)
+#define acLayerToScreen (ac__u->layerToScreen)
+#define acScreenNorm (ac__sn)
+#define acLayerNorm (ac__ln)
+#define acScreenSize (ac__u->screenSize)
+#define acPreviewSize (ac__u->previewSize)
+#define acLayerSize (ac__u->layerSize)
+#define acLayerCenter (ac__u->layerCenter)
+#define acShowGuides (ac__u->showGuides)
+#define acLayerCenterNorm (ac__u->layerCenterNorm)
+#define acLayerPivot (ac__u->layerPivot)
+#define acVelocity (ac__u->velocity)
+#define acAngularVelocity (ac__u->angularVelocity)
+#define acScaleVelocity (ac__u->scaleVelocity)
+#define acTime (ac__u->time)
+#define acPass (ac__u->pass)
+#define gl_FragCoord (float4(ac__sn, 0., 1.))
+#define const
+#define in
+#define discard { gl_FragColor = vec4(0., 0., 0., 0.); return; };
+
+struct AC_ShaderWrapper {
+    vec4 gl_FragColor;
+    constant AC_FragShaderInput* ac__u;
+    vec2 ac__sn, ac__ln;
+    vec4 texture2D(texture2d<half> texture, vec2 position) {
+        return vec4(texture.sample(textureSampler, position));
+    }
+    vec4 texture2DCv(texture2d<half> texture, vec2 position) {
+        vec4 r = vec4(position.x, 1. - position.y, 0, 1) * ac__u->vToRSpace;
+        return r.w > 1e-4 ? vec4(texture.sample(textureSampler, r.xy / r.w)) : vec4(0.);
+    }
+    AC_ImageInfo inputImg;
+    float phase;
+    vec4 fogColor;
+    float fog;
+    float depth;
+    float twirl;
+    float wrap;
+    float crop;
+    bool mirror;
+
+        void main() {
+            vec2 st = acLayerNorm - 0.5;
+            float r2 = dot(st, st);
+            if (r2 > 0.25) { gl_FragColor = vec4(0.); return; }
+
+            float radius = sqrt(r2);
+            float angle = atan(st.x, st.y) + (twirl * 0.0174533) * radius;
+            vec2 uv = vec2(depth / max(radius, 1e-6) + phase, angle * (wrap * 0.15915494));
+            if (mirror) uv = abs(mod(uv, 2.0) - 1.0);
+            else uv = mod(uv, 1.0);
+            uv = (uv - 0.5) * crop + 0.5;
+
+            vec4 _sc = vec4(uv, 0., 1.) * acLayerToScreen;
+            vec4 texColor = texture2DCv(inputImg.texture, _sc.xy / _sc.w);
+            gl_FragColor = mix(texColor, fogColor, clamp((1.0 - radius * 2.0) * fog, 0.0, 1.0));
+        }
+    
+};
+
+fragment half4 effect_fragment(VertexOut in [[stage_in]],
+    constant AC_FragShaderInput *shaderInUniforms [[buffer(1)]],
+    texture2d<half> t0 [[texture(0)]],
+    texture2d<half> t1 [[texture(1)]])
+{
+    AC_ShaderWrapper wrapper;
+    wrapper.ac__u = shaderInUniforms;
+    wrapper.ac__sn = in.texCoord;
+    float4 _l = float4(in.texCoord, 0, 1) * shaderInUniforms->screenToLayer;
+    wrapper.ac__ln = (_l.w > 1e-4) ? (_l.xy / _l.w) : float2(-10.);
+    wrapper.inputImg.texture = t0;
+    wrapper.main();
+    return half4(wrapper.gl_FragColor);
+}

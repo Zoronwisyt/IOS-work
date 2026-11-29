@@ -91,6 +91,17 @@ jobs:
           otool -L AMLiveActivityBridge.dylib
           otool -L AMExportWidget.appex/AMExportWidget
 
+      - name: Compile-check reconstructed 3D MSL shaders with iOS Metal compiler
+        if: hashFiles('shader_checks/*.metal') != ''
+        run: |
+          set -euo pipefail
+          COUNT=0
+          for f in shader_checks/*.metal; do
+            xcrun --sdk iphoneos metal -c -ffast-math -std=ios-metal2.3 "$f" -o /tmp/check.air
+            COUNT=$((COUNT + 1))
+          done
+          echo "Compiled $COUNT/28 3D MSL shaders cleanly with xcrun --sdk iphoneos metal!"
+
       - name: Upload ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:
