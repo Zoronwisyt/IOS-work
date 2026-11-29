@@ -10078,6 +10078,7 @@ static const void *kAMTextParentSelectedIdKey = &kAMTextParentSelectedIdKey;
 static NSString *const kAMTextParentDefaultsKey = @"AMTextParentLinkMap";
 
 static __weak UIViewController *gAMActiveEditingInspectorVC = nil;
+static __weak UIViewController *gAMActiveTextEditorVC = nil;
 static NSMutableDictionary<NSString *, NSString *> *gAMTextParentMap = nil;
 static BOOL gAMTextParentSyncInFlight = NO;
 static uint64_t gAMTextParentDebounceSeq = 0;
@@ -10088,8 +10089,15 @@ static IMP gOrigEditingInspectorViewDidLayoutSubviews = NULL;
 static IMP gOrigEditNavPanelViewDidLoad = NULL;
 static IMP gOrigEditNavPanelViewWillAppear = NULL;
 static IMP gOrigEditNavPanelViewDidLayoutSubviews = NULL;
+static IMP gOrigEditTextPanelViewWillAppear = NULL;
 static IMP gOrigEditTextPanelViewWillDisappear = NULL;
+static IMP gOrigEditTextPanelViewDidDisappear = NULL;
+static IMP gOrigEditTextPanelOnTapDone = NULL;
+static IMP gOrigEditTextPanelDidChangeText = NULL;
+static IMP gOrigEditTextInspectorViewWillAppear = NULL;
 static IMP gOrigEditTextInspectorViewWillDisappear = NULL;
+static IMP gOrigEditTextInspectorViewDidDisappear = NULL;
+static IMP gOrigEditTextInspectorDidChangeText = NULL;
 
 static void AMTextParentEnsureLoaded(void) {
     if (gAMTextParentMap) return;
@@ -10180,22 +10188,6 @@ static NSUInteger AMTextParentCollectGroup(uint64_t seedId, uint64_t **outIds) {
     return idx;
 }
 
-static NSString *AMBridgeSwiftStringToNSString(const void *swiftStrPtr) {
-    if (!swiftStrPtr) return nil;
-    static void *bridgeFn = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        bridgeFn = dlsym(RTLD_DEFAULT, "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
-    });
-    if (!bridgeFn) return nil;
-    uint64_t w0 = ((const uint64_t *)swiftStrPtr)[0];
-    uint64_t w1 = ((const uint64_t *)swiftStrPtr)[1];
-    typedef void *(*BridgeFn)(uint64_t, uint64_t);
-    void *nsRaw = ((BridgeFn)bridgeFn)(w0, w1);
-    if (!nsRaw) return nil;
-    return (__bridge_transfer NSString *)nsRaw;
-}
-
 static void AMCopySwiftStringAssign(void *destStrPtr, const void *srcStrPtr) {
     if (!destStrPtr || !srcStrPtr || destStrPtr == srcStrPtr) return;
     static void *strMeta = NULL;
@@ -10240,6 +10232,7 @@ static void AMTextSyncEditCallback(void *scenePtr) {
 
     int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
     int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t labelOff = *(int32_t *)((uint8_t *)elMeta + 0x20);
     int32_t textOff = *(int32_t *)((uint8_t *)elMeta + 0x60);
     int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
 
@@ -10247,24 +10240,24 @@ static void AMTextSyncEditCallback(void *scenePtr) {
     void *arrStorage = *elementsField;
     if (!arrStorage) return;
 
-    // First pass (read-only): locate source text and check if any peer actually differs
+    // First pass (read-only): locate source text and check if any peer differs bitwise
     int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
     size_t headerOffset = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
     uint8_t *basePtr = (uint8_t *)arrStorage + headerOffset;
 
     int64_t srcIndex = -1;
-    NSString *srcStr = nil;
+    uint8_t *srcElRead = NULL;
     for (int64_t i = 0; i < count; i++) {
         uint8_t *elPtr = basePtr + (size_t)i * elStride;
         if (*(uint64_t *)(elPtr + idOff) == gAMTextSyncCtx.sourceId) {
             if (*(uint8_t *)(elPtr + typeOff) == 1) {
                 srcIndex = i;
-                srcStr = AMBridgeSwiftStringToNSString(elPtr + textOff);
+                srcElRead = elPtr;
             }
             break;
         }
     }
-    if (srcIndex < 0 || !srcStr) return;
+    if (srcIndex < 0 || !srcElRead) return;
 
     BOOL anyDiff = NO;
     for (int64_t i = 0; i < count; i++) {
@@ -10273,8 +10266,8 @@ static void AMTextSyncEditCallback(void *scenePtr) {
         if (*(uint8_t *)(elPtr + typeOff) != 1) continue;
         uint64_t eid = *(uint64_t *)(elPtr + idOff);
         if (!AMIsIdInList(eid, gAMTextSyncCtx.groupIds, gAMTextSyncCtx.groupCount)) continue;
-        NSString *dstStr = AMBridgeSwiftStringToNSString(elPtr + textOff);
-        if (!dstStr || ![dstStr isEqualToString:srcStr]) {
+        if (memcmp(elPtr + textOff, srcElRead + textOff, 16) != 0 ||
+            memcmp(elPtr + labelOff, srcElRead + labelOff, 16) != 0) {
             anyDiff = YES;
             break;
         }
@@ -10314,9 +10307,16 @@ static void AMTextSyncEditCallback(void *scenePtr) {
         if (*(uint8_t *)(elPtr + typeOff) != 1) continue;
         uint64_t eid = *(uint64_t *)(elPtr + idOff);
         if (!AMIsIdInList(eid, gAMTextSyncCtx.groupIds, gAMTextSyncCtx.groupCount)) continue;
-        NSString *dstStr = AMBridgeSwiftStringToNSString(elPtr + textOff);
-        if (!dstStr || ![dstStr isEqualToString:srcStr]) {
+        BOOL changed = NO;
+        if (memcmp(elPtr + textOff, srcElPtr + textOff, 16) != 0) {
             AMCopySwiftStringAssign(elPtr + textOff, srcElPtr + textOff);
+            changed = YES;
+        }
+        if (memcmp(elPtr + labelOff, srcElPtr + labelOff, 16) != 0) {
+            AMCopySwiftStringAssign(elPtr + labelOff, srcElPtr + labelOff);
+            changed = YES;
+        }
+        if (changed) {
             *(int64_t *)(elPtr + modSerialOff) += 1;
             gAMTextSyncCtx.didMutate = YES;
         }
@@ -10549,11 +10549,18 @@ static void AMUpdateTextParentButtonForInspector(id inspectorVC) {
     }
 }
 
-static void AMTriggerTextParentSyncForCurrentSelection(void) {
-    UIViewController *inspector = gAMActiveEditingInspectorVC;
-    if (!inspector) return;
+static void AMTriggerTextParentSyncForVC(id preferredVC) {
     intptr_t slide = AMMainBinarySlide();
-    void *holder = AMLoadInspectorHolder(inspector, slide);
+    void *holder = NULL;
+    if (preferredVC) {
+        holder = AMLoadInspectorHolder(preferredVC, slide);
+    }
+    if (!holder && gAMActiveTextEditorVC) {
+        holder = AMLoadInspectorHolder(gAMActiveTextEditorVC, slide);
+    }
+    if (!holder && gAMActiveEditingInspectorVC) {
+        holder = AMLoadInspectorHolder(gAMActiveEditingInspectorVC, slide);
+    }
     if (!holder) return;
     uint64_t *selIds = NULL;
     NSUInteger selCount = 0;
@@ -10565,6 +10572,10 @@ static void AMTriggerTextParentSyncForCurrentSelection(void) {
     }
     if (selIds) free(selIds);
     AMSwiftRelease(holder, slide);
+}
+
+static void AMTriggerTextParentSyncForCurrentSelection(void) {
+    AMTriggerTextParentSyncForVC(nil);
 }
 
 static void AMOnTapTextParent(id self, SEL _cmd, UIButton *sender) {
@@ -10667,6 +10678,7 @@ static void AMHook_editNavPanelViewWillAppear(id self, SEL _cmd, BOOL animated) 
     }
     gAMActiveEditingInspectorVC = (UIViewController *)self;
     AMUpdateTextParentButtonForInspector(self);
+    AMTriggerTextParentSyncForVC(self);
 }
 
 static void AMHook_editNavPanelViewDidLayoutSubviews(id self, SEL _cmd) {
@@ -10677,18 +10689,67 @@ static void AMHook_editNavPanelViewDidLayoutSubviews(id self, SEL _cmd) {
     AMUpdateTextParentButtonForInspector(self);
 }
 
+static void AMHook_editTextPanelViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditTextPanelViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditTextPanelViewWillAppear)(self, _cmd, animated);
+    }
+    gAMActiveTextEditorVC = (UIViewController *)self;
+}
+
 static void AMHook_editTextPanelViewWillDisappear(id self, SEL _cmd, BOOL animated) {
-    AMTriggerTextParentSyncForCurrentSelection();
     if (gOrigEditTextPanelViewWillDisappear) {
         ((void (*)(id, SEL, BOOL))gOrigEditTextPanelViewWillDisappear)(self, _cmd, animated);
     }
+    AMTriggerTextParentSyncForVC(self);
+}
+
+static void AMHook_editTextPanelViewDidDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditTextPanelViewDidDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditTextPanelViewDidDisappear)(self, _cmd, animated);
+    }
+    AMTriggerTextParentSyncForVC(self);
+}
+
+static void AMHook_editTextPanelOnTapDone(id self, SEL _cmd, id sender) {
+    if (gOrigEditTextPanelOnTapDone) {
+        ((void (*)(id, SEL, id))gOrigEditTextPanelOnTapDone)(self, _cmd, sender);
+    }
+    AMTriggerTextParentSyncForVC(self);
+}
+
+static void AMHook_editTextPanelDidChangeText(id self, SEL _cmd, id arg) {
+    if (gOrigEditTextPanelDidChangeText) {
+        ((void (*)(id, SEL, id))gOrigEditTextPanelDidChangeText)(self, _cmd, arg);
+    }
+    AMTriggerTextParentSyncForVC(self);
+}
+
+static void AMHook_editTextInspectorViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditTextInspectorViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditTextInspectorViewWillAppear)(self, _cmd, animated);
+    }
+    gAMActiveTextEditorVC = (UIViewController *)self;
 }
 
 static void AMHook_editTextInspectorViewWillDisappear(id self, SEL _cmd, BOOL animated) {
-    AMTriggerTextParentSyncForCurrentSelection();
     if (gOrigEditTextInspectorViewWillDisappear) {
         ((void (*)(id, SEL, BOOL))gOrigEditTextInspectorViewWillDisappear)(self, _cmd, animated);
     }
+    AMTriggerTextParentSyncForVC(self);
+}
+
+static void AMHook_editTextInspectorViewDidDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditTextInspectorViewDidDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditTextInspectorViewDidDisappear)(self, _cmd, animated);
+    }
+    AMTriggerTextParentSyncForVC(self);
+}
+
+static void AMHook_editTextInspectorDidChangeText(id self, SEL _cmd, id arg) {
+    if (gOrigEditTextInspectorDidChangeText) {
+        ((void (*)(id, SEL, id))gOrigEditTextInspectorDidChangeText)(self, _cmd, arg);
+    }
+    AMTriggerTextParentSyncForVC(self);
 }
 
 static void AMHook_layerParentingWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell, NSIndexPath *indexPath) {
@@ -30211,19 +30272,47 @@ static void AlightMotionModsInit(void) {
                     (IMP)AMHook_editNavPanelViewDidLayoutSubviews,
                     &gOrigEditNavPanelViewDidLayoutSubviews);
     AMSwizzleMethod(@"_TtC12AlightMotion15EditTextPanelVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_editTextPanelViewWillAppear,
+                    &gOrigEditTextPanelViewWillAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion15EditTextPanelVC",
                     @"viewWillDisappear:",
                     (IMP)AMHook_editTextPanelViewWillDisappear,
                     &gOrigEditTextPanelViewWillDisappear);
+    AMSwizzleMethod(@"_TtC12AlightMotion15EditTextPanelVC",
+                    @"viewDidDisappear:",
+                    (IMP)AMHook_editTextPanelViewDidDisappear,
+                    &gOrigEditTextPanelViewDidDisappear);
+    AMSwizzleMethod(@"_TtC12AlightMotion15EditTextPanelVC",
+                    @"onTapDone:",
+                    (IMP)AMHook_editTextPanelOnTapDone,
+                    &gOrigEditTextPanelOnTapDone);
+    AMSwizzleMethod(@"_TtC12AlightMotion15EditTextPanelVC",
+                    @"didChangeText:",
+                    (IMP)AMHook_editTextPanelDidChangeText,
+                    &gOrigEditTextPanelDidChangeText);
+    AMSwizzleMethod(@"_TtC12AlightMotion19EditTextInspectorVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_editTextInspectorViewWillAppear,
+                    &gOrigEditTextInspectorViewWillAppear);
     AMSwizzleMethod(@"_TtC12AlightMotion19EditTextInspectorVC",
                     @"viewWillDisappear:",
                     (IMP)AMHook_editTextInspectorViewWillDisappear,
                     &gOrigEditTextInspectorViewWillDisappear);
+    AMSwizzleMethod(@"_TtC12AlightMotion19EditTextInspectorVC",
+                    @"viewDidDisappear:",
+                    (IMP)AMHook_editTextInspectorViewDidDisappear,
+                    &gOrigEditTextInspectorViewDidDisappear);
+    AMSwizzleMethod(@"_TtC12AlightMotion19EditTextInspectorVC",
+                    @"didChangeText:",
+                    (IMP)AMHook_editTextInspectorDidChangeText,
+                    &gOrigEditTextInspectorDidChangeText);
     [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
         uint64_t seq = ++gAMTextParentDebounceSeq;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (seq == gAMTextParentDebounceSeq) {
                 AMTriggerTextParentSyncForCurrentSelection();
             }
@@ -30234,6 +30323,9 @@ static void AlightMotionModsInit(void) {
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
         AMTriggerTextParentSyncForCurrentSelection();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            AMTriggerTextParentSyncForCurrentSelection();
+        });
     }];
     AMSwizzleMethod(@"_TtC12AlightMotion18MultiSelectorNavVC",
                     @"onTapExcludeGroup:",
@@ -30371,7 +30463,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-14";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-15";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
