@@ -21762,7 +21762,7 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 - (void)startTimers {
     [self.presenceTimer invalidate];
     [self.pingTimer invalidate];
-    __weak typeof(self) weakSelf = self;
+    __weak AMMultiplayerClient *weakSelf = self;
     self.presenceTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer * _Nonnull t) {
         (void)t;
         AMMultiplayerClient *s = weakSelf;
@@ -21796,7 +21796,7 @@ static void AMMPShowToast(NSString *message, UIColor *accent) {
 }
 
 - (void)receiveNextMessage {
-    __weak typeof(self) weakSelf = self;
+    __weak AMMultiplayerClient *weakSelf = self;
     NSURLSessionWebSocketTask *task = self.wsTask;
     if (!task) return;
     [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage * _Nullable message, NSError * _Nullable error) {
