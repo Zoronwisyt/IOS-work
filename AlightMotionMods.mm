@@ -10190,21 +10190,20 @@ static NSUInteger AMTextParentCollectGroup(uint64_t seedId, uint64_t **outIds) {
 
 static void AMCopySwiftStringAssign(void *destStrPtr, const void *srcStrPtr) {
     if (!destStrPtr || !srcStrPtr || destStrPtr == srcStrPtr) return;
-    static void *strMeta = NULL;
-    static void *(*assignWithCopyFn)(void *, const void *, void *) = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        strMeta = dlsym(RTLD_DEFAULT, "$sSSN");
-        if (strMeta) {
-            void *vwt = *(void **)((uint8_t *)strMeta - 8);
-            if (vwt) {
-                assignWithCopyFn = *(void *(**)(void *, const void *, void *))((uint8_t *)vwt + 0x18);
-            }
-        }
-    });
-    if (assignWithCopyFn && strMeta) {
-        assignWithCopyFn(destStrPtr, srcStrPtr, strMeta);
-    }
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*BridgeRetainFn)(uint64_t);
+    typedef void (*BridgeReleaseFn)(uint64_t);
+    BridgeRetainFn retainFn = (BridgeRetainFn)(0x1025bb41cULL + slide);
+    BridgeReleaseFn releaseFn = (BridgeReleaseFn)(0x1025bb404ULL + slide);
+
+    uint64_t newW0 = ((const uint64_t *)srcStrPtr)[0];
+    uint64_t newW1 = ((const uint64_t *)srcStrPtr)[1];
+    uint64_t oldW1 = ((const uint64_t *)destStrPtr)[1];
+
+    retainFn(newW1);
+    ((uint64_t *)destStrPtr)[0] = newW0;
+    ((uint64_t *)destStrPtr)[1] = newW1;
+    releaseFn(oldW1);
 }
 
 typedef struct {
@@ -30468,7 +30467,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-16";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-17";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
