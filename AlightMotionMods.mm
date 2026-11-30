@@ -10211,15 +10211,9 @@ typedef struct {
     uint64_t *groupIds;
     NSUInteger groupCount;
     BOOL didMutate;
-    uint64_t mutatedIds[64];
-    NSUInteger mutatedCount;
 } AMTextSyncEditContext;
 
 static AMTextSyncEditContext gAMTextSyncCtx;
-
-static void AMTextSyncNoOpCallback(void *scenePtr) {
-    (void)scenePtr;
-}
 
 static void AMTextSyncEditCallback(void *scenePtr) {
     if (!scenePtr || !gAMTextSyncCtx.groupIds || gAMTextSyncCtx.groupCount <= 1) return;
@@ -10329,9 +10323,6 @@ static int64_t gAMTextSyncModBump = 1000000;
             int64_t baseMod = (curMod > srcMod) ? curMod : srcMod;
             *(int64_t *)(elPtr + modSerialOff) = baseMod + (++gAMTextSyncModBump);
             gAMTextSyncCtx.didMutate = YES;
-            if (gAMTextSyncCtx.mutatedCount < 64) {
-                gAMTextSyncCtx.mutatedIds[gAMTextSyncCtx.mutatedCount++] = eid;
-            }
         }
     }
 }
@@ -10352,7 +10343,6 @@ static void AMSyncTextGroupFromSource(void *holder, uint64_t sourceId) {
     gAMTextSyncCtx.groupIds = groupIds;
     gAMTextSyncCtx.groupCount = groupCount;
     gAMTextSyncCtx.didMutate = NO;
-    gAMTextSyncCtx.mutatedCount = 0;
 
     intptr_t slide = AMMainBinarySlide();
     struct { uint64_t cb, holderPtr, fn; } peArgs = {
@@ -10377,52 +10367,18 @@ static void AMSyncTextGroupFromSource(void *holder, uint64_t sourceId) {
     );
 
     BOOL didMutate = gAMTextSyncCtx.didMutate;
-    NSUInteger mutatedCount = gAMTextSyncCtx.mutatedCount;
-    uint64_t localMutated[64];
-    if (mutatedCount > 0) {
-        memcpy(localMutated, gAMTextSyncCtx.mutatedIds, mutatedCount * sizeof(uint64_t));
-    }
     gAMTextSyncCtx.groupIds = NULL;
     gAMTextSyncCtx.groupCount = 0;
-    gAMTextSyncCtx.mutatedCount = 0;
     free(groupIds);
     gAMTextParentSyncInFlight = NO;
 
     if (didMutate) {
-        // Trigger native per-element render-node rebuild by briefly selecting each mutated peer
-        ptrdiff_t selOff = *(ptrdiff_t *)(0x103332390ULL + slide);
-        uint8_t *selSlot = (uint8_t *)holder + selOff;
-        uint8_t savedSel[9];
-        memcpy(savedSel, selSlot, 9);
-        for (NSUInteger m = 0; m < mutatedCount; m++) {
-            uint64_t peerId = localMutated[m];
-            memcpy(selSlot, &peerId, 8);
-            selSlot[8] = 0;
-            struct { uint64_t cb, holderPtr, fn; } nopArgs = {
-                (uint64_t)AMTextSyncNoOpCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + slide)
-            };
-            __asm__ volatile(
-                "mov x9, %0\n"
-                "mov w0, #4\n"
-                "mov x1, #0\n"
-                "mov w2, #2\n"
-                "ldr x3,  [x9, #0]\n"
-                "mov x4, #0\n"
-                "ldr x20, [x9, #8]\n"
-                "ldr x16, [x9, #16]\n"
-                "blr x16\n"
-                :
-                : "r"(&nopArgs)
-                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
-                  "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
-                  "x16", "x17", "x20", "x30", "memory",
-                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
-            );
-        }
-        memcpy(selSlot, savedSel, 9);
-
         int64_t curMs = AMReadHolderCurrentTime(holder, slide);
         AMPuppetSeekHolderToTimeMs(holder, curMs);
+        AMForceImmediatePreviewRedraw();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            AMForceImmediatePreviewRedraw();
+        });
     }
 }
 
@@ -30372,7 +30328,7 @@ static void AlightMotionModsInit(void) {
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
         uint64_t seq = ++gAMTextParentDebounceSeq;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (seq == gAMTextParentDebounceSeq) {
                 AMTriggerTextParentSyncForCurrentSelection();
             }
@@ -30523,7 +30479,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-19";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-20";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
