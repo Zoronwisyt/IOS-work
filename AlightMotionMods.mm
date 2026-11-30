@@ -10327,6 +10327,8 @@ static int64_t gAMTextSyncModBump = 1000000;
     }
 }
 
+static void AMPuppetSeekHolderToTimeMs(void *holder, int64_t timeMs);
+
 static void AMSyncTextGroupFromSource(void *holder, uint64_t sourceId) {
     if (!holder || sourceId == 0 || gAMTextParentSyncInFlight) return;
     uint64_t *groupIds = NULL;
@@ -10364,10 +10366,16 @@ static void AMSyncTextGroupFromSource(void *holder, uint64_t sourceId) {
           "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
     );
 
+    BOOL didMutate = gAMTextSyncCtx.didMutate;
     gAMTextSyncCtx.groupIds = NULL;
     gAMTextSyncCtx.groupCount = 0;
     free(groupIds);
     gAMTextParentSyncInFlight = NO;
+
+    if (didMutate) {
+        int64_t curMs = AMReadHolderCurrentTime(holder, slide);
+        AMPuppetSeekHolderToTimeMs(holder, curMs);
+    }
 }
 
 typedef struct {
@@ -30467,7 +30475,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-17";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-18";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
