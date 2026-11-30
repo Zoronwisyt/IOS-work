@@ -117,10 +117,210 @@ static BOOL AMItemUsesAMCompositor(AVPlayerItem *item) {
 
 static BOOL gAMIntroActive = NO;
 
+// ============================================================================
+// Preview-Only Playback Engine Optimizer (zero export hooks, zero XML edits)
+// ============================================================================
+
+static volatile NSInteger gAMPreviewThermalState = 0; // NSProcessInfoThermalState
+static volatile BOOL gAMPreviewLowPowerMode = NO;
+static volatile NSInteger gAMPreviewMaxScreenFPS = 60;
+static NSCache<NSString *, id<MTLLibrary>> *gAMPreviewShaderLibCache = nil;
+static os_unfair_lock gAMPreviewShaderCacheLock = OS_UNFAIR_LOCK_INIT;
+static IMP gOrigAVPlayerSetRate = NULL;
+static IMP gOrigCADisplayLinkWithTarget = NULL;
+static IMP gOrigMTLNewLibSync = NULL;
+static IMP gOrigMTLNewLibAsync = NULL;
+
+static void AMConfigurePreviewPlaybackItem(AVPlayer *player, AVPlayerItem *item) {
+    if (!item || !AMItemUsesAMCompositor(item)) return;
+    @try {
+        if (player && [player respondsToSelector:@selector(setAutomaticallyWaitsToMinimizeStalling:)]) {
+            player.automaticallyWaitsToMinimizeStalling = NO;
+        }
+        if ([item respondsToSelector:@selector(setPreferredForwardBufferDuration:)]) {
+            item.preferredForwardBufferDuration = 1.0;
+        }
+        if ([item respondsToSelector:@selector(setPreferredMaximumResolution:)]) {
+            NSInteger div = gPreviewDivisor;
+            if (div >= 2 && div <= 4) {
+                AVVideoComposition *vc = item.videoComposition;
+                CGSize rSize = vc ? vc.renderSize : CGSizeZero;
+                if (rSize.width >= 64.0 && rSize.height >= 64.0) {
+                    CGFloat scale = 1.0 / (CGFloat)div;
+                    CGFloat tw = fmax(540.0, floor(rSize.width * scale));
+                    CGFloat th = fmax(540.0, floor(rSize.height * scale));
+                    if (tw > rSize.width) tw = rSize.width;
+                    if (th > rSize.height) th = rSize.height;
+                    item.preferredMaximumResolution = CGSizeMake(tw, th);
+                } else {
+                    item.preferredMaximumResolution = CGSizeMake(1280.0, 720.0);
+                }
+            } else {
+                item.preferredMaximumResolution = CGSizeZero;
+            }
+        }
+    } @catch (__unused NSException *ex) {}
+}
+
+static NSString *AMPreviewShaderCacheKey(id dev, NSString *source, MTLCompileOptions *options) {
+    if (!source.length) return nil;
+    NSMutableString *sig = [NSMutableString stringWithCapacity:source.length + 144];
+    [sig appendFormat:@"dev:%lx|", (unsigned long)(uintptr_t)(__bridge void *)dev];
+    [sig appendString:source];
+    [sig appendString:@"|fm:"];
+    BOOL fm = options ? options.fastMathEnabled : YES;
+    [sig appendString:fm ? @"1" : @"0"];
+    [sig appendFormat:@"|lv:%lu", (unsigned long)(options ? options.languageVersion : 0)];
+    if (options && [options respondsToSelector:@selector(preserveInvariance)]) {
+        BOOL pi = ((BOOL (*)(id, SEL))objc_msgSend)(options, @selector(preserveInvariance));
+        [sig appendString:pi ? @"|pi:1" : @"|pi:0"];
+    }
+    if (options && options.preprocessorMacros.count > 0) {
+        NSArray<NSString *> *keys = [[options.preprocessorMacros allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in keys) {
+            [sig appendFormat:@"|%@=%@", k, options.preprocessorMacros[k]];
+        }
+    }
+    NSData *utf8 = [sig dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8) return nil;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(utf8.bytes, (CC_LONG)utf8.length, digest);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    static const char kHex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
+        hex[i * 2 + 1] = kHex[digest[i] & 0xF];
+    }
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    return [NSString stringWithUTF8String:hex];
+}
+
+typedef id<MTLLibrary> (*AMOrigMTLNewLibSyncFn)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
+static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, NSError **error) NS_RETURNS_RETAINED {
+    NSString *key = nil;
+    if (gAMPreviewShaderLibCache && source.length > 0) {
+        @try {
+            key = AMPreviewShaderCacheKey(self, source, options);
+            if (key) {
+                id<MTLLibrary> cached = nil;
+                os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+                @try {
+                    cached = [gAMPreviewShaderLibCache objectForKey:key];
+                    if (cached && ![cached respondsToSelector:@selector(newFunctionWithName:)]) {
+                        [gAMPreviewShaderLibCache removeObjectForKey:key];
+                        cached = nil;
+                    }
+                } @finally {
+                    os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+                }
+                if (cached) {
+                    return cached;
+                }
+            }
+        } @catch (__unused NSException *ex) {
+            key = nil;
+        }
+    }
+    id<MTLLibrary> lib = nil;
+    if (gOrigMTLNewLibSync) {
+        lib = ((AMOrigMTLNewLibSyncFn)gOrigMTLNewLibSync)(self, _cmd, source, options, error);
+    }
+    if (lib && key && gAMPreviewShaderLibCache && [lib respondsToSelector:@selector(newFunctionWithName:)]) {
+        @try {
+            os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+            @try {
+                [gAMPreviewShaderLibCache setObject:lib forKey:key];
+            } @finally {
+                os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    return lib;
+}
+
+static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, MTLNewLibraryCompletionHandler completionHandler) {
+    NSString *key = nil;
+    if (gAMPreviewShaderLibCache && source.length > 0) {
+        @try {
+            key = AMPreviewShaderCacheKey(self, source, options);
+            if (key) {
+                id<MTLLibrary> cached = nil;
+                os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+                @try {
+                    cached = [gAMPreviewShaderLibCache objectForKey:key];
+                    if (cached && ![cached respondsToSelector:@selector(newFunctionWithName:)]) {
+                        [gAMPreviewShaderLibCache removeObjectForKey:key];
+                        cached = nil;
+                    }
+                } @finally {
+                    os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+                }
+                if (cached) {
+                    if (completionHandler) {
+                        completionHandler(cached, nil);
+                    }
+                    return;
+                }
+            }
+        } @catch (__unused NSException *ex) {
+            key = nil;
+        }
+    }
+    MTLNewLibraryCompletionHandler wrapped = completionHandler;
+    if (key && gAMPreviewShaderLibCache) {
+        NSString *capturedKey = [key copy];
+        wrapped = ^(id<MTLLibrary> lib, NSError *err) {
+            if (lib && !err && [lib respondsToSelector:@selector(newFunctionWithName:)]) {
+                @try {
+                    os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+                    @try {
+                        [gAMPreviewShaderLibCache setObject:lib forKey:capturedKey];
+                    } @finally {
+                        os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+                    }
+                } @catch (__unused NSException *ex) {}
+            }
+            if (completionHandler) {
+                completionHandler(lib, err);
+            }
+        };
+    }
+    if (gOrigMTLNewLibAsync) {
+        ((void (*)(id, SEL, NSString *, MTLCompileOptions *, MTLNewLibraryCompletionHandler))gOrigMTLNewLibAsync)(self, _cmd, source, options, wrapped);
+    }
+}
+
+static CADisplayLink *AMHook_caDisplayLinkWithTarget(id self, SEL _cmd, id target, SEL sel) {
+    CADisplayLink *dl = nil;
+    if (gOrigCADisplayLinkWithTarget) {
+        dl = ((CADisplayLink *(*)(id, SEL, id, SEL))gOrigCADisplayLinkWithTarget)(self, _cmd, target, sel);
+    }
+    if (!dl) return dl;
+    @try {
+        BOOL criticalOrLPM = (gAMPreviewThermalState >= NSProcessInfoThermalStateCritical || gAMPreviewLowPowerMode);
+        BOOL isProMotion = (gAMPreviewMaxScreenFPS >= 90);
+        if (criticalOrLPM || isProMotion || gAMPreviewThermalState >= NSProcessInfoThermalStateSerious) {
+            if (@available(iOS 15.0, *)) {
+                if (criticalOrLPM) {
+                    dl.preferredFrameRateRange = CAFrameRateRangeMake(15.0f, 30.0f, 30.0f);
+                } else if (gAMPreviewThermalState >= NSProcessInfoThermalStateSerious) {
+                    dl.preferredFrameRateRange = CAFrameRateRangeMake(24.0f, 48.0f, 48.0f);
+                } else {
+                    dl.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
+                }
+            } else {
+                dl.preferredFramesPerSecond = criticalOrLPM ? 30 : 60;
+            }
+        }
+    } @catch (__unused NSException *ex) {}
+    return dl;
+}
+
 static void AMTrackPlayerIfPreview(AVPlayer *player, AVPlayerItem *item) {
     if (!player || gAMIntroActive) return;
     if (AMItemUsesAMCompositor(item)) {
         item.audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmVarispeed;
+        AMConfigurePreviewPlaybackItem(player, item);
     }
     if (AMItemUsesAMCompositor(item) || AMItemUsesAMCompositor(player.currentItem)) {
         gActivePreviewPlayer = player;
@@ -149,6 +349,89 @@ static void *AMHook_initWithPlayerItem(void *selfPtr, SEL _cmd, AVPlayerItem *it
 
 static volatile int64_t gAMCompositorStartCount = 0;
 static volatile BOOL gAMPreviewPlayerPaused = YES;
+
+static void AMHook_avPlayerSetRate(id self, SEL _cmd, float rate) {
+    if (gOrigAVPlayerSetRate) {
+        ((void (*)(id, SEL, float))gOrigAVPlayerSetRate)(self, _cmd, rate);
+    }
+    AVPlayer *p = (AVPlayer *)self;
+    if (p == gActivePreviewPlayer || AMItemUsesAMCompositor(p.currentItem)) {
+        gAMPreviewPlayerPaused = (rate == 0.0f);
+    }
+}
+
+static void AMInstallPreviewEngineOptimizer(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSProcessInfo *pi = [NSProcessInfo processInfo];
+        gAMPreviewThermalState = (NSInteger)pi.thermalState;
+        gAMPreviewLowPowerMode = pi.lowPowerModeEnabled;
+        if ([UIScreen mainScreen]) {
+            NSInteger fps = [UIScreen mainScreen].maximumFramesPerSecond;
+            if (fps > 0) gAMPreviewMaxScreenFPS = fps;
+        }
+
+        gAMPreviewShaderLibCache = [[NSCache alloc] init];
+        gAMPreviewShaderLibCache.countLimit = 192;
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            gAMPreviewThermalState = (NSInteger)[NSProcessInfo processInfo].thermalState;
+        }];
+        [nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            gAMPreviewLowPowerMode = [NSProcessInfo processInfo].lowPowerModeEnabled;
+        }];
+        [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+            @try {
+                [gAMPreviewShaderLibCache removeAllObjects];
+            } @finally {
+                os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+            }
+        }];
+
+        // Track AVPlayer playback state (paused vs playing) without locking
+        Class avPlayerCls = [AVPlayer class];
+        Method mRate = class_getInstanceMethod(avPlayerCls, @selector(setRate:));
+        if (mRate) {
+            gOrigAVPlayerSetRate = method_setImplementation(mRate, (IMP)AMHook_avPlayerSetRate);
+        }
+
+        // ProMotion / Thermal CADisplayLink frame pacing for smoother preview compositor headroom
+        Class dlMeta = object_getClass([CADisplayLink class]);
+        if (dlMeta) {
+            Method mDL = class_getInstanceMethod(dlMeta, @selector(displayLinkWithTarget:selector:));
+            if (mDL) {
+                gOrigCADisplayLinkWithTarget = method_setImplementation(mDL, (IMP)AMHook_caDisplayLinkWithTarget);
+            }
+        }
+
+        // Lossless MTLLibrary compilation cache (bit-identical Metal libraries, NS_RETURNS_RETAINED safe)
+        @try {
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            if (dev) {
+                Class devCls = object_getClass(dev);
+                Method mSync = class_getInstanceMethod(devCls, @selector(newLibraryWithSource:options:error:));
+                if (mSync) {
+                    gOrigMTLNewLibSync = method_setImplementation(mSync, (IMP)AMHook_mtlNewLibSync);
+                }
+                Method mAsync = class_getInstanceMethod(devCls, @selector(newLibraryWithSource:options:completionHandler:));
+                if (mAsync) {
+                    gOrigMTLNewLibAsync = method_setImplementation(mAsync, (IMP)AMHook_mtlNewLibAsync);
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    });
+}
 static IMP gOrigAVCompReqFinishFrame = NULL;
 static IMP gOrigAVCompReqFinishCancel = NULL;
 static IMP gOrigAVCompReqFinishError = NULL;
@@ -424,6 +707,10 @@ static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
             id compObj = (__bridge id)compImplPtr;
             if (object_getClass(compObj) == gCompositorMetalClass) {
                 NSInteger div = isExportRequest ? 1 : gPreviewDivisor;
+                if (!isExportRequest && !gAMPreviewPlayerPaused &&
+                    gAMPreviewThermalState >= NSProcessInfoThermalStateCritical && div == 1) {
+                    div = 2;
+                }
                 if (div < 1 || div > 4) div = 1;
                 uint8_t *base = (uint8_t *)compImplPtr;
                 *(uint8_t *)(base + gDynaResOffset) = (div > 1) ? 1 : 0;
@@ -465,6 +752,10 @@ static const void *kAMQualityButtonAssocKey = &kAMQualityButtonAssocKey;
     gPreviewDivisor = (gPreviewDivisor % 4) + 1;
     [[NSUserDefaults standardUserDefaults] setInteger:gPreviewDivisor forKey:kAMPreviewQualityKey];
     [self styleQualityButton:btn];
+    AVPlayer *p = AMResolveActivePreviewPlayer();
+    if (p && p.currentItem) {
+        AMConfigurePreviewPlaybackItem(p, p.currentItem);
+    }
     AMForceImmediatePreviewRedraw();
     UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [haptic impactOccurred];
@@ -27586,6 +27877,7 @@ static void AlightMotionModsInit(void) {
                     (IMP)AMHook_appAttestAttestKey,
                     &gOrigAppAttestAttestKey);
     AMInstallSideStoreStabilityGuard();
+    AMInstallPreviewEngineOptimizer();
 
     // Module 9B: Multi-Font & Files Paste/Import Crash Fix
     AMSwizzleMethod(@"NSFileManager",
@@ -27633,7 +27925,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-23";
+                static NSString *const kAMModBuildVersion = @"2026.11.30-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
