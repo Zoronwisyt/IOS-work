@@ -24010,10 +24010,11 @@ static void AMOpticalFlowRecordVideoTrackInsert(AVMutableCompositionTrack *compT
 
     os_unfair_lock_lock(&gAMOFTrackLock);
     if (!gAMOFTrackSegs) gAMOFTrackSegs = [NSMutableArray array];
-    // Replace any stale segment on same (trackPtr, compStart)
+    // Evict stale segments from prior compositions reusing the same trackID, or same (trackPtr, compStart)
     for (NSInteger i = (NSInteger)gAMOFTrackSegs.count - 1; i >= 0; --i) {
         AMOpticalFlowTrackSeg *old = gAMOFTrackSegs[i];
-        if (old.trackPtr == seg.trackPtr && fabs(old.compStartSec - seg.compStartSec) < 0.01) {
+        if ((old.trackID == seg.trackID && old.trackPtr != seg.trackPtr) ||
+            (old.trackPtr == seg.trackPtr && fabs(old.compStartSec - seg.compStartSec) < 0.01)) {
             [gAMOFTrackSegs removeObjectAtIndex:(NSUInteger)i];
         }
     }
@@ -25531,6 +25532,8 @@ static double AMTimeRemapEvalCurve(AMTimeRemapEntry *entry, double compNorm, dou
 - (BOOL)hasAnyEnabled;
 - (AMTimeRemapEntry *)resolveVideoOrGroupForAssetKey:(NSString *)assetKey
                                           compTimeMs:(int64_t)compTimeMs
+                                     segCompStartSec:(double)segCompStartSec
+                                       segCompDurSec:(double)segCompDurSec
                                       outIsFromGroup:(BOOL *)outIsFromGroup;
 - (AMTimeRemapEntry *)resolveGroupForElementId:(uint64_t)elementId;
 @end
@@ -25750,37 +25753,40 @@ static double AMTimeRemapEvalCurve(AMTimeRemapEntry *entry, double compNorm, dou
 
 - (AMTimeRemapEntry *)resolveVideoOrGroupForAssetKey:(NSString *)assetKey
                                           compTimeMs:(int64_t)compTimeMs
+                                     segCompStartSec:(double)segCompStartSec
+                                       segCompDurSec:(double)segCompDurSec
                                       outIsFromGroup:(BOOL *)outIsFromGroup
 {
     if (outIsFromGroup) *outIsFromGroup = NO;
     AMTimeRemapEntry *found = nil;
     BOOL fromGroup = NO;
+    int64_t segStartMs = (int64_t)llround(segCompStartSec * 1000.0);
+    int64_t segEndMs = (int64_t)llround((segCompStartSec + segCompDurSec) * 1000.0);
     os_unfair_lock_lock(&_lock);
-    // 1. Direct video layer match (assetKey + time window)
+    // 1. Direct video layer match (assetKey + exact segment bounds so copied/pasted clips don't hijack each other)
     if (assetKey.length > 0) {
         for (AMTimeRemapEntry *e in _byElementId.allValues) {
             if (!e.enabled || e.isGroup || e.keyframes.count < 2) continue;
             if (e.assetKey.length > 0 && [e.assetKey isEqualToString:assetKey]) {
                 if (e.endTimeMs > e.startTimeMs) {
-                    if (compTimeMs >= e.startTimeMs - 50 && compTimeMs <= e.endTimeMs + 50) {
+                    if (compTimeMs >= e.startTimeMs - 50 && compTimeMs <= e.endTimeMs + 50 &&
+                        llabs(segStartMs - e.startTimeMs) <= 150 &&
+                        llabs(segEndMs - e.endTimeMs) <= 150) {
                         found = [e copy];
                         fromGroup = NO;
                         break;
                     }
-                } else {
-                    found = [e copy];
-                    fromGroup = NO;
-                    break;
                 }
             }
         }
     }
-    // 2. Fallback: active Group layer covering compTimeMs (propagates Group Time Remap to nested videos)
+    // 2. Fallback: active Group layer enclosing the segment (propagates Group Time Remap to nested videos)
     if (!found) {
         for (AMTimeRemapEntry *e in _byElementId.allValues) {
             if (!e.enabled || !e.isGroup || e.keyframes.count < 2) continue;
             if (e.endTimeMs > e.startTimeMs &&
-                compTimeMs >= e.startTimeMs - 50 && compTimeMs <= e.endTimeMs + 50) {
+                compTimeMs >= e.startTimeMs - 50 && compTimeMs <= e.endTimeMs + 50 &&
+                segStartMs >= e.startTimeMs - 150 && segEndMs <= e.endTimeMs + 150) {
                 found = [e copy];
                 fromGroup = YES;
                 break;
@@ -25823,6 +25829,8 @@ static BOOL AMTimeRemapResolveVideoSourceSec(NSString *assetKey,
     BOOL fromGroup = NO;
     AMTimeRemapEntry *entry = [[AMTimeRemapStore shared] resolveVideoOrGroupForAssetKey:assetKey
                                                                              compTimeMs:compTimeMs
+                                                                        segCompStartSec:segCompStartSec
+                                                                          segCompDurSec:segCompDurSec
                                                                          outIsFromGroup:&fromGroup];
     if (!entry) return NO;
 
@@ -25864,10 +25872,13 @@ static BOOL AMTimeRemapTryInsertAudioTrack(AVMutableCompositionTrack *compTrack,
     if (!assetKey.length) return NO;
 
     double compStartSec = CMTIME_IS_NUMERIC(atTime) ? CMTimeGetSeconds(atTime) : 0.0;
+    double srcDurSec = CMTIME_IS_NUMERIC(srcRange.duration) ? CMTimeGetSeconds(srcRange.duration) : 0.0;
     int64_t compMs = (int64_t)llround(compStartSec * 1000.0);
     BOOL fromGroup = NO;
     AMTimeRemapEntry *entry = [[AMTimeRemapStore shared] resolveVideoOrGroupForAssetKey:assetKey
                                                                              compTimeMs:compMs + 25
+                                                                        segCompStartSec:compStartSec
+                                                                          segCompDurSec:srcDurSec
                                                                          outIsFromGroup:&fromGroup];
     if (!entry || fromGroup) return NO;
 
@@ -27622,7 +27633,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.29-22";
+                static NSString *const kAMModBuildVersion = @"2026.11.29-23";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
