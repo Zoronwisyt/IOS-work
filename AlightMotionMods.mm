@@ -138,7 +138,8 @@ static void AMConfigurePreviewPlaybackItem(AVPlayer *player, AVPlayerItem *item)
             player.automaticallyWaitsToMinimizeStalling = NO;
         }
         if ([item respondsToSelector:@selector(setPreferredForwardBufferDuration:)]) {
-            item.preferredForwardBufferDuration = 1.0;
+            // Keep default 0.0 (auto) so AVFoundation does not queue 30-60 full-res compositor frames ahead
+            item.preferredForwardBufferDuration = 0.0;
         }
         if ([item respondsToSelector:@selector(setPreferredMaximumResolution:)]) {
             NSInteger div = gPreviewDivisor;
@@ -299,12 +300,10 @@ static CADisplayLink *AMHook_caDisplayLinkWithTarget(id self, SEL _cmd, id targe
     @try {
         BOOL criticalOrLPM = (gAMPreviewThermalState >= NSProcessInfoThermalStateCritical || gAMPreviewLowPowerMode);
         BOOL isProMotion = (gAMPreviewMaxScreenFPS >= 90);
-        if (criticalOrLPM || isProMotion || gAMPreviewThermalState >= NSProcessInfoThermalStateSerious) {
+        if (criticalOrLPM || isProMotion) {
             if (@available(iOS 15.0, *)) {
                 if (criticalOrLPM) {
                     dl.preferredFrameRateRange = CAFrameRateRangeMake(15.0f, 30.0f, 30.0f);
-                } else if (gAMPreviewThermalState >= NSProcessInfoThermalStateSerious) {
-                    dl.preferredFrameRateRange = CAFrameRateRangeMake(24.0f, 48.0f, 48.0f);
                 } else {
                     dl.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
                 }
@@ -486,13 +485,17 @@ static AVPlayer *AMResolveActivePreviewPlayer(void) {
     return cached;
 }
 
-static BOOL gAMLiveRedrawInFlight = NO;
+static volatile BOOL gAMLiveRedrawInFlight = NO;
 static BOOL gAMLiveRedrawPending = NO;
 static uint64_t gAMLiveRedrawSeq = 0;
 
 static void AMRequestCoalescedPreviewRedraw(void);
 
 static void AMNotifyCompositorRequestFinished(void) {
+    // Fast-path: avoid 60/sec main-queue dispatches during normal preview playback
+    if (__builtin_expect(!__atomic_load_n(&gAMLiveRedrawInFlight, __ATOMIC_RELAXED), 1)) {
+        return;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gAMLiveRedrawInFlight) return;
         gAMLiveRedrawInFlight = NO;
@@ -518,11 +521,7 @@ static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
     }
     BOOL hasTransfer = NO;
     if (@available(iOS 15.0, *)) {
-        CFTypeRef existing = CVBufferCopyAttachment(frame, kCVImageBufferTransferFunctionKey, NULL);
-        if (existing) {
-            hasTransfer = YES;
-            CFRelease(existing);
-        }
+        hasTransfer = CVBufferHasAttachment(frame, kCVImageBufferTransferFunctionKey);
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -707,10 +706,6 @@ static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
             id compObj = (__bridge id)compImplPtr;
             if (object_getClass(compObj) == gCompositorMetalClass) {
                 NSInteger div = isExportRequest ? 1 : gPreviewDivisor;
-                if (!isExportRequest && !gAMPreviewPlayerPaused &&
-                    gAMPreviewThermalState >= NSProcessInfoThermalStateCritical && div == 1) {
-                    div = 2;
-                }
                 if (div < 1 || div > 4) div = 1;
                 uint8_t *base = (uint8_t *)compImplPtr;
                 *(uint8_t *)(base + gDynaResOffset) = (div > 1) ? 1 : 0;
@@ -11994,9 +11989,16 @@ typedef struct {
 } AMPuppetPendingEncoder;
 
 static thread_local AMPuppetPendingEncoder gAMPendingPuppetEnc = { nil, 0, -1, 0, 0, {0} };
+static volatile BOOL gAMPuppetAnySlotActive = NO;
 static IMP gOrigMTLSetFragmentBytes = NULL;
 
 static void AMHook_mtlSetFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
+    if (__builtin_expect(!__atomic_load_n(&gAMPuppetAnySlotActive, __ATOMIC_RELAXED) && !gAMPuppetPanelVisible, 1)) {
+        if (gOrigMTLSetFragmentBytes) {
+            ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))gOrigMTLSetFragmentBytes)(self, _cmd, bytes, length, index);
+        }
+        return;
+    }
     if (index == 0 && bytes != NULL && length >= 276 && length <= 512) {
         const float *f = (const float *)bytes;
         int maxScan = (int)(length / sizeof(float));
@@ -12300,12 +12302,14 @@ static void AMInstallPuppetMetalHook(void) {
 
 - (void)syncAllToRuntime {
     os_unfair_lock_lock(&gAMPuppetRuntimeLock);
+    BOOL anyActive = NO;
     for (int s = 1; s <= kAMPuppetMaxSlots; ++s) {
         AMPuppetSlotRuntime *rt = &gAMPuppetSlots[s];
         memset(rt, 0, sizeof(*rt));
         NSDictionary *d = _slots[[NSString stringWithFormat:@"%d", s]];
         if (!d) continue;
         rt->active = YES;
+        anyActive = YES;
         rt->elementId = [d[@"elementId"] unsignedLongLongValue];
         rt->startTimeMs = [d[@"startTimeMs"] longLongValue];
         rt->endTimeMs = [d[@"endTimeMs"] longLongValue];
@@ -12344,6 +12348,7 @@ static void AMInstallPuppetMetalHook(void) {
             }
         }
     }
+    __atomic_store_n(&gAMPuppetAnySlotActive, anyActive, __ATOMIC_RELAXED);
     os_unfair_lock_unlock(&gAMPuppetRuntimeLock);
 }
 
@@ -24104,7 +24109,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.30-3";
+                static NSString *const kAMModBuildVersion = @"2026.11.30-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
