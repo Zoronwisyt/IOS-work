@@ -38,9 +38,21 @@
 #import <dlfcn.h>
 #import <sys/xattr.h>
 #import <mach-o/dyld.h>
+#import <time.h>
 
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
+static NSString *const kAMPreviewAdaptiveKey = @"AMModPreviewAdaptiveMode";
 static NSInteger gPreviewDivisor = 1; // 1=Full, 2=Half, 3=Third, 4=Quarter
+static volatile BOOL gPreviewAdaptiveMode = NO;
+static volatile NSInteger gAdaptiveDivisor = 1;
+static __weak UIButton *gAMActiveQualityButton = nil;
+static volatile BOOL gAMInProjectEditor = NO;
+
+static inline NSInteger AMCurrentEffectivePreviewDivisor(void) {
+    NSInteger d = gPreviewAdaptiveMode ? gAdaptiveDivisor : gPreviewDivisor;
+    if (d < 1 || d > 4) d = 1;
+    return d;
+}
 
 static __weak AVPlayer *gActivePreviewPlayer = nil;
 static IMP gOrigReplaceCurrentItem = NULL;
@@ -82,6 +94,50 @@ static UIColor *AMSettingsPillColor(void) {
 
 static UIColor *AMSettingsTextColor(void) {
     return [UIColor colorWithRed:0.09 green:0.10 blue:0.14 alpha:1.0];
+}
+
+// Homepage Grey Theme palette (replaces original white homepage UI while keeping dark text legible)
+static UIColor *AMHomepageGreyBgColor(void) {
+    return [UIColor colorWithRed:0.784 green:0.792 blue:0.812 alpha:1.0]; // #C8CACF
+}
+
+static UIColor *AMHomepageGreySurfaceColor(void) {
+    return [UIColor colorWithRed:0.835 green:0.843 blue:0.863 alpha:1.0]; // #D5D7DC
+}
+
+static UIColor *AMHomepageGreyBarColor(void) {
+    return [UIColor colorWithRed:0.745 green:0.753 blue:0.776 alpha:1.0]; // #BEC0C6
+}
+
+static BOOL AMIsNearWhiteCGColor(CGColorRef cg) {
+    if (!cg) return NO;
+    CGFloat a = CGColorGetAlpha(cg);
+    if (a < 0.85) return NO;
+    size_t n = CGColorGetNumberOfComponents(cg);
+    const CGFloat *c = CGColorGetComponents(cg);
+    if (!c) return NO;
+    CGFloat r = 0, g = 0, b = 0;
+    if (n == 2) {
+        r = g = b = c[0];
+    } else if (n >= 4) {
+        r = c[0]; g = c[1]; b = c[2];
+    } else {
+        return NO;
+    }
+    return (r >= 0.90 && g >= 0.90 && b >= 0.90 && fabs(r - g) < 0.06 && fabs(g - b) < 0.06);
+}
+
+static BOOL AMIsNearWhiteColor(UIColor *color) {
+    if (!color) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+        return (a >= 0.85 && r >= 0.90 && g >= 0.90 && b >= 0.90 && fabs(r - g) < 0.06 && fabs(g - b) < 0.06);
+    }
+    CGFloat w = 0;
+    if ([color getWhite:&w alpha:&a]) {
+        return (a >= 0.85 && w >= 0.90);
+    }
+    return AMIsNearWhiteCGColor(color.CGColor);
 }
 
 static UIFont *AMThemeFont(CGFloat size, UIFontWeight weight) {
@@ -507,7 +563,190 @@ static void AMNotifyCompositorRequestFinished(void) {
 }
 
 static BOOL AMFullPreviewParityActive(void) {
-    return (gPreviewDivisor == 1);
+    return (AMCurrentEffectivePreviewDivisor() == 1);
+}
+
+// ============================================================================
+// Live Adaptive Resolution Engine (measures per-frame compositor render latency)
+// ============================================================================
+typedef struct {
+    uintptr_t reqKey;
+    uint64_t startNs;
+} AMAdaptiveInFlightSlot;
+
+static os_unfair_lock gAMAdaptiveLock = OS_UNFAIR_LOCK_INIT;
+static AMAdaptiveInFlightSlot gAMAdaptiveSlots[16] = {};
+static double gAMAdaptiveEmaMs = 0.0;
+static int gAMAdaptiveSlowStreak = 0;
+static int gAMAdaptiveFastStreak = 0;
+static uint64_t gAMAdaptiveLastStepNs = 0;
+static uint64_t gAMAdaptiveLastStartNs = 0;
+static uint64_t gAMAdaptiveIdleSeq = 0;
+
+static void AMRefreshVisibleQualityButtonAsync(void);
+
+static void AMAdaptiveResReset(NSInteger initialDiv) {
+    if (initialDiv < 1 || initialDiv > 4) initialDiv = 1;
+    os_unfair_lock_lock(&gAMAdaptiveLock);
+    memset(gAMAdaptiveSlots, 0, sizeof(gAMAdaptiveSlots));
+    gAMAdaptiveEmaMs = 0.0;
+    gAMAdaptiveSlowStreak = 0;
+    gAMAdaptiveFastStreak = 0;
+    gAMAdaptiveLastStepNs = 0;
+    gAMAdaptiveLastStartNs = 0;
+    gAMAdaptiveIdleSeq++;
+    gAdaptiveDivisor = initialDiv;
+    os_unfair_lock_unlock(&gAMAdaptiveLock);
+}
+
+static void AMAdaptiveResRecordStart(id request) {
+    if (!request || !gPreviewAdaptiveMode) return;
+    uintptr_t key = (uintptr_t)(__bridge const void *)request;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gAMAdaptiveLock);
+    gAMAdaptiveLastStartNs = nowNs;
+    gAMAdaptiveIdleSeq++;
+    int emptyIdx = -1;
+    int oldestIdx = 0;
+    uint64_t oldestNs = UINT64_MAX;
+    for (int i = 0; i < 16; i++) {
+        if (gAMAdaptiveSlots[i].reqKey == key) {
+            gAMAdaptiveSlots[i].startNs = nowNs;
+            os_unfair_lock_unlock(&gAMAdaptiveLock);
+            return;
+        }
+        if (gAMAdaptiveSlots[i].reqKey == 0 && emptyIdx < 0) {
+            emptyIdx = i;
+        }
+        if (gAMAdaptiveSlots[i].startNs < oldestNs) {
+            oldestNs = gAMAdaptiveSlots[i].startNs;
+            oldestIdx = i;
+        }
+    }
+    int slot = (emptyIdx >= 0) ? emptyIdx : oldestIdx;
+    gAMAdaptiveSlots[slot].reqKey = key;
+    gAMAdaptiveSlots[slot].startNs = nowNs;
+    os_unfair_lock_unlock(&gAMAdaptiveLock);
+}
+
+static void AMAdaptiveResClearRequest(id request) {
+    if (!request) return;
+    uintptr_t key = (uintptr_t)(__bridge const void *)request;
+    os_unfair_lock_lock(&gAMAdaptiveLock);
+    for (int i = 0; i < 16; i++) {
+        if (gAMAdaptiveSlots[i].reqKey == key) {
+            gAMAdaptiveSlots[i].reqKey = 0;
+            gAMAdaptiveSlots[i].startNs = 0;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gAMAdaptiveLock);
+}
+
+static void AMAdaptiveResRecordFinish(id request, BOOL isExport) {
+    if (!request) return;
+    uintptr_t key = (uintptr_t)(__bridge const void *)request;
+    uint64_t startNs = 0;
+    os_unfair_lock_lock(&gAMAdaptiveLock);
+    for (int i = 0; i < 16; i++) {
+        if (gAMAdaptiveSlots[i].reqKey == key) {
+            startNs = gAMAdaptiveSlots[i].startNs;
+            gAMAdaptiveSlots[i].reqKey = 0;
+            gAMAdaptiveSlots[i].startNs = 0;
+            break;
+        }
+    }
+    if (isExport || !gPreviewAdaptiveMode || startNs == 0) {
+        os_unfair_lock_unlock(&gAMAdaptiveLock);
+        return;
+    }
+
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    double frameMs = (nowNs > startNs) ? ((double)(nowNs - startNs) / 1000000.0) : 0.0;
+    if (frameMs <= 0.1 || frameMs > 2500.0) {
+        os_unfair_lock_unlock(&gAMAdaptiveLock);
+        return;
+    }
+
+    gAMAdaptiveEmaMs = (gAMAdaptiveEmaMs <= 0.0) ? frameMs : (gAMAdaptiveEmaMs * 0.72 + frameMs * 0.28);
+
+    BOOL thermalTight = (gAMPreviewThermalState >= NSProcessInfoThermalStateSerious || gAMPreviewLowPowerMode);
+    NSInteger curDiv = gAdaptiveDivisor;
+    if (curDiv < 1 || curDiv > 4) curDiv = 1;
+    NSInteger newDiv = curDiv;
+
+    double slowThresh = thermalTight ? 21.0 : 27.0;
+    double spikeThresh = thermalTight ? 42.0 : 52.0;
+    double fastThresh = (curDiv <= 2) ? (thermalTight ? 8.5 : 10.5) : (thermalTight ? 10.5 : 13.0);
+
+    if (curDiv < 4) {
+        if (frameMs >= spikeThresh) {
+            if (gAMAdaptiveLastStepNs == 0 || (nowNs - gAMAdaptiveLastStepNs) >= 180000000ULL) {
+                newDiv = curDiv + 1;
+                gAMAdaptiveSlowStreak = 0;
+                gAMAdaptiveFastStreak = 0;
+                gAMAdaptiveEmaMs = frameMs * 0.55;
+                gAMAdaptiveLastStepNs = nowNs;
+            }
+        } else if (frameMs >= slowThresh || gAMAdaptiveEmaMs >= slowThresh) {
+            gAMAdaptiveSlowStreak++;
+            gAMAdaptiveFastStreak = 0;
+            if (gAMAdaptiveSlowStreak >= 2 && (gAMAdaptiveLastStepNs == 0 || (nowNs - gAMAdaptiveLastStepNs) >= 220000000ULL)) {
+                newDiv = curDiv + 1;
+                gAMAdaptiveSlowStreak = 0;
+                gAMAdaptiveEmaMs = frameMs * 0.60;
+                gAMAdaptiveLastStepNs = nowNs;
+            }
+        }
+    }
+
+    if (newDiv == curDiv && curDiv > 1) {
+        if (frameMs <= fastThresh && gAMAdaptiveEmaMs <= fastThresh) {
+            gAMAdaptiveSlowStreak = 0;
+            gAMAdaptiveFastStreak++;
+            if (gAMAdaptiveFastStreak >= 14 && (nowNs - gAMAdaptiveLastStepNs) >= 750000000ULL) {
+                newDiv = curDiv - 1;
+                gAMAdaptiveFastStreak = 0;
+                gAMAdaptiveLastStepNs = nowNs;
+            }
+        } else if (frameMs < slowThresh) {
+            gAMAdaptiveSlowStreak = 0;
+            if (gAMAdaptiveFastStreak > 0) gAMAdaptiveFastStreak--;
+        }
+    }
+
+    BOOL changed = (newDiv != curDiv);
+    if (changed) {
+        gAdaptiveDivisor = newDiv;
+    }
+
+    BOOL schedulePausedRestore = (gAMPreviewPlayerPaused && gAdaptiveDivisor > 1);
+    uint64_t capturedSeq = gAMAdaptiveIdleSeq;
+    os_unfair_lock_unlock(&gAMAdaptiveLock);
+
+    if (changed) {
+        AMRefreshVisibleQualityButtonAsync();
+    }
+
+    if (schedulePausedRestore) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(240 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (!gPreviewAdaptiveMode || !gAMPreviewPlayerPaused) return;
+            BOOL shouldRestore = NO;
+            os_unfair_lock_lock(&gAMAdaptiveLock);
+            if (gAMAdaptiveIdleSeq == capturedSeq && gAdaptiveDivisor > 1) {
+                gAdaptiveDivisor = 1;
+                gAMAdaptiveSlowStreak = 0;
+                gAMAdaptiveFastStreak = 0;
+                gAMAdaptiveEmaMs = 0.0;
+                shouldRestore = YES;
+            }
+            os_unfair_lock_unlock(&gAMAdaptiveLock);
+            if (shouldRestore) {
+                AMRefreshVisibleQualityButtonAsync();
+                AMRequestCoalescedPreviewRedraw();
+            }
+        });
+    }
 }
 
 static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
@@ -543,16 +782,19 @@ static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
 }
 
 static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef frame) {
+    BOOL isExport = NO;
     if (frame) {
         @try {
             AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)self;
             if (req.renderContext) {
-                if (!req.renderContext.highQualityRendering && AMFullPreviewParityActive()) {
+                isExport = req.renderContext.highQualityRendering;
+                if (!isExport && AMFullPreviewParityActive()) {
                     AMTagPreviewFrameSRGBIfNeeded(frame);
                 }
             }
         } @catch (__unused NSException *ex) {}
     }
+    AMAdaptiveResRecordFinish(self, isExport);
     if (gOrigAVCompReqFinishFrame) {
         ((void (*)(id, SEL, CVPixelBufferRef))gOrigAVCompReqFinishFrame)(self, _cmd, frame);
     }
@@ -560,6 +802,7 @@ static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef fram
 }
 
 static void AMHook_avCompReqFinishCancel(id self, SEL _cmd) {
+    AMAdaptiveResClearRequest(self);
     if (gOrigAVCompReqFinishCancel) {
         ((void (*)(id, SEL))gOrigAVCompReqFinishCancel)(self, _cmd);
     }
@@ -568,6 +811,7 @@ static void AMHook_avCompReqFinishCancel(id self, SEL _cmd) {
 }
 
 static void AMHook_avCompReqFinishError(id self, SEL _cmd, NSError *err) {
+    AMAdaptiveResClearRequest(self);
     if (gOrigAVCompReqFinishError) {
         ((void (*)(id, SEL, NSError *))gOrigAVCompReqFinishError)(self, _cmd, err);
     }
@@ -700,12 +944,15 @@ static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
             }
         } @catch (__unused NSException *ex) {}
     }
+    if (!isExportRequest && gPreviewAdaptiveMode) {
+        AMAdaptiveResRecordStart(request);
+    }
     if (gCompImplOffset >= 0 && gDynaResOffset >= 0 && gAccumValOffset >= 0 && gCompositorMetalClass != Nil) {
         void *compImplPtr = *(void **)((uint8_t *)(__bridge void *)self + gCompImplOffset);
         if (compImplPtr != NULL) {
             id compObj = (__bridge id)compImplPtr;
             if (object_getClass(compObj) == gCompositorMetalClass) {
-                NSInteger div = isExportRequest ? 1 : gPreviewDivisor;
+                NSInteger div = isExportRequest ? 1 : AMCurrentEffectivePreviewDivisor();
                 if (div < 1 || div > 4) div = 1;
                 uint8_t *base = (uint8_t *)compImplPtr;
                 *(uint8_t *)(base + gDynaResOffset) = (div > 1) ? 1 : 0;
@@ -723,30 +970,41 @@ static const void *kAMQualityButtonAssocKey = &kAMQualityButtonAssocKey;
 
 @interface AMPreviewQualityHelper : NSObject
 + (void)styleQualityButton:(UIButton *)btn;
++ (void)configureMenuForButton:(UIButton *)btn;
++ (void)selectManualDivisor:(NSInteger)divisor button:(UIButton *)btn;
++ (void)selectAdaptiveModeForButton:(UIButton *)btn;
 + (void)cycleQuality:(UIButton *)btn;
 @end
 
 @implementation AMPreviewQualityHelper
 
 + (void)styleQualityButton:(UIButton *)btn {
-    NSString *title = AMLabelForDivisor(gPreviewDivisor);
+    if (!btn) return;
+    NSString *title = nil;
+    UIColor *tint = [UIColor whiteColor];
+    if (gPreviewAdaptiveMode) {
+        NSInteger d = AMCurrentEffectivePreviewDivisor();
+        title = (d == 1) ? @"Auto" : [NSString stringWithFormat:@"A·%@", AMLabelForDivisor(d)];
+        tint = AMAccentGreenColor();
+    } else {
+        title = AMLabelForDivisor(gPreviewDivisor);
+    }
     [UIView performWithoutAnimation:^{
         [btn setTitle:title forState:UIControlStateNormal];
         [btn layoutIfNeeded];
     }];
-    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [btn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.55] forState:UIControlStateHighlighted];
-    btn.titleLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
+    [btn setTitleColor:tint forState:UIControlStateNormal];
+    [btn setTitleColor:[tint colorWithAlphaComponent:0.55] forState:UIControlStateHighlighted];
+    btn.titleLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
     btn.backgroundColor = [UIColor clearColor];
     btn.layer.borderWidth = 0.0;
     btn.layer.cornerRadius = 0.0;
-    btn.tintColor = [UIColor whiteColor];
+    btn.tintColor = tint;
 }
 
-+ (void)cycleQuality:(UIButton *)btn {
-    gPreviewDivisor = (gPreviewDivisor % 4) + 1;
-    [[NSUserDefaults standardUserDefaults] setInteger:gPreviewDivisor forKey:kAMPreviewQualityKey];
++ (void)applyPreviewQualityChangeForButton:(UIButton *)btn {
     [self styleQualityButton:btn];
+    [self configureMenuForButton:btn];
     AVPlayer *p = AMResolveActivePreviewPlayer();
     if (p && p.currentItem) {
         AMConfigurePreviewPlaybackItem(p, p.currentItem);
@@ -756,7 +1014,91 @@ static const void *kAMQualityButtonAssocKey = &kAMQualityButtonAssocKey;
     [haptic impactOccurred];
 }
 
++ (void)selectManualDivisor:(NSInteger)divisor button:(UIButton *)btn {
+    if (divisor < 1 || divisor > 4) divisor = 1;
+    gPreviewAdaptiveMode = NO;
+    gPreviewDivisor = divisor;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:NO forKey:kAMPreviewAdaptiveKey];
+    [ud setInteger:gPreviewDivisor forKey:kAMPreviewQualityKey];
+    [self applyPreviewQualityChangeForButton:btn];
+}
+
++ (void)selectAdaptiveModeForButton:(UIButton *)btn {
+    gPreviewAdaptiveMode = YES;
+    AMAdaptiveResReset(1);
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kAMPreviewAdaptiveKey];
+    [self applyPreviewQualityChangeForButton:btn];
+}
+
++ (void)configureMenuForButton:(UIButton *)btn {
+    if (!btn) return;
+    if (@available(iOS 14.0, *)) {
+        __weak UIButton *weakBtn = btn;
+
+        NSArray<NSNumber *> *divisors = @[@1, @2, @3, @4];
+        NSMutableArray<UIAction *> *manualItems = [NSMutableArray arrayWithCapacity:4];
+        for (NSNumber *num in divisors) {
+            NSInteger d = num.integerValue;
+            NSString *lbl = (d == 1) ? @"Full (100%)" : [NSString stringWithFormat:@"%@ Resolution", AMLabelForDivisor(d)];
+            UIAction *act = [UIAction actionWithTitle:lbl
+                                                image:nil
+                                           identifier:nil
+                                              handler:^(__kindof UIAction *action) {
+                (void)action;
+                [AMPreviewQualityHelper selectManualDivisor:d button:weakBtn];
+            }];
+            act.state = (!gPreviewAdaptiveMode && gPreviewDivisor == d) ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [manualItems addObject:act];
+        }
+
+        NSString *manualTitle = [NSString stringWithFormat:@"Manual (%@)", AMLabelForDivisor(gPreviewDivisor)];
+        UIMenu *manualSubmenu = [UIMenu menuWithTitle:manualTitle
+                                                image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                                           identifier:nil
+                                              options:0
+                                             children:manualItems];
+
+        UIAction *adaptiveAct = [UIAction actionWithTitle:@"Adaptive Resolution"
+                                                    image:[UIImage systemImageNamed:@"wand.and.stars"]
+                                               identifier:nil
+                                                  handler:^(__kindof UIAction *action) {
+            (void)action;
+            [AMPreviewQualityHelper selectAdaptiveModeForButton:weakBtn];
+        }];
+        adaptiveAct.state = gPreviewAdaptiveMode ? UIMenuElementStateOn : UIMenuElementStateOff;
+
+        btn.showsMenuAsPrimaryAction = NO;
+        btn.menu = [UIMenu menuWithTitle:@"Preview Quality" children:@[manualSubmenu, adaptiveAct]];
+    }
+}
+
++ (void)cycleQuality:(UIButton *)btn {
+    if (gPreviewAdaptiveMode) {
+        // Short tap exits Adaptive into Manual at current divisor
+        gPreviewAdaptiveMode = NO;
+        gPreviewDivisor = AMCurrentEffectivePreviewDivisor();
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setBool:NO forKey:kAMPreviewAdaptiveKey];
+        [ud setInteger:gPreviewDivisor forKey:kAMPreviewQualityKey];
+        [self applyPreviewQualityChangeForButton:btn];
+        return;
+    }
+    gPreviewDivisor = (gPreviewDivisor % 4) + 1;
+    [[NSUserDefaults standardUserDefaults] setInteger:gPreviewDivisor forKey:kAMPreviewQualityKey];
+    [self applyPreviewQualityChangeForButton:btn];
+}
+
 @end
+
+static void AMRefreshVisibleQualityButtonAsync(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIButton *btn = gAMActiveQualityButton;
+        if (btn) {
+            [AMPreviewQualityHelper styleQualityButton:btn];
+        }
+    });
+}
 
 static void AMAttachMultiplayerToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack);
 static void AMMultiplayerNotifySelectedLayer(uint64_t layerId);
@@ -779,12 +1121,14 @@ static void AMHook_previewControlBarViewDidLoad(id self, SEL _cmd) {
     qBtn.translatesAutoresizingMaskIntoConstraints = NO;
     qBtn.accessibilityLabel = @"Preview Quality";
     [AMPreviewQualityHelper styleQualityButton:qBtn];
+    [AMPreviewQualityHelper configureMenuForButton:qBtn];
     [qBtn addTarget:[AMPreviewQualityHelper class]
              action:@selector(cycleQuality:)
    forControlEvents:UIControlEventTouchUpInside];
+    gAMActiveQualityButton = qBtn;
 
     [NSLayoutConstraint activateConstraints:@[
-        [qBtn.widthAnchor constraintGreaterThanOrEqualToConstant:34.0],
+        [qBtn.widthAnchor constraintGreaterThanOrEqualToConstant:38.0],
         [qBtn.heightAnchor constraintEqualToConstant:30.0],
     ]];
 
@@ -6327,7 +6671,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithRed:0.965 green:0.969 blue:0.984 alpha:1.0]; // #F6F7FB
+        self.backgroundColor = AMHomepageGreyBgColor();
         self.clipsToBounds = YES;
         self.expandedFolderIds = [NSMutableSet set];
         self.thumbCache = [[NSCache alloc] init];
@@ -6409,7 +6753,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     // Collapsible "Folders (N)" dropdown header bar
     UIView *dropBar = [[UIView alloc] init];
     dropBar.translatesAutoresizingMaskIntoConstraints = NO;
-    dropBar.backgroundColor = [UIColor whiteColor];
+    dropBar.backgroundColor = AMHomepageGreySurfaceColor();
     dropBar.layer.cornerRadius = 11.0;
     dropBar.layer.borderWidth = 1.0;
     dropBar.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
@@ -6490,7 +6834,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
         // Folder Header Card
         UIView *card = [[UIView alloc] init];
         card.translatesAutoresizingMaskIntoConstraints = NO;
-        card.backgroundColor = [UIColor whiteColor];
+        card.backgroundColor = AMHomepageGreySurfaceColor();
         card.layer.cornerRadius = 12.0;
         card.layer.borderWidth = 1.0;
         card.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
@@ -9436,7 +9780,7 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
     if (!self.foldersButton) {
         UIButton *fbtn = [UIButton buttonWithType:UIButtonTypeSystem];
         fbtn.accessibilityLabel = @"Create Folder";
-        fbtn.backgroundColor = [UIColor whiteColor];
+        fbtn.backgroundColor = AMHomepageGreySurfaceColor();
         fbtn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0];
         [fbtn setTitleColor:[UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0] forState:UIControlStateNormal];
         fbtn.titleLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
@@ -9489,9 +9833,141 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
     }
 }
 
+// ============================================================================
+// Homepage Grey Theme (replaces original white homepage GUI with neutral grey)
+// ============================================================================
+static IMP gOrigUIColorNamedInBundle = NULL;
+
+static UIColor *AMHook_colorNamedInBundle(id self, SEL _cmd, NSString *name, NSBundle *bundle, UITraitCollection *traitCollection) {
+    UIColor *orig = gOrigUIColorNamedInBundle
+        ? ((UIColor *(*)(id, SEL, NSString *, NSBundle *, UITraitCollection *))gOrigUIColorNamedInBundle)(self, _cmd, name, bundle, traitCollection)
+        : nil;
+    if (!name.length || gAMInProjectEditor) return orig;
+    NSString *bPath = bundle.bundlePath;
+    if (bPath.length > 0) {
+        if ([bPath containsString:@"AlightMotion_Homepage.bundle"]) {
+            if ([name isEqualToString:@"quick_actions_surface"]) {
+                return AMHomepageGreySurfaceColor();
+            }
+            if ([name isEqualToString:@"white"]) {
+                return AMHomepageGreyBgColor();
+            }
+        } else if ([bPath containsString:@"AlightMotion_AlightCommons.bundle"]) {
+            if ([name isEqualToString:@"FAFAFA"] ||
+                [name isEqualToString:@"FBFBFC"] ||
+                [name isEqualToString:@"Color/Light"]) {
+                return AMHomepageGreyBgColor();
+            }
+            if ([name isEqualToString:@"Card"] ||
+                [name isEqualToString:@"PW-White"] ||
+                [name isEqualToString:@"Secondary/Light"]) {
+                return AMHomepageGreySurfaceColor();
+            }
+            if ([name isEqualToString:@"EAEAEC"] ||
+                [name isEqualToString:@"Grayscale/100/Light"]) {
+                return AMHomepageGreyBarColor();
+            }
+        }
+    }
+    return orig;
+}
+
+static void AMRecolorHomepageLayerTree(CALayer *layer, NSInteger depth) {
+    if (!layer || depth > 6 || layer.hidden || layer.opacity < 0.02f) return;
+    if (layer.backgroundColor && AMIsNearWhiteCGColor(layer.backgroundColor)) {
+        UIColor *rep = (layer.cornerRadius >= 6.0) ? AMHomepageGreySurfaceColor() : AMHomepageGreyBgColor();
+        layer.backgroundColor = rep.CGColor;
+    }
+    NSArray<CALayer *> *subs = layer.sublayers;
+    if (subs.count > 0 && subs.count <= 96) {
+        for (CALayer *sub in subs) {
+            if (sub.delegate && [sub.delegate isKindOfClass:[UIView class]]) continue;
+            AMRecolorHomepageLayerTree(sub, depth + 1);
+        }
+    }
+}
+
+static void AMRecolorHomepageViewTree(UIView *view, NSInteger depth) {
+    if (!view || depth > 14 || view.hidden || view.alpha < 0.02) return;
+    if ([view isKindOfClass:[AMHomepageFoldersInlineView class]]) return;
+    if ([view isKindOfClass:[UILabel class]] ||
+        [view isKindOfClass:[UITextField class]] ||
+        [view isKindOfClass:[UITextView class]] ||
+        [view isKindOfClass:[UIImageView class]]) {
+        return;
+    }
+
+    if ([view isKindOfClass:[UITabBar class]]) {
+        UITabBar *tb = (UITabBar *)view;
+        UIColor *barCol = AMHomepageGreyBarColor();
+        if (![tb.barTintColor isEqual:barCol]) {
+            tb.barTintColor = barCol;
+            tb.backgroundColor = barCol;
+            if (@available(iOS 13.0, *)) {
+                UITabBarAppearance *app = [tb.standardAppearance copy] ?: [[UITabBarAppearance alloc] init];
+                [app configureWithOpaqueBackground];
+                app.backgroundColor = barCol;
+                tb.standardAppearance = app;
+                if (@available(iOS 15.0, *)) {
+                    tb.scrollEdgeAppearance = app;
+                }
+            }
+        }
+    } else if ([view isKindOfClass:[UINavigationBar class]]) {
+        UINavigationBar *nb = (UINavigationBar *)view;
+        UIColor *barCol = AMHomepageGreyBarColor();
+        if (![nb.barTintColor isEqual:barCol]) {
+            nb.barTintColor = barCol;
+            nb.backgroundColor = barCol;
+            if (@available(iOS 13.0, *)) {
+                UINavigationBarAppearance *app = [nb.standardAppearance copy] ?: [[UINavigationBarAppearance alloc] init];
+                [app configureWithOpaqueBackground];
+                app.backgroundColor = barCol;
+                nb.standardAppearance = app;
+                nb.scrollEdgeAppearance = app;
+            }
+        }
+    } else if (![view isKindOfClass:[UIButton class]]) {
+        NSString *clsName = NSStringFromClass([view class]) ?: @"";
+        if ([clsName containsString:@"_UIBarBackground"] || [clsName containsString:@"BarBackground"]) {
+            if (AMIsNearWhiteColor(view.backgroundColor)) {
+                view.backgroundColor = AMHomepageGreyBarColor();
+            }
+        } else if (AMIsNearWhiteColor(view.backgroundColor)) {
+            BOOL isCard = (view.layer.cornerRadius >= 6.0 && view.bounds.size.height < 260.0);
+            view.backgroundColor = isCard ? AMHomepageGreySurfaceColor() : AMHomepageGreyBgColor();
+        } else if (view.backgroundColor == nil && [clsName containsString:@"HostingView"]) {
+            view.backgroundColor = AMHomepageGreyBgColor();
+        }
+        AMRecolorHomepageLayerTree(view.layer, 0);
+    } else {
+        // Button with solid near-white background (e.g. pill/card button) -> grey surface
+        if (AMIsNearWhiteColor(view.backgroundColor)) {
+            view.backgroundColor = AMHomepageGreySurfaceColor();
+        }
+    }
+
+    for (UIView *sub in view.subviews) {
+        AMRecolorHomepageViewTree(sub, depth + 1);
+    }
+}
+
+static void AMApplyHomepageGreyTheme(UIWindow *win, UIViewController *mainVC) {
+    if (!win || !mainVC || !mainVC.isViewLoaded) return;
+    if (AMIsNearWhiteColor(win.backgroundColor) || win.backgroundColor == nil) {
+        win.backgroundColor = AMHomepageGreyBgColor();
+    }
+    if (AMIsNearWhiteColor(mainVC.view.backgroundColor) || mainVC.view.backgroundColor == nil) {
+        mainVC.view.backgroundColor = AMHomepageGreyBgColor();
+    }
+    AMRecolorHomepageViewTree(mainVC.view, 0);
+}
+
 - (void)tick {
     UIWindow *win = AMKeyWindow();
     if (!win) return;
+    BOOL inEditor = (win.rootViewController != nil) && AMVCTreeContainsEditor(win.rootViewController, 0);
+    gAMInProjectEditor = inEditor;
     if (!AMIsOnHomepage(win)) {
         [self setPollInterval:0.60];
         self.searchButton.hidden = YES;
@@ -9505,6 +9981,7 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
     [self setPollInterval:0.25];
 
     UIViewController *mainVC = AMFindMainVCInHierarchy(win.rootViewController, 0);
+    AMApplyHomepageGreyTheme(win, mainVC);
     UIView *hostView = (mainVC && mainVC.isViewLoaded && mainVC.view.window == win) ? mainVC.view : win;
 
     // When a native modal sheet (e.g. Create Project) covers the homepage, leave our HUD
@@ -23736,9 +24213,22 @@ static void AlightMotionModsInit(void) {
     @autoreleasepool {
         AMMPMigrateLegacyXMLFiles();
     }
-    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:kAMPreviewQualityKey];
+    NSUserDefaults *initUD = [NSUserDefaults standardUserDefaults];
+    NSInteger saved = [initUD integerForKey:kAMPreviewQualityKey];
     if (saved >= 1 && saved <= 4) {
         gPreviewDivisor = saved;
+    }
+    gPreviewAdaptiveMode = [initUD boolForKey:kAMPreviewAdaptiveKey];
+    if (gPreviewAdaptiveMode) {
+        AMAdaptiveResReset(1);
+    }
+
+    // Swizzle +[UIColor colorNamed:inBundle:compatibleWithTraitCollection:] for Homepage Grey Theme
+    {
+        Method mCol = class_getClassMethod([UIColor class], @selector(colorNamed:inBundle:compatibleWithTraitCollection:));
+        if (mCol) {
+            gOrigUIColorNamedInBundle = method_setImplementation(mCol, (IMP)AMHook_colorNamedInBundle);
+        }
     }
 
     AMSwizzleMethod(@"FIRHTTPSCallableResult",
@@ -24109,7 +24599,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.11.30-4";
+                static NSString *const kAMModBuildVersion = @"2026.12.01-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
