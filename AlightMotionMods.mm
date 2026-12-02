@@ -24,6 +24,9 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <Accelerate/Accelerate.h>
+#import <CoreImage/CoreImage.h>
+#import <CoreML/CoreML.h>
+#import <Vision/Vision.h>
 #import <os/lock.h>
 #import <os/proc.h>
 #import <os/signpost.h>
@@ -19675,7 +19678,13 @@ static BOOL AMIsEditingPanelShowingVideoLayer(id panelVC, NSInteger origCount) {
     return isVid;
 }
 
-// --- Native EditingPanelVC Hooks (Adds exact Alight Motion 'Puppet', 'Scene Cuts' & 'Auto Beats' Cards!) ---
+// --- Forward declarations for Module 15 (AI Anime Upscale & Manga/Anime Remove BG) ---
+static UIImage *AMUpscaleTabIcon(void);
+static UIImage *AMRemoveBGTabIcon(void);
+@class AMUpscalePanelVC;
+@class AMRemoveBGPanelVC;
+
+// --- Native EditingPanelVC Hooks (Adds exact Alight Motion 'Puppet', 'Scene Cuts', 'Upscale', 'Remove BG' & 'Auto Beats' Cards!) ---
 
 static IMP gOrigEditingPanelNumItems = NULL;
 static IMP gOrigEditingPanelCellForItem = NULL;
@@ -19688,12 +19697,18 @@ static NSInteger AMEditingPanelOrigCount(id self, UICollectionView *cv, NSIntege
         self, @selector(collectionView:numberOfItemsInSection:), cv, section);
 }
 
+static NSInteger AMEditingPanelExtraVisualCount(id self, NSInteger orig) {
+    if (orig < 4) return 0;
+    // Visual layers: Puppet + Upscale + Remove BG (+ Scene Cuts on video)
+    return AMIsEditingPanelShowingVideoLayer(self, orig) ? 4 : 3;
+}
+
 static NSInteger AMHook_editingPanelNumItems(id self, SEL _cmd, UICollectionView *cv, NSInteger section) {
     NSInteger orig = gOrigEditingPanelNumItems
         ? ((NSInteger (*)(id, SEL, UICollectionView *, NSInteger))gOrigEditingPanelNumItems)(self, _cmd, cv, section)
         : 0;
     if (orig >= 4) {
-        return orig + (AMIsEditingPanelShowingVideoLayer(self, orig) ? 2 : 1); // Puppet (+ Scene Cuts on video)
+        return orig + AMEditingPanelExtraVisualCount(self, orig);
     }
     if (AMIsEditingPanelShowingAudioLayer(self, orig)) return orig + 1;
     return orig;
@@ -19702,7 +19717,6 @@ static NSInteger AMHook_editingPanelNumItems(id self, SEL _cmd, UICollectionView
 static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *indexPath) {
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
     BOOL isAudio = (orig < 4) && AMIsEditingPanelShowingAudioLayer(self, orig);
-    BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
     if (orig < 4 && !isAudio) {
         if (gOrigEditingPanelSizeForItem) {
             return ((CGSize (*)(id, SEL, UICollectionView *, UICollectionViewLayout *, NSIndexPath *))gOrigEditingPanelSizeForItem)(
@@ -19710,7 +19724,7 @@ static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView
         }
         return CGSizeMake(80.0, 64.0);
     }
-    NSInteger total = orig + (isVideo ? 2 : 1);
+    NSInteger total = (orig >= 4) ? (orig + AMEditingPanelExtraVisualCount(self, orig)) : (orig + 1);
     NSInteger rows = (total >= 4) ? 2 : 1;
     NSInteger cols = total;
     if (rows == 2) {
@@ -19737,10 +19751,20 @@ static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView
 
 static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *indexPath) {
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
-    BOOL isPuppet = (orig >= 4 && indexPath.row == orig);
-    BOOL isSceneCuts = (orig >= 4 && indexPath.row == orig + 1 && AMIsEditingPanelShowingVideoLayer(self, orig));
-    BOOL isAutoBeats = (!isPuppet && !isSceneCuts && orig < 4 && indexPath.row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
-    if (isPuppet || isSceneCuts || isAutoBeats) {
+    BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
+    NSInteger row = indexPath.row;
+    // Visual card slot mapping:
+    //   orig + 0 -> Puppet
+    //   orig + 1 -> Upscale
+    //   orig + 2 -> Remove BG
+    //   orig + 3 -> Scene Cuts (video only)
+    BOOL isPuppet = (orig >= 4 && row == orig);
+    BOOL isUpscale = (orig >= 4 && row == orig + 1);
+    BOOL isRemoveBG = (orig >= 4 && row == orig + 2);
+    BOOL isSceneCuts = (orig >= 4 && isVideo && row == orig + 3);
+    BOOL isAutoBeats = (orig < 4 && row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
+
+    if (isPuppet || isUpscale || isRemoveBG || isSceneCuts || isAutoBeats) {
         UICollectionViewCell *cell = [cv dequeueReusableCellWithReuseIdentifier:@"EditingPanelCell" forIndexPath:indexPath];
         cell.layer.cornerRadius = 5.3;
         cell.layer.masksToBounds = YES;
@@ -19748,14 +19772,25 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
         if ([cell respondsToSelector:labelSel]) {
             UILabel *lbl = ((UILabel *(*)(id, SEL))objc_msgSend)(cell, labelSel);
             if ([lbl isKindOfClass:[UILabel class]]) {
-                lbl.text = isAutoBeats ? @"Auto Beats" : (isSceneCuts ? @"Scene Cuts" : @"Puppet");
+                lbl.text = isAutoBeats ? @"Auto Beats"
+                         : isSceneCuts ? @"Scene Cuts"
+                         : isUpscale   ? @"Upscale"
+                         : isRemoveBG  ? @"Remove BG"
+                                       : @"Puppet";
+                lbl.adjustsFontSizeToFitWidth = YES;
+                lbl.minimumScaleFactor = 0.70;
+                lbl.numberOfLines = 2;
             }
         }
         SEL imgSel = NSSelectorFromString(@"imageView");
         if ([cell respondsToSelector:imgSel]) {
             UIImageView *iv = ((UIImageView *(*)(id, SEL))objc_msgSend)(cell, imgSel);
             if ([iv isKindOfClass:[UIImageView class]]) {
-                iv.image = isAutoBeats ? AMAutoBeatsTabIcon() : (isSceneCuts ? AMSceneCutsTabIcon() : AMPuppetTabIcon());
+                iv.image = isAutoBeats ? AMAutoBeatsTabIcon()
+                         : isSceneCuts ? AMSceneCutsTabIcon()
+                         : isUpscale   ? AMUpscaleTabIcon()
+                         : isRemoveBG  ? AMRemoveBGTabIcon()
+                                       : AMPuppetTabIcon();
                 iv.tintColor = [UIColor whiteColor];
                 iv.contentMode = UIViewContentModeScaleAspectFit;
             }
@@ -19770,7 +19805,18 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
         return cell;
     }
     if (gOrigEditingPanelCellForItem) {
-        return ((UICollectionViewCell *(*)(id, SEL, UICollectionView *, NSIndexPath *))gOrigEditingPanelCellForItem)(self, _cmd, cv, indexPath);
+        UICollectionViewCell *origCell = ((UICollectionViewCell *(*)(id, SEL, UICollectionView *, NSIndexPath *))gOrigEditingPanelCellForItem)(self, _cmd, cv, indexPath);
+        if (orig >= 4) {
+            SEL labelSel = NSSelectorFromString(@"label");
+            if ([origCell respondsToSelector:labelSel]) {
+                UILabel *lbl = ((UILabel *(*)(id, SEL))objc_msgSend)(origCell, labelSel);
+                if ([lbl isKindOfClass:[UILabel class]]) {
+                    lbl.adjustsFontSizeToFitWidth = YES;
+                    lbl.minimumScaleFactor = 0.70;
+                }
+            }
+        }
+        return origCell;
     }
     return [[UICollectionViewCell alloc] init];
 }
@@ -19790,10 +19836,15 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
         }
     }
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
-    BOOL isPuppet = (orig >= 4 && indexPath.row == orig);
-    BOOL isSceneCuts = (orig >= 4 && indexPath.row == orig + 1 && AMIsEditingPanelShowingVideoLayer(self, orig));
-    BOOL isAutoBeats = (!isPuppet && !isSceneCuts && orig < 4 && indexPath.row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
-    if (isPuppet || isSceneCuts || isAutoBeats) {
+    BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
+    NSInteger row = indexPath.row;
+    BOOL isPuppet = (orig >= 4 && row == orig);
+    BOOL isUpscale = (orig >= 4 && row == orig + 1);
+    BOOL isRemoveBG = (orig >= 4 && row == orig + 2);
+    BOOL isSceneCuts = (orig >= 4 && isVideo && row == orig + 3);
+    BOOL isAutoBeats = (orig < 4 && row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
+
+    if (isPuppet || isUpscale || isRemoveBG || isSceneCuts || isAutoBeats) {
         [cv deselectItemAtIndexPath:indexPath animated:YES];
         intptr_t slide = AMMainBinarySlide();
         Ivar holderIvar = class_getInstanceVariable([self class], "holder");
@@ -19821,6 +19872,22 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
                 scvc.holder = holder;
                 scvc.elementId = targetId;
                 [vc.navigationController pushViewController:scvc animated:YES];
+            } else if (isUpscale) {
+                Class uCls = NSClassFromString(@"AMUpscalePanelVC");
+                if (uCls) {
+                    UIViewController *uvc = [[uCls alloc] init];
+                    ((void (*)(id, SEL, void *))objc_msgSend)(uvc, NSSelectorFromString(@"setHolder:"), holder);
+                    ((void (*)(id, SEL, uint64_t))objc_msgSend)(uvc, NSSelectorFromString(@"setElementId:"), targetId);
+                    [vc.navigationController pushViewController:uvc animated:YES];
+                }
+            } else if (isRemoveBG) {
+                Class rCls = NSClassFromString(@"AMRemoveBGPanelVC");
+                if (rCls) {
+                    UIViewController *rvc = [[rCls alloc] init];
+                    ((void (*)(id, SEL, void *))objc_msgSend)(rvc, NSSelectorFromString(@"setHolder:"), holder);
+                    ((void (*)(id, SEL, uint64_t))objc_msgSend)(rvc, NSSelectorFromString(@"setElementId:"), targetId);
+                    [vc.navigationController pushViewController:rvc animated:YES];
+                }
             } else {
                 AMPuppetPanelVC *pvc = [[AMPuppetPanelVC alloc] init];
                 pvc.holder = holder;
@@ -20351,6 +20418,2838 @@ static NSURL *AMRockMotionMediaDirectoryURL(void) {
     }
     return dir;
 }
+
+// ============================================================================
+// Module 15: Anime AI Upscaler (Real-ESRGAN x4plus_anime_6B) &
+//            Anime / Black-and-White Manga Background Removal
+//            (BiRefNet-Lite + ISNet-Anime + Manga B&W Panel Refiner + Vision)
+// ============================================================================
+
+static NSString *const kAMAIModelsReleaseBaseURL = @"https://github.com/Zoronwisyt/Very-Good-IPA/releases/download/ai-models-v1";
+static NSString *const kAMModelNameRealESRGAN = @"RealESRGAN_Anime6B";
+static NSString *const kAMModelNameISNetAnime = @"ISNet_Anime";
+static NSString *const kAMModelNameBiRefNetLite = @"BiRefNet_Lite";
+
+static UIImage *AMUpscaleTabIcon(void) {
+    CGSize sz = CGSizeMake(28.0, 28.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor whiteColor] setStroke];
+        [[UIColor whiteColor] setFill];
+        // Frame with upward expand arrows + 4-point AI sparkle
+        UIBezierPath *outer = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(3.5, 6.5, 19.0, 17.5) cornerRadius:3.0];
+        outer.lineWidth = 1.8;
+        [outer stroke];
+
+        // Inner low-res corner box
+        UIBezierPath *inner = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(6.5, 14.0, 7.5, 7.0) cornerRadius:1.5];
+        inner.lineWidth = 1.4;
+        [inner stroke];
+
+        // Diagonal expand arrow from inner to top-right
+        CGContextSetLineWidth(ctx, 1.8);
+        CGContextMoveToPoint(ctx, 13.0, 15.0);
+        CGContextAddLineToPoint(ctx, 19.5, 9.5);
+        CGContextStrokePath(ctx);
+        CGContextMoveToPoint(ctx, 15.5, 9.5);
+        CGContextAddLineToPoint(ctx, 19.5, 9.5);
+        CGContextAddLineToPoint(ctx, 19.5, 13.5);
+        CGContextStrokePath(ctx);
+
+        // 4-point AI sparkle at top-right
+        UIBezierPath *sp = [UIBezierPath bezierPath];
+        [sp moveToPoint:CGPointMake(23.5, 1.8)];
+        [sp addLineToPoint:CGPointMake(24.5, 4.3)];
+        [sp addLineToPoint:CGPointMake(27.0, 5.3)];
+        [sp addLineToPoint:CGPointMake(24.5, 6.3)];
+        [sp addLineToPoint:CGPointMake(23.5, 8.8)];
+        [sp addLineToPoint:CGPointMake(22.5, 6.3)];
+        [sp addLineToPoint:CGPointMake(20.0, 5.3)];
+        [sp addLineToPoint:CGPointMake(22.5, 4.3)];
+        [sp closePath];
+        [sp fill];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *AMRemoveBGTabIcon(void) {
+    CGSize sz = CGSizeMake(28.0, 28.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor whiteColor] setStroke];
+        [[UIColor whiteColor] setFill];
+        // Outer dashed cutout frame
+        UIBezierPath *frame = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(3.5, 4.0, 21.0, 20.0) cornerRadius:3.5];
+        CGFloat dashes[] = {3.2, 2.2};
+        [frame setLineDash:dashes count:2 phase:0.0];
+        frame.lineWidth = 1.6;
+        [frame stroke];
+
+        // Checkerboard squares in top-left/bottom-right corners to signify transparency
+        UIRectFill(CGRectMake(6.0, 6.5, 3.0, 3.0));
+        UIRectFill(CGRectMake(9.0, 9.5, 3.0, 3.0));
+        UIRectFill(CGRectMake(19.0, 6.5, 3.0, 3.0));
+
+        // Clean character silhouette cutout in center
+        UIBezierPath *head = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(11.0, 7.5, 6.0, 6.0)];
+        [head fill];
+        UIBezierPath *body = [UIBezierPath bezierPath];
+        [body moveToPoint:CGPointMake(7.8, 22.0)];
+        [body addQuadCurveToPoint:CGPointMake(20.2, 22.0) controlPoint:CGPointMake(14.0, 12.2)];
+        [body closePath];
+        [body fill];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+// --- CoreML Model Download & Cache Manager ---
+
+@interface AMAIModelManager : NSObject <NSURLSessionDownloadDelegate>
++ (instancetype)shared;
+- (NSString *)modelsRootDir;
+- (NSURL * _Nullable)cachedCompiledModelURLForName:(NSString *)modelName;
+- (BOOL)isModelCached:(NSString *)modelName;
+- (void)ensureModelNamed:(NSString *)modelName
+            computeUnits:(MLComputeUnits)computeUnits
+                progress:(void (^ _Nullable)(float progress, NSString *status))progressBlock
+              completion:(void (^)(MLModel * _Nullable model, NSError * _Nullable error))completion;
+- (void)clearLoadedModels;
+@end
+
+@implementation AMAIModelManager {
+    NSMutableDictionary<NSString *, MLModel *> *_loadedModels;
+    NSMutableDictionary<NSNumber *, NSMutableDictionary *> *_activeTasks;
+    NSURLSession *_downloadSession;
+    os_unfair_lock _lock;
+}
+
++ (instancetype)shared {
+    static AMAIModelManager *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[AMAIModelManager alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _loadedModels = [NSMutableDictionary dictionary];
+        _activeTasks = [NSMutableDictionary dictionary];
+        _lock = OS_UNFAIR_LOCK_INIT;
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 60.0;
+        cfg.timeoutIntervalForResource = 600.0;
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        _downloadSession = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onMemoryWarning)
+                                                     name:UIApplicationDidReceiveMemoryWarningNotification
+                                                   object:nil];
+    }
+    return self;
+}
+
+- (void)onMemoryWarning {
+    [self clearLoadedModels];
+}
+
+- (void)clearLoadedModels {
+    os_unfair_lock_lock(&_lock);
+    [_loadedModels removeAllObjects];
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (NSString *)modelsRootDir {
+    NSString *appSup = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    if (!appSup.length) {
+        appSup = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    }
+    NSString *dir = [appSup stringByAppendingPathComponent:@"RockMotionAIModels"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+- (NSURL * _Nullable)cachedCompiledModelURLForName:(NSString *)modelName {
+    NSString *dir = [[self modelsRootDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mlmodelc", modelName]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) return nil;
+    // Verify compiled CoreML metadata file exists
+    NSString *metaJson = [dir stringByAppendingPathComponent:@"metadata.json"];
+    NSString *coremlBin = [dir stringByAppendingPathComponent:@"model.mil"];
+    NSString *coremlData = [dir stringByAppendingPathComponent:@"coremldata.bin"];
+    if ([fm fileExistsAtPath:metaJson] || [fm fileExistsAtPath:coremlBin] || [fm fileExistsAtPath:coremlData]) {
+        return [NSURL fileURLWithPath:dir isDirectory:YES];
+    }
+    return nil;
+}
+
+- (BOOL)isModelCached:(NSString *)modelName {
+    return ([self cachedCompiledModelURLForName:modelName] != nil);
+}
+
+- (MLModel * _Nullable)loadModelAtURL:(NSURL *)url
+                             cacheKey:(NSString *)cacheKey
+                         computeUnits:(MLComputeUnits)units
+                                error:(NSError **)outErr {
+    os_unfair_lock_lock(&_lock);
+    MLModel *cached = _loadedModels[cacheKey];
+    os_unfair_lock_unlock(&_lock);
+    if (cached) return cached;
+
+    MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = units;
+    NSError *err = nil;
+    MLModel *m = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+    if (!m && units != MLComputeUnitsCPUAndGPU) {
+        cfg.computeUnits = MLComputeUnitsCPUAndGPU;
+        err = nil;
+        m = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+    }
+    if (!m && units != MLComputeUnitsCPUOnly) {
+        cfg.computeUnits = MLComputeUnitsCPUOnly;
+        err = nil;
+        m = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+    }
+    if (!m) {
+        if (outErr) *outErr = err;
+        return nil;
+    }
+    os_unfair_lock_lock(&_lock);
+    // Keep at most 1 heavy model resident to protect iOS jetsam RAM budget
+    if (_loadedModels.count >= 2) {
+        [_loadedModels removeAllObjects];
+    }
+    _loadedModels[cacheKey] = m;
+    os_unfair_lock_unlock(&_lock);
+    return m;
+}
+
+- (void)ensureModelNamed:(NSString *)modelName
+            computeUnits:(MLComputeUnits)computeUnits
+                progress:(void (^ _Nullable)(float progress, NSString *status))progressBlock
+              completion:(void (^)(MLModel * _Nullable model, NSError * _Nullable error))completion {
+    if (!modelName.length) {
+        if (completion) {
+            completion(nil, [NSError errorWithDomain:@"AMAIModel" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid model name."}]);
+        }
+        return;
+    }
+    NSString *cacheKey = [NSString stringWithFormat:@"%@_%ld", modelName, (long)computeUnits];
+    NSURL *existingURL = [self cachedCompiledModelURLForName:modelName];
+    if (existingURL) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (progressBlock) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    progressBlock(0.15f, [NSString stringWithFormat:@"Loading %@...", modelName]);
+                });
+            }
+            NSError *loadErr = nil;
+            MLModel *m = [self loadModelAtURL:existingURL cacheKey:cacheKey computeUnits:computeUnits error:&loadErr];
+            if (completion) completion(m, loadErr);
+        });
+        return;
+    }
+
+    NSString *urlStr = [NSString stringWithFormat:@"%@/%@.mlmodelc.zip", kAMAIModelsReleaseBaseURL, modelName];
+    NSURL *dlURL = [NSURL URLWithString:urlStr];
+    if (!dlURL) {
+        if (completion) {
+            completion(nil, [NSError errorWithDomain:@"AMAIModel" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Invalid model URL."}]);
+        }
+        return;
+    }
+
+    if (progressBlock) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            progressBlock(0.02f, [NSString stringWithFormat:@"Downloading %@ (one-time)...", modelName]);
+        });
+    }
+
+    NSURLSessionDownloadTask *task = [_downloadSession downloadTaskWithURL:dlURL];
+    NSMutableDictionary *meta = [NSMutableDictionary dictionary];
+    meta[@"modelName"] = modelName;
+    meta[@"cacheKey"] = cacheKey;
+    meta[@"computeUnits"] = @(computeUnits);
+    if (progressBlock) meta[@"progress"] = [progressBlock copy];
+    if (completion) meta[@"completion"] = [completion copy];
+
+    os_unfair_lock_lock(&_lock);
+    _activeTasks[@(task.taskIdentifier)] = meta;
+    os_unfair_lock_unlock(&_lock);
+
+    [task resume];
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    (void)session;
+    (void)bytesWritten;
+    os_unfair_lock_lock(&_lock);
+    NSMutableDictionary *meta = _activeTasks[@(downloadTask.taskIdentifier)];
+    os_unfair_lock_unlock(&_lock);
+    if (!meta) return;
+    void (^prog)(float, NSString *) = meta[@"progress"];
+    if (!prog) return;
+    NSString *name = meta[@"modelName"] ?: @"Model";
+    float frac = (totalBytesExpectedToWrite > 0)
+        ? (float)((double)totalBytesWritten / (double)totalBytesExpectedToWrite)
+        : 0.25f;
+    frac = fmaxf(0.02f, fminf(0.92f, frac * 0.90f));
+    double mbDone = (double)totalBytesWritten / (1024.0 * 1024.0);
+    double mbTot = (totalBytesExpectedToWrite > 0) ? ((double)totalBytesExpectedToWrite / (1024.0 * 1024.0)) : 0.0;
+    NSString *status = (mbTot > 0.1)
+        ? [NSString stringWithFormat:@"Downloading %@ (%.1f / %.1f MB)...", name, mbDone, mbTot]
+        : [NSString stringWithFormat:@"Downloading %@ (%.1f MB)...", name, mbDone];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        prog(frac, status);
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    (void)session;
+    os_unfair_lock_lock(&_lock);
+    NSMutableDictionary *meta = _activeTasks[@(downloadTask.taskIdentifier)];
+    [_activeTasks removeObjectForKey:@(downloadTask.taskIdentifier)];
+    os_unfair_lock_unlock(&_lock);
+    if (!meta) return;
+
+    NSString *modelName = meta[@"modelName"];
+    NSString *cacheKey = meta[@"cacheKey"];
+    MLComputeUnits units = (MLComputeUnits)[meta[@"computeUnits"] integerValue];
+    void (^prog)(float, NSString *) = meta[@"progress"];
+    void (^comp)(MLModel *, NSError *) = meta[@"completion"];
+
+    NSHTTPURLResponse *httpResp = [downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]
+        ? (NSHTTPURLResponse *)downloadTask.response : nil;
+    if (httpResp && (httpResp.statusCode < 200 || httpResp.statusCode >= 300)) {
+        NSError *e = [NSError errorWithDomain:@"AMAIModel" code:httpResp.statusCode
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Model server HTTP %ld", (long)httpResp.statusCode]}];
+        if (comp) comp(nil, e);
+        return;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:location.path error:nil];
+    unsigned long long fsz = [attrs fileSize];
+    if (fsz < 100000ULL) {
+        NSError *e = [NSError errorWithDomain:@"AMAIModel" code:3
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Downloaded model archive was incomplete."}];
+        if (comp) comp(nil, e);
+        return;
+    }
+
+    if (prog) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            prog(0.93f, [NSString stringWithFormat:@"Installing %@...", modelName]);
+        });
+    }
+
+    NSString *rootDir = [self modelsRootDir];
+    NSString *stageDir = [rootDir stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@".stage_%@_%@", modelName, [[NSUUID UUID] UUIDString]]];
+    [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    Class zipCls = NSClassFromString(@"SSZipArchive");
+    SEL unzipSel = NSSelectorFromString(@"unzipFileAtPath:toDestination:overwrite:password:error:");
+    BOOL unzipped = NO;
+    NSError *unzipErr = nil;
+    if (zipCls && [zipCls respondsToSelector:unzipSel]) {
+        unzipped = ((BOOL (*)(id, SEL, NSString *, NSString *, BOOL, NSString *, NSError **))objc_msgSend)(
+            zipCls, unzipSel, location.path, stageDir, YES, nil, &unzipErr);
+    }
+
+    if (!unzipped) {
+        [fm removeItemAtPath:stageDir error:nil];
+        NSError *e = unzipErr ?: [NSError errorWithDomain:@"AMAIModel" code:4
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"Failed to extract CoreML model archive."}];
+        if (comp) comp(nil, e);
+        return;
+    }
+
+    // Locate extracted .mlmodelc directory
+    NSString *foundC = nil;
+    NSArray<NSString *> *topItems = [fm contentsOfDirectoryAtPath:stageDir error:nil];
+    for (NSString *it in topItems) {
+        if ([it hasSuffix:@".mlmodelc"]) {
+            foundC = [stageDir stringByAppendingPathComponent:it];
+            break;
+        }
+    }
+    if (!foundC) {
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:stageDir];
+        NSString *rel = nil;
+        while ((rel = [en nextObject]) != nil) {
+            if ([rel hasSuffix:@".mlmodelc"]) {
+                foundC = [stageDir stringByAppendingPathComponent:rel];
+                break;
+            }
+        }
+    }
+    if (!foundC) {
+        [fm removeItemAtPath:stageDir error:nil];
+        NSError *e = [NSError errorWithDomain:@"AMAIModel" code:5
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Compiled .mlmodelc missing in archive."}];
+        if (comp) comp(nil, e);
+        return;
+    }
+
+    NSString *finalPath = [rootDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mlmodelc", modelName]];
+    [fm removeItemAtPath:finalPath error:nil];
+    NSError *moveErr = nil;
+    if (![fm moveItemAtPath:foundC toPath:finalPath error:&moveErr]) {
+        [fm removeItemAtPath:stageDir error:nil];
+        if (comp) comp(nil, moveErr);
+        return;
+    }
+    [fm removeItemAtPath:stageDir error:nil];
+
+    if (prog) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            prog(0.97f, [NSString stringWithFormat:@"Loading %@...", modelName]);
+        });
+    }
+
+    NSURL *compiledURL = [NSURL fileURLWithPath:finalPath isDirectory:YES];
+    NSError *loadErr = nil;
+    MLModel *model = [self loadModelAtURL:compiledURL cacheKey:cacheKey computeUnits:units error:&loadErr];
+    if (comp) comp(model, loadErr);
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    (void)session;
+    if (!error) return;
+    os_unfair_lock_lock(&_lock);
+    NSMutableDictionary *meta = _activeTasks[@(task.taskIdentifier)];
+    [_activeTasks removeObjectForKey:@(task.taskIdentifier)];
+    os_unfair_lock_unlock(&_lock);
+    if (!meta) return;
+    void (^comp)(MLModel *, NSError *) = meta[@"completion"];
+    if (comp) comp(nil, error);
+}
+
+@end
+
+// --- Visual Layer Info Reader & Exact Current-Frame Extractor ---
+
+struct AMVisualLayerMediaInfo {
+    BOOL valid;
+    uint64_t elementId;
+    uint8_t elementType;
+    uint8_t fillType;
+    BOOL hasOutline;
+    BOOL hasImage;
+    BOOL hasVideo;
+    int64_t startTimeMs;
+    int64_t endTimeMs;
+    int64_t inTimeMs;
+    int64_t outTimeMs;
+    float speedFactor;
+    BOOL loop;
+    NSURL * __strong imageURL;
+    NSURL * __strong videoURL;
+};
+
+static AMVisualLayerMediaInfo AMReadVisualLayerMediaInfo(void *holder, uint64_t elementId) {
+    AMVisualLayerMediaInfo info = {};
+    info.speedFactor = 1.0f;
+    if (!holder || elementId == 0) return info;
+
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef unsigned (*GetEnumTagSPFn)(const void *, unsigned, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    void *urlMeta = ((MetaFn)(0x1025b2098ULL + slide))(0);
+    if (!sceneMeta || !elMeta || !urlMeta) return info;
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) return info;
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t outBuf, holderPtr, fn; } csArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&csArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    typedef void (*ReleaseFn)(void *);
+    ((ReleaseFn)(0x1025bb80cULL + slide))(holder);
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
+    int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t fillImageOff = *(int32_t *)((uint8_t *)elMeta + 0x2c);
+    int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
+    int32_t fillTypeOff = *(int32_t *)((uint8_t *)elMeta + 0x38);
+    int32_t outlineOff = *(int32_t *)((uint8_t *)elMeta + 0x40);
+    int32_t speedOff = *(int32_t *)((uint8_t *)elMeta + 0x48);
+    int32_t inOff = *(int32_t *)((uint8_t *)elMeta + 0x50);
+    int32_t outOff = *(int32_t *)((uint8_t *)elMeta + 0x54);
+    int32_t loopOff = *(int32_t *)((uint8_t *)elMeta + 0x58);
+
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t elHdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        uint8_t *basePtr = (uint8_t *)arrStorage + elHdrOff;
+        void *urlVWT = *(void **)((uint8_t *)urlMeta - 8);
+        GetEnumTagSPFn getTag = *(GetEnumTagSPFn *)((uint8_t *)urlVWT + 0x30);
+
+        for (int64_t i = 0; i < count; ++i) {
+            uint8_t *elPtr = basePtr + (size_t)i * elStride;
+            uint64_t eid = *(uint64_t *)(elPtr + idOff);
+            if (eid != elementId) continue;
+
+            info.valid = YES;
+            info.elementId = eid;
+            info.elementType = *(uint8_t *)(elPtr + typeOff);
+            info.fillType = *(uint8_t *)(elPtr + fillTypeOff);
+            info.hasOutline = (*(void **)(elPtr + outlineOff) != NULL);
+            info.startTimeMs = *(int64_t *)(elPtr + startOff);
+            info.endTimeMs = *(int64_t *)(elPtr + endOff);
+            info.inTimeMs = *(int64_t *)(elPtr + inOff);
+            info.outTimeMs = *(int64_t *)(elPtr + outOff);
+            float spd = *(float *)(elPtr + speedOff);
+            info.speedFactor = (isfinite(spd) && spd > 0.05f && spd < 32.0f) ? spd : 1.0f;
+            info.loop = (*(uint8_t *)(elPtr + loopOff) != 0);
+
+            auto bridgeOptURL = [&](int32_t fieldOff) -> NSURL * {
+                if (!getTag || getTag(elPtr + fieldOff, 1, urlMeta) != 0) return nil;
+                void *bridged = NULL;
+                struct { uint64_t urlPtr, fn; } brArgs = {
+                    (uint64_t)(elPtr + fieldOff), (uint64_t)(0x1025b1f60ULL + slide)
+                };
+                __asm__ volatile(
+                    "mov x9, %1\n"
+                    "ldr x20, [x9, #0]\n"
+                    "ldr x16, [x9, #8]\n"
+                    "blr x16\n"
+                    "mov %0, x0\n"
+                    : "=r"(bridged)
+                    : "r"(&brArgs)
+                    : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                      "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                      "x16", "x17", "x20", "x30", "memory"
+                );
+                if (!bridged) return nil;
+                NSURL *u = CFBridgingRelease(bridged);
+                return AMResolveExistingAudioURL(u);
+            };
+
+            info.imageURL = bridgeOptURL(fillImageOff);
+            info.videoURL = bridgeOptURL(fillVideoOff);
+            info.hasImage = (info.imageURL != nil);
+            info.hasVideo = (info.videoURL != nil);
+            break;
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, (void *)(0x1003c6b10ULL + slide));
+    free(sceneBuf);
+    return info;
+}
+
+static UIImage * _Nullable AMNormalizeUprightUIImage(UIImage *src) {
+    if (!src || !src.CGImage) return nil;
+    if (src.imageOrientation == UIImageOrientationUp) return src;
+    CGSize sz = CGSizeMake(src.size.width * src.scale, src.size.height * src.scale);
+    if (sz.width < 1.0 || sz.height < 1.0) return src;
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 1.0);
+    [src drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out ?: src;
+}
+
+static UIImage * _Nullable AMExtractLayerFrameImage(const AMVisualLayerMediaInfo &info,
+                                                    int64_t currentTimeMs,
+                                                    UIView * _Nullable anchorView,
+                                                    NSString **outSourceDesc) {
+    if (info.hasImage && info.imageURL.isFileURL) {
+        NSData *data = [NSData dataWithContentsOfURL:info.imageURL];
+        UIImage *img = data ? [UIImage imageWithData:data] : nil;
+        if (img) {
+            img = AMNormalizeUprightUIImage(img);
+            if (outSourceDesc) *outSourceDesc = @"Image Layer";
+            return img;
+        }
+    }
+
+    if (info.hasVideo && info.videoURL.isFileURL) {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:info.videoURL
+                                                options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+        double assetDur = CMTimeGetSeconds(asset.duration);
+        if (!isfinite(assetDur) || assetDur <= 0.0) assetDur = 10.0;
+
+        int64_t relMs = currentTimeMs - info.startTimeMs;
+        if (relMs < 0) relMs = 0;
+        int64_t layerDurMs = MAX((int64_t)1, info.endTimeMs - info.startTimeMs);
+        if (relMs > layerDurMs) relMs = layerDurMs;
+
+        double srcMs = (double)info.inTimeMs + (double)relMs * (double)info.speedFactor;
+        if (info.loop && info.outTimeMs > info.inTimeMs) {
+            double span = (double)(info.outTimeMs - info.inTimeMs);
+            if (span > 1.0) {
+                srcMs = (double)info.inTimeMs + fmod(fmax(0.0, srcMs - (double)info.inTimeMs), span);
+            }
+        }
+        double srcSec = fmax(0.0, fmin(assetDur - 0.01, srcMs / 1000.0));
+
+        AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.requestedTimeToleranceBefore = kCMTimeZero;
+        gen.requestedTimeToleranceAfter = kCMTimeZero;
+
+        CMTime reqTime = CMTimeMakeWithSeconds(srcSec, 600);
+        CMTime actualTime = kCMTimeZero;
+        NSError *err = nil;
+        CGImageRef cg = [gen copyCGImageAtTime:reqTime actualTime:&actualTime error:&err];
+        if (!cg) {
+            gen.requestedTimeToleranceBefore = CMTimeMake(1, 10);
+            gen.requestedTimeToleranceAfter = CMTimeMake(1, 10);
+            cg = [gen copyCGImageAtTime:reqTime actualTime:&actualTime error:&err];
+        }
+        if (cg) {
+            UIImage *img = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
+            CGImageRelease(cg);
+            if (outSourceDesc) {
+                *outSourceDesc = [NSString stringWithFormat:@"Video Frame @ %.2fs", srcSec];
+            }
+            return img;
+        }
+    }
+
+    // Fallback: capture active preview canvas if layer is a group/shape/effect composite
+    if (anchorView) {
+        __block UIImage *snap = nil;
+        dispatch_block_t cap = ^{
+            UIView *pv = AMPuppetFindProjectPreviewView(anchorView);
+            if (!pv || pv.bounds.size.width < 16.0 || pv.bounds.size.height < 16.0) return;
+            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale = MIN(2.0, [UIScreen mainScreen].scale);
+            fmt.opaque = NO;
+            UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:pv.bounds.size format:fmt];
+            snap = [ren imageWithActions:^(UIGraphicsImageRendererContext *rctx) {
+                (void)rctx;
+                [pv drawViewHierarchyInRect:pv.bounds afterScreenUpdates:NO];
+            }];
+        };
+        if ([NSThread isMainThread]) cap();
+        else dispatch_sync(dispatch_get_main_queue(), cap);
+        if (snap) {
+            if (outSourceDesc) *outSourceDesc = @"Preview Frame";
+            return snap;
+        }
+    }
+    return nil;
+}
+
+// --- Straight RGBA Conversion & Image Helpers ---
+
+static BOOL AMExtractStraightRGBA(UIImage *img,
+                                  int *outW,
+                                  int *outH,
+                                  std::vector<uint8_t> &outRGBA,
+                                  BOOL *outHasTransparency) {
+    UIImage *up = AMNormalizeUprightUIImage(img);
+    CGImageRef cg = up.CGImage;
+    if (!cg) return NO;
+    int w = (int)CGImageGetWidth(cg);
+    int h = (int)CGImageGetHeight(cg);
+    if (w < 2 || h < 2) return NO;
+
+    std::vector<uint8_t> buf((size_t)w * (size_t)h * 4, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf.data(), (size_t)w, (size_t)h, 8, (size_t)w * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NO;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
+    CGContextRelease(ctx);
+
+    BOOL hasAlpha = NO;
+    size_t npx = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < npx; ++i) {
+        uint8_t a = buf[i * 4 + 3];
+        if (a < 254) {
+            hasAlpha = YES;
+            if (a > 0) {
+                float invA = 255.0f / (float)a;
+                buf[i * 4 + 0] = (uint8_t)fminf(255.0f, roundf((float)buf[i * 4 + 0] * invA));
+                buf[i * 4 + 1] = (uint8_t)fminf(255.0f, roundf((float)buf[i * 4 + 1] * invA));
+                buf[i * 4 + 2] = (uint8_t)fminf(255.0f, roundf((float)buf[i * 4 + 2] * invA));
+            } else {
+                buf[i * 4 + 0] = 0;
+                buf[i * 4 + 1] = 0;
+                buf[i * 4 + 2] = 0;
+            }
+        }
+    }
+
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    if (outHasTransparency) *outHasTransparency = hasAlpha;
+    outRGBA.swap(buf);
+    return YES;
+}
+
+static UIImage * _Nullable AMUIImageFromStraightRGBA(const uint8_t *rgba, int w, int h) {
+    if (!rgba || w < 1 || h < 1) return nil;
+    size_t npx = (size_t)w * (size_t)h;
+    std::vector<uint8_t> premul(npx * 4);
+    for (size_t i = 0; i < npx; ++i) {
+        uint8_t a = rgba[i * 4 + 3];
+        if (a == 255) {
+            premul[i * 4 + 0] = rgba[i * 4 + 0];
+            premul[i * 4 + 1] = rgba[i * 4 + 1];
+            premul[i * 4 + 2] = rgba[i * 4 + 2];
+            premul[i * 4 + 3] = 255;
+        } else if (a == 0) {
+            premul[i * 4 + 0] = 0;
+            premul[i * 4 + 1] = 0;
+            premul[i * 4 + 2] = 0;
+            premul[i * 4 + 3] = 0;
+        } else {
+            uint32_t aa = a;
+            premul[i * 4 + 0] = (uint8_t)((rgba[i * 4 + 0] * aa + 127) / 255);
+            premul[i * 4 + 1] = (uint8_t)((rgba[i * 4 + 1] * aa + 127) / 255);
+            premul[i * 4 + 2] = (uint8_t)((rgba[i * 4 + 2] * aa + 127) / 255);
+            premul[i * 4 + 3] = a;
+        }
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(premul.data(), (size_t)w, (size_t)h, 8, (size_t)w * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGImageRef cg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!cg) return nil;
+    UIImage *res = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    return res;
+}
+
+static UIImage * _Nullable AMResizeUIImageHighQuality(UIImage *src, int dstW, int dstH) {
+    if (!src || !src.CGImage || dstW < 1 || dstH < 1) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)dstW, (size_t)dstH, 8, (size_t)dstW * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH), src.CGImage);
+    CGImageRef cg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!cg) return nil;
+    UIImage *out = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    return out;
+}
+
+static BOOL AMIsLikelyBWMangaRGBA(const uint8_t *rgba, int w, int h) {
+    if (!rgba || w < 4 || h < 4) return NO;
+    int step = MAX(1, MIN(w, h) / 96);
+    double chromaSum = 0.0;
+    int count = 0;
+    for (int y = 0; y < h; y += step) {
+        for (int x = 0; x < w; x += step) {
+            const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4;
+            if (p[3] < 20) continue;
+            uint8_t mx = MAX(p[0], MAX(p[1], p[2]));
+            uint8_t mn = MIN(p[0], MIN(p[1], p[2]));
+            chromaSum += (double)(mx - mn) / 255.0;
+            count++;
+        }
+    }
+    if (count < 16) return NO;
+    return (chromaSum / (double)count) < 0.085;
+}
+
+static inline float AMReadMLArrayFloat(const MLMultiArray *arr, NSInteger idx) {
+    if (arr.dataType == MLMultiArrayDataTypeFloat32) {
+        return ((const float *)arr.dataPointer)[idx];
+    } else if (arr.dataType == MLMultiArrayDataTypeFloat16) {
+        return (float)((const __fp16 *)arr.dataPointer)[idx];
+    } else if (arr.dataType == MLMultiArrayDataTypeDouble) {
+        return (float)((const double *)arr.dataPointer)[idx];
+    }
+    return [[arr objectAtIndexedSubscript:idx] floatValue];
+}
+
+// --- Engine 1: Real-ESRGAN x4plus_anime_6B Seamless Tiled CoreML Upscaler ---
+
+static UIImage * _Nullable AMRunAnimeUpscalerWithModel(UIImage *sourceImage,
+                                                       MLModel *model,
+                                                       int targetScale, // 2 or 4
+                                                       volatile int32_t *cancelFlag,
+                                                       void (^ _Nullable progress)(float frac, NSString *status),
+                                                       NSError **outErr) {
+    int srcW = 0, srcH = 0;
+    BOOL hasAlpha = NO;
+    std::vector<uint8_t> srcRGBA;
+    if (!AMExtractStraightRGBA(sourceImage, &srcW, &srcH, srcRGBA, &hasAlpha)) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not decode layer image."}];
+        return nil;
+    }
+
+    // Protect iOS Metal texture & RAM limits (cap 4x intermediate at 4096px max edge)
+    const int maxFinalDim = 4096;
+    int desiredFinalW = srcW * targetScale;
+    int desiredFinalH = srcH * targetScale;
+    if (MAX(desiredFinalW, desiredFinalH) > maxFinalDim) {
+        double sc = (double)maxFinalDim / (double)MAX(desiredFinalW, desiredFinalH);
+        desiredFinalW = MAX(2, (int)llround((double)desiredFinalW * sc));
+        desiredFinalH = MAX(2, (int)llround((double)desiredFinalH * sc));
+    }
+
+    // If source is already huge (> 1024 on longest side for 4x), pre-cap working input so tile count stays reasonable
+    int workW = srcW, workH = srcH;
+    std::vector<uint8_t> workRGBA;
+    const int maxWorkInDim = (targetScale == 4) ? 1024 : 1536;
+    if (MAX(srcW, srcH) > maxWorkInDim) {
+        double sc = (double)maxWorkInDim / (double)MAX(srcW, srcH);
+        workW = MAX(16, (int)llround((double)srcW * sc));
+        workH = MAX(16, (int)llround((double)srcH * sc));
+        UIImage *scaled = AMResizeUIImageHighQuality(sourceImage, workW, workH);
+        if (!scaled || !AMExtractStraightRGBA(scaled, &workW, &workH, workRGBA, &hasAlpha)) {
+            workW = srcW; workH = srcH; workRGBA = srcRGBA;
+        }
+    } else {
+        workRGBA = srcRGBA;
+    }
+
+    const int tileIn = 256;
+    const int netScale = 4;
+    const int tileOut = tileIn * netScale; // 1024
+    const int overlapIn = 24;
+    const int stepIn = tileIn - overlapIn * 2; // 208
+    const int outW = workW * netScale;
+    const int outH = workH * netScale;
+
+    // Build tile start coordinates covering [0, workW) x [0, workH)
+    auto buildStarts = [](int dim, int tile, int step) -> std::vector<int> {
+        std::vector<int> starts;
+        if (dim <= tile) {
+            starts.push_back(0);
+            return starts;
+        }
+        for (int pos = 0; pos < dim; pos += step) {
+            int s = pos;
+            if (s + tile > dim) s = MAX(0, dim - tile);
+            if (starts.empty() || starts.back() != s) starts.push_back(s);
+            if (s + tile >= dim) break;
+        }
+        return starts;
+    };
+
+    std::vector<int> xs = buildStarts(workW, tileIn, stepIn);
+    std::vector<int> ys = buildStarts(workH, tileIn, stepIn);
+    int totalTiles = (int)(xs.size() * ys.size());
+
+    // Precompute smooth 1D feather ramp across overlap region (in output coords)
+    const int overlapOut = overlapIn * netScale; // 96
+    std::vector<float> ramp(tileOut, 1.0f);
+    for (int i = 0; i < overlapOut; ++i) {
+        float t = ((float)i + 0.5f) / (float)overlapOut;
+        float wgt = 0.5f - 0.5f * cosf(t * (float)M_PI);
+        ramp[i] = fmaxf(0.001f, wgt);
+        ramp[tileOut - 1 - i] = fmaxf(0.001f, wgt);
+    }
+
+    std::vector<float> accumRGB((size_t)outW * (size_t)outH * 3, 0.0f);
+    std::vector<float> accumW((size_t)outW * (size_t)outH, 0.0f);
+
+    NSString *inName = model.modelDescription.inputDescriptionsByName.allKeys.firstObject ?: @"input";
+    NSString *outName = model.modelDescription.outputDescriptionsByName.allKeys.firstObject ?: @"output";
+
+    int tileIdx = 0;
+    for (size_t yi = 0; yi < ys.size(); ++yi) {
+        for (size_t xi = 0; xi < xs.size(); ++xi) {
+            if (cancelFlag && __atomic_load_n(cancelFlag, __ATOMIC_RELAXED)) {
+                if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:-999 userInfo:@{NSLocalizedDescriptionKey: @"Cancelled."}];
+                return nil;
+            }
+            tileIdx++;
+            if (progress) {
+                float f = (float)(tileIdx - 1) / (float)MAX(1, totalTiles);
+                NSString *st = [NSString stringWithFormat:@"Upscaling tile %d / %d...", tileIdx, totalTiles];
+                dispatch_async(dispatch_get_main_queue(), ^{ progress(f, st); });
+            }
+
+            int x0 = xs[xi];
+            int y0 = ys[yi];
+            BOOL isLeftEdge = (xi == 0);
+            BOOL isRightEdge = (xi + 1 == xs.size());
+            BOOL isTopEdge = (yi == 0);
+            BOOL isBotEdge = (yi + 1 == ys.size());
+
+            @autoreleasepool {
+                NSError *err = nil;
+                MLMultiArray *inArr = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(tileIn), @(tileIn)]
+                                                                 dataType:MLMultiArrayDataTypeFloat32
+                                                                    error:&err];
+                if (!inArr) {
+                    if (outErr) *outErr = err;
+                    return nil;
+                }
+                float *inPtr = (float *)inArr.dataPointer;
+                NSInteger sC = inArr.strides[1].integerValue;
+                NSInteger sY = inArr.strides[2].integerValue;
+                NSInteger sX = inArr.strides[3].integerValue;
+
+                for (int ty = 0; ty < tileIn; ++ty) {
+                    int sy = MIN(workH - 1, MAX(0, y0 + ty));
+                    const uint8_t *rowPtr = workRGBA.data() + (size_t)sy * (size_t)workW * 4;
+                    NSInteger rowBase0 = 0 * sC + ty * sY;
+                    NSInteger rowBase1 = 1 * sC + ty * sY;
+                    NSInteger rowBase2 = 2 * sC + ty * sY;
+                    for (int tx = 0; tx < tileIn; ++tx) {
+                        int sx = MIN(workW - 1, MAX(0, x0 + tx));
+                        const uint8_t *px = rowPtr + (size_t)sx * 4;
+                        inPtr[rowBase0 + tx * sX] = (float)px[0] * (1.0f / 255.0f);
+                        inPtr[rowBase1 + tx * sX] = (float)px[1] * (1.0f / 255.0f);
+                        inPtr[rowBase2 + tx * sX] = (float)px[2] * (1.0f / 255.0f);
+                    }
+                }
+
+                MLDictionaryFeatureProvider *prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{inName: inArr} error:&err];
+                id<MLFeatureProvider> outProv = prov ? [model predictionFromFeatures:prov error:&err] : nil;
+                MLMultiArray *outArr = outProv ? [outProv featureValueForName:outName].multiArrayValue : nil;
+                if (!outArr) {
+                    if (outErr) *outErr = err ?: [NSError errorWithDomain:@"AMUpscale" code:2 userInfo:@{NSLocalizedDescriptionKey: @"CoreML prediction failed."}];
+                    return nil;
+                }
+
+                NSInteger oSC = outArr.strides[1].integerValue;
+                NSInteger oSY = outArr.strides[2].integerValue;
+                NSInteger oSX = outArr.strides[3].integerValue;
+
+                int ox0 = x0 * netScale;
+                int oy0 = y0 * netScale;
+                int validW = MIN(tileOut, outW - ox0);
+                int validH = MIN(tileOut, outH - oy0);
+
+                for (int ty = 0; ty < validH; ++ty) {
+                    float wy = 1.0f;
+                    if (!isTopEdge && ty < overlapOut) wy = ramp[ty];
+                    else if (!isBotEdge && ty >= tileOut - overlapOut) wy = ramp[ty];
+
+                    int dy = oy0 + ty;
+                    float *dstRow = accumRGB.data() + ((size_t)dy * (size_t)outW + (size_t)ox0) * 3;
+                    float *wRow = accumW.data() + (size_t)dy * (size_t)outW + (size_t)ox0;
+
+                    NSInteger oBase0 = 0 * oSC + ty * oSY;
+                    NSInteger oBase1 = 1 * oSC + ty * oSY;
+                    NSInteger oBase2 = 2 * oSC + ty * oSY;
+
+                    for (int tx = 0; tx < validW; ++tx) {
+                        float wx = 1.0f;
+                        if (!isLeftEdge && tx < overlapOut) wx = ramp[tx];
+                        else if (!isRightEdge && tx >= tileOut - overlapOut) wx = ramp[tx];
+                        float wgt = wx * wy;
+
+                        float r = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase0 + tx * oSX)));
+                        float g = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase1 + tx * oSX)));
+                        float b = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase2 + tx * oSX)));
+
+                        dstRow[tx * 3 + 0] += r * wgt;
+                        dstRow[tx * 3 + 1] += g * wgt;
+                        dstRow[tx * 3 + 2] += b * wgt;
+                        wRow[tx] += wgt;
+                    }
+                }
+            }
+        }
+    }
+
+    if (progress) {
+        dispatch_async(dispatch_get_main_queue(), ^{ progress(0.96f, @"Finalizing sharp PNG..."); });
+    }
+
+    // Reconstruct RGBA at 4x (with smooth bilinear alpha upscale if source had transparency)
+    std::vector<uint8_t> outRGBA((size_t)outW * (size_t)outH * 4, 255);
+    for (int y = 0; y < outH; ++y) {
+        float syF = ((float)y + 0.5f) * ((float)workH / (float)outH) - 0.5f;
+        int sy0 = MAX(0, MIN(workH - 1, (int)floorf(syF)));
+        int sy1 = MIN(workH - 1, sy0 + 1);
+        float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+
+        for (int x = 0; x < outW; ++x) {
+            size_t idx = (size_t)y * (size_t)outW + (size_t)x;
+            float invW = (accumW[idx] > 1e-6f) ? (1.0f / accumW[idx]) : 1.0f;
+            outRGBA[idx * 4 + 0] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, accumRGB[idx * 3 + 0] * invW * 255.0f)));
+            outRGBA[idx * 4 + 1] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, accumRGB[idx * 3 + 1] * invW * 255.0f)));
+            outRGBA[idx * 4 + 2] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, accumRGB[idx * 3 + 2] * invW * 255.0f)));
+            if (hasAlpha) {
+                float sxF = ((float)x + 0.5f) * ((float)workW / (float)outW) - 0.5f;
+                int sx0 = MAX(0, MIN(workW - 1, (int)floorf(sxF)));
+                int sx1 = MIN(workW - 1, sx0 + 1);
+                float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
+                float a00 = (float)workRGBA[((size_t)sy0 * (size_t)workW + (size_t)sx0) * 4 + 3];
+                float a10 = (float)workRGBA[((size_t)sy0 * (size_t)workW + (size_t)sx1) * 4 + 3];
+                float a01 = (float)workRGBA[((size_t)sy1 * (size_t)workW + (size_t)sx0) * 4 + 3];
+                float a11 = (float)workRGBA[((size_t)sy1 * (size_t)workW + (size_t)sx1) * 4 + 3];
+                float aVal = (a00 * (1.0f - fx) + a10 * fx) * (1.0f - fy) + (a01 * (1.0f - fx) + a11 * fx) * fy;
+                outRGBA[idx * 4 + 3] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, aVal)));
+            } else {
+                outRGBA[idx * 4 + 3] = 255;
+            }
+        }
+    }
+
+    UIImage *full4x = AMUIImageFromStraightRGBA(outRGBA.data(), outW, outH);
+    if (!full4x) return nil;
+    if (desiredFinalW != outW || desiredFinalH != outH) {
+        return AMResizeUIImageHighQuality(full4x, desiredFinalW, desiredFinalH) ?: full4x;
+    }
+    return full4x;
+}
+
+// --- Engine 2: Anime & B&W Manga Background Removal (BiRefNet-Lite / ISNet-Anime / Vision) ---
+
+enum AMAIBGModelChoice : NSInteger {
+    AMAIBGModelBiRefNetManga = 0, // BiRefNet-Lite 1024 (Best for B&W manga + fine lineart, iOS 17+)
+    AMAIBGModelISNetAnime    = 1, // ISNet-Anime 1024 (skytnt/anime-seg, anime specialist, iOS 16+)
+    AMAIBGModelVisionFast    = 2  // Apple iOS Vision (Instant offline fallback)
+};
+
+static BOOL AMRunBiRefNetMask(const uint8_t *rgba, int w, int h, MLModel *model, std::vector<float> &outMask, NSError **outErr) {
+    const int S = 1024;
+    @autoreleasepool {
+        NSError *err = nil;
+        MLMultiArray *inArr = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(S), @(S)]
+                                                         dataType:MLMultiArrayDataTypeFloat32
+                                                            error:&err];
+        if (!inArr) { if (outErr) *outErr = err; return NO; }
+
+        float *inPtr = (float *)inArr.dataPointer;
+        NSInteger sC = inArr.strides[1].integerValue;
+        NSInteger sY = inArr.strides[2].integerValue;
+        NSInteger sX = inArr.strides[3].integerValue;
+
+        // Direct bilinear resize to 1024x1024 + ImageNet normalization (mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225])
+        const float mean[3] = {0.485f, 0.456f, 0.406f};
+        const float invStd[3] = {1.0f / 0.229f, 1.0f / 0.224f, 1.0f / 0.225f};
+
+        for (int y = 0; y < S; ++y) {
+            float syF = ((float)y + 0.5f) * ((float)h / (float)S) - 0.5f;
+            int sy0 = MAX(0, MIN(h - 1, (int)floorf(syF)));
+            int sy1 = MIN(h - 1, sy0 + 1);
+            float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+            const uint8_t *r0 = rgba + (size_t)sy0 * (size_t)w * 4;
+            const uint8_t *r1 = rgba + (size_t)sy1 * (size_t)w * 4;
+
+            NSInteger base0 = 0 * sC + y * sY;
+            NSInteger base1 = 1 * sC + y * sY;
+            NSInteger base2 = 2 * sC + y * sY;
+
+            for (int x = 0; x < S; ++x) {
+                float sxF = ((float)x + 0.5f) * ((float)w / (float)S) - 0.5f;
+                int sx0 = MAX(0, MIN(w - 1, (int)floorf(sxF)));
+                int sx1 = MIN(w - 1, sx0 + 1);
+                float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
+
+                const uint8_t *p00 = r0 + (size_t)sx0 * 4;
+                const uint8_t *p10 = r0 + (size_t)sx1 * 4;
+                const uint8_t *p01 = r1 + (size_t)sx0 * 4;
+                const uint8_t *p11 = r1 + (size_t)sx1 * 4;
+
+                float rgb[3];
+                for (int c = 0; c < 3; ++c) {
+                    float v0 = (float)p00[c] * (1.0f - fx) + (float)p10[c] * fx;
+                    float v1 = (float)p01[c] * (1.0f - fx) + (float)p11[c] * fx;
+                    float v = (v0 * (1.0f - fy) + v1 * fy) * (1.0f / 255.0f);
+                    rgb[c] = (v - mean[c]) * invStd[c];
+                }
+                inPtr[base0 + x * sX] = rgb[0];
+                inPtr[base1 + x * sX] = rgb[1];
+                inPtr[base2 + x * sX] = rgb[2];
+            }
+        }
+
+        NSString *inName = model.modelDescription.inputDescriptionsByName.allKeys.firstObject ?: @"image";
+        NSString *outName = model.modelDescription.outputDescriptionsByName.allKeys.firstObject ?: @"mask_logits";
+        MLDictionaryFeatureProvider *prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{inName: inArr} error:&err];
+        id<MLFeatureProvider> outProv = prov ? [model predictionFromFeatures:prov error:&err] : nil;
+        MLMultiArray *outArr = outProv ? [outProv featureValueForName:outName].multiArrayValue : nil;
+        if (!outArr) {
+            if (outErr) *outErr = err ?: [NSError errorWithDomain:@"AMRemoveBG" code:2 userInfo:@{NSLocalizedDescriptionKey: @"BiRefNet prediction failed."}];
+            return NO;
+        }
+
+        // Convert logits -> sigmoid probability at 1024x1024
+        NSInteger rank = outArr.shape.count;
+        NSInteger oSY = (rank >= 4) ? outArr.strides[2].integerValue : outArr.strides[rank - 2].integerValue;
+        NSInteger oSX = (rank >= 4) ? outArr.strides[3].integerValue : outArr.strides[rank - 1].integerValue;
+        std::vector<float> mask1024((size_t)S * (size_t)S);
+        for (int y = 0; y < S; ++y) {
+            NSInteger rowBase = y * oSY;
+            for (int x = 0; x < S; ++x) {
+                float logit = AMReadMLArrayFloat(outArr, rowBase + x * oSX);
+                if (!isfinite(logit)) logit = 0.0f;
+                logit = fmaxf(-25.0f, fminf(25.0f, logit));
+                mask1024[(size_t)y * (size_t)S + (size_t)x] = 1.0f / (1.0f + expf(-logit));
+            }
+        }
+
+        // Bilinear resample 1024x1024 mask back to original (w, h)
+        outMask.resize((size_t)w * (size_t)h);
+        for (int y = 0; y < h; ++y) {
+            float syF = ((float)y + 0.5f) * ((float)S / (float)h) - 0.5f;
+            int sy0 = MAX(0, MIN(S - 1, (int)floorf(syF)));
+            int sy1 = MIN(S - 1, sy0 + 1);
+            float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+            const float *m0 = mask1024.data() + (size_t)sy0 * (size_t)S;
+            const float *m1 = mask1024.data() + (size_t)sy1 * (size_t)S;
+            for (int x = 0; x < w; ++x) {
+                float sxF = ((float)x + 0.5f) * ((float)S / (float)w) - 0.5f;
+                int sx0 = MAX(0, MIN(S - 1, (int)floorf(sxF)));
+                int sx1 = MIN(S - 1, sx0 + 1);
+                float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
+                float v0 = m0[sx0] * (1.0f - fx) + m0[sx1] * fx;
+                float v1 = m1[sx0] * (1.0f - fx) + m1[sx1] * fx;
+                outMask[(size_t)y * (size_t)w + (size_t)x] = v0 * (1.0f - fy) + v1 * fy;
+            }
+        }
+        return YES;
+    }
+}
+
+static BOOL AMRunISNetAnimeMask(const uint8_t *rgba, int w, int h, MLModel *model, std::vector<float> &outMask, NSError **outErr) {
+    const int S = 1024;
+    @autoreleasepool {
+        NSError *err = nil;
+        MLMultiArray *inArr = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(S), @(S)]
+                                                         dataType:MLMultiArrayDataTypeFloat32
+                                                            error:&err];
+        if (!inArr) { if (outErr) *outErr = err; return NO; }
+
+        float *inPtr = (float *)inArr.dataPointer;
+        memset(inPtr, 0, (size_t)inArr.count * sizeof(float));
+        NSInteger sC = inArr.strides[1].integerValue;
+        NSInteger sY = inArr.strides[2].integerValue;
+        NSInteger sX = inArr.strides[3].integerValue;
+
+        // Exact SkyTNT/anime-segmentation letterbox preprocessing: RGB [0, 1] padded into 1024x1024
+        int nh = (h > w) ? S : MAX(1, (int)((int64_t)S * h / w));
+        int nw = (h > w) ? MAX(1, (int)((int64_t)S * w / h)) : S;
+        int ph = (S - nh) / 2;
+        int pw = (S - nw) / 2;
+
+        for (int y = 0; y < nh; ++y) {
+            float syF = ((float)y + 0.5f) * ((float)h / (float)nh) - 0.5f;
+            int sy0 = MAX(0, MIN(h - 1, (int)floorf(syF)));
+            int sy1 = MIN(h - 1, sy0 + 1);
+            float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+            const uint8_t *r0 = rgba + (size_t)sy0 * (size_t)w * 4;
+            const uint8_t *r1 = rgba + (size_t)sy1 * (size_t)w * 4;
+
+            NSInteger base0 = 0 * sC + (ph + y) * sY;
+            NSInteger base1 = 1 * sC + (ph + y) * sY;
+            NSInteger base2 = 2 * sC + (ph + y) * sY;
+
+            for (int x = 0; x < nw; ++x) {
+                float sxF = ((float)x + 0.5f) * ((float)w / (float)nw) - 0.5f;
+                int sx0 = MAX(0, MIN(w - 1, (int)floorf(sxF)));
+                int sx1 = MIN(w - 1, sx0 + 1);
+                float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
+
+                const uint8_t *p00 = r0 + (size_t)sx0 * 4;
+                const uint8_t *p10 = r0 + (size_t)sx1 * 4;
+                const uint8_t *p01 = r1 + (size_t)sx0 * 4;
+                const uint8_t *p11 = r1 + (size_t)sx1 * 4;
+
+                float r = (((float)p00[0] * (1.0f - fx) + (float)p10[0] * fx) * (1.0f - fy) +
+                           ((float)p01[0] * (1.0f - fx) + (float)p11[0] * fx) * fy) * (1.0f / 255.0f);
+                float g = (((float)p00[1] * (1.0f - fx) + (float)p10[1] * fx) * (1.0f - fy) +
+                           ((float)p01[1] * (1.0f - fx) + (float)p11[1] * fx) * fy) * (1.0f / 255.0f);
+                float b = (((float)p00[2] * (1.0f - fx) + (float)p10[2] * fx) * (1.0f - fy) +
+                           ((float)p01[2] * (1.0f - fx) + (float)p11[2] * fx) * fy) * (1.0f / 255.0f);
+
+                NSInteger ox = (pw + x) * sX;
+                inPtr[base0 + ox] = r;
+                inPtr[base1 + ox] = g;
+                inPtr[base2 + ox] = b;
+            }
+        }
+
+        NSString *inName = model.modelDescription.inputDescriptionsByName.allKeys.firstObject ?: @"image";
+        NSString *outName = model.modelDescription.outputDescriptionsByName.allKeys.firstObject ?: @"mask";
+        MLDictionaryFeatureProvider *prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{inName: inArr} error:&err];
+        id<MLFeatureProvider> outProv = prov ? [model predictionFromFeatures:prov error:&err] : nil;
+        MLMultiArray *outArr = outProv ? [outProv featureValueForName:outName].multiArrayValue : nil;
+        if (!outArr) {
+            if (outErr) *outErr = err ?: [NSError errorWithDomain:@"AMRemoveBG" code:3 userInfo:@{NSLocalizedDescriptionKey: @"ISNet-Anime prediction failed."}];
+            return NO;
+        }
+
+        NSInteger rank = outArr.shape.count;
+        NSInteger oSY = (rank >= 4) ? outArr.strides[2].integerValue : outArr.strides[rank - 2].integerValue;
+        NSInteger oSX = (rank >= 4) ? outArr.strides[3].integerValue : outArr.strides[rank - 1].integerValue;
+
+        // Crop letterbox [ph:ph+nh, pw:pw+nw] and bilinear resample back to (w, h)
+        std::vector<float> cropMask((size_t)nw * (size_t)nh);
+        for (int y = 0; y < nh; ++y) {
+            NSInteger rowBase = (ph + y) * oSY;
+            for (int x = 0; x < nw; ++x) {
+                float p = AMReadMLArrayFloat(outArr, rowBase + (pw + x) * oSX);
+                if (!isfinite(p)) p = 0.0f;
+                cropMask[(size_t)y * (size_t)nw + (size_t)x] = fmaxf(0.0f, fminf(1.0f, p));
+            }
+        }
+
+        outMask.resize((size_t)w * (size_t)h);
+        for (int y = 0; y < h; ++y) {
+            float syF = ((float)y + 0.5f) * ((float)nh / (float)h) - 0.5f;
+            int sy0 = MAX(0, MIN(nh - 1, (int)floorf(syF)));
+            int sy1 = MIN(nh - 1, sy0 + 1);
+            float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+            const float *m0 = cropMask.data() + (size_t)sy0 * (size_t)nw;
+            const float *m1 = cropMask.data() + (size_t)sy1 * (size_t)nw;
+            for (int x = 0; x < w; ++x) {
+                float sxF = ((float)x + 0.5f) * ((float)nw / (float)w) - 0.5f;
+                int sx0 = MAX(0, MIN(nw - 1, (int)floorf(sxF)));
+                int sx1 = MIN(nw - 1, sx0 + 1);
+                float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
+                float v0 = m0[sx0] * (1.0f - fx) + m0[sx1] * fx;
+                float v1 = m1[sx0] * (1.0f - fx) + m1[sx1] * fx;
+                outMask[(size_t)y * (size_t)w + (size_t)x] = v0 * (1.0f - fy) + v1 * fy;
+            }
+        }
+        return YES;
+    }
+}
+
+static BOOL AMRunVisionMask(UIImage *srcImage, int w, int h, std::vector<float> &outMask, NSError **outErr) {
+    UIImage *up = AMNormalizeUprightUIImage(srcImage);
+    CGImageRef cg = up.CGImage;
+    if (!cg) return NO;
+
+    CVPixelBufferRef maskPB = NULL;
+    NSError *err = nil;
+
+    if (@available(iOS 17.0, *)) {
+        VNGenerateForegroundInstanceMaskRequest *req = [[VNGenerateForegroundInstanceMaskRequest alloc] init];
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+        if ([handler performRequests:@[req] error:&err]) {
+            VNInstanceMaskObservation *obs = req.results.firstObject;
+            if (obs && obs.allInstances.count > 0) {
+                maskPB = [obs generateScaledMaskForImageForInstances:obs.allInstances fromRequestHandler:handler error:&err];
+            }
+        }
+    }
+    if (!maskPB) {
+        if (@available(iOS 15.0, *)) {
+            VNGeneratePersonSegmentationRequest *req = [[VNGeneratePersonSegmentationRequest alloc] init];
+            req.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelAccurate;
+            req.outputPixelFormat = kCVPixelFormatType_OneComponent8;
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+            if ([handler performRequests:@[req] error:&err]) {
+                VNPixelBufferObservation *obs = req.results.firstObject;
+                if (obs && obs.pixelBuffer) {
+                    maskPB = CVPixelBufferRetain(obs.pixelBuffer);
+                }
+            }
+        }
+    }
+
+    if (!maskPB) {
+        if (outErr) *outErr = err ?: [NSError errorWithDomain:@"AMRemoveBG" code:4 userInfo:@{NSLocalizedDescriptionKey: @"iOS Vision found no foreground subject. Try BiRefNet or ISNet."}];
+        return NO;
+    }
+
+    CVPixelBufferLockBaseAddress(maskPB, kCVPixelBufferLock_ReadOnly);
+    int mw = (int)CVPixelBufferGetWidth(maskPB);
+    int mh = (int)CVPixelBufferGetHeight(maskPB);
+    size_t bpr = CVPixelBufferGetBytesPerRow(maskPB);
+    OSType pixFmt = CVPixelBufferGetPixelFormatType(maskPB);
+    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(maskPB);
+
+    std::vector<float> tmp((size_t)mw * (size_t)mh, 0.0f);
+    if (pixFmt == kCVPixelFormatType_OneComponent32Float) {
+        for (int y = 0; y < mh; ++y) {
+            const float *row = (const float *)(base + (size_t)y * bpr);
+            for (int x = 0; x < mw; ++x) {
+                tmp[(size_t)y * (size_t)mw + (size_t)x] = fmaxf(0.0f, fminf(1.0f, row[x]));
+            }
+        }
+    } else {
+        for (int y = 0; y < mh; ++y) {
+            const uint8_t *row = base + (size_t)y * bpr;
+            for (int x = 0; x < mw; ++x) {
+                tmp[(size_t)y * (size_t)mw + (size_t)x] = (float)row[x] * (1.0f / 255.0f);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(maskPB, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(maskPB);
+
+    outMask.resize((size_t)w * (size_t)h);
+    for (int y = 0; y < h; ++y) {
+        float syF = ((float)y + 0.5f) * ((float)mh / (float)h) - 0.5f;
+        int sy0 = MAX(0, MIN(mh - 1, (int)floorf(syF)));
+        int sy1 = MIN(mh - 1, sy0 + 1);
+        float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+        const float *m0 = tmp.data() + (size_t)sy0 * (size_t)mw;
+        const float *m1 = tmp.data() + (size_t)sy1 * (size_t)mw;
+        for (int x = 0; x < w; ++x) {
+            float sxF = ((float)x + 0.5f) * ((float)mw / (float)w) - 0.5f;
+            int sx0 = MAX(0, MIN(mw - 1, (int)floorf(sxF)));
+            int sx1 = MIN(mw - 1, sx0 + 1);
+            float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
+            float v0 = m0[sx0] * (1.0f - fx) + m0[sx1] * fx;
+            float v1 = m1[sx0] * (1.0f - fx) + m1[sx1] * fx;
+            outMask[(size_t)y * (size_t)w + (size_t)x] = v0 * (1.0f - fy) + v1 * fy;
+        }
+    }
+    return YES;
+}
+
+// Manga B&W Guided Refinement + Ink Halo Decontamination + Transparent PNG Composite
+static UIImage * _Nullable AMCompositeCutoutFromMask(const uint8_t *srcRGBA,
+                                                     int w,
+                                                     int h,
+                                                     const std::vector<float> &rawMask,
+                                                     BOOL mangaBWMode,
+                                                     float edgeCutoff, // 0.15..0.85, default 0.50
+                                                     BOOL invertMask) {
+    if (!srcRGBA || w < 2 || h < 2 || rawMask.size() != (size_t)w * (size_t)h) return nil;
+    size_t npx = (size_t)w * (size_t)h;
+    std::vector<float> alpha(rawMask.begin(), rawMask.end());
+
+    // 1. Specialized B&W Manga Panel Refinement:
+    //    Removes exterior white paper, panel borders & speech-bubble gaps via
+    //    ink-stopped BFS flood-fill while 100% preserving white skin/eyes/clothes
+    //    inside inked character boundaries!
+    if (mangaBWMode) {
+        std::vector<uint8_t> isPaper(npx, 0);
+        std::vector<int> q;
+        q.reserve(npx / 4);
+
+        const float paperLumaSeed = 0.80f;
+        const float paperLumaFlood = 0.78f;
+        const float inkStopLuma = 0.46f;
+        const float fgProtectProb = 0.80f;
+
+        auto pixelLuma = [&](size_t idx) -> float {
+            const uint8_t *p = srcRGBA + idx * 4;
+            return (0.299f * (float)p[0] + 0.587f * (float)p[1] + 0.114f * (float)p[2]) * (1.0f / 255.0f);
+        };
+
+        auto trySeed = [&](int x, int y) {
+            size_t idx = (size_t)y * (size_t)w + (size_t)x;
+            if (isPaper[idx]) return;
+            float lum = pixelLuma(idx);
+            if (lum >= paperLumaSeed && alpha[idx] < 0.72f) {
+                isPaper[idx] = 1;
+                q.push_back((int)idx);
+            }
+        };
+
+        // Seed from image borders + confident neural background pixels
+        for (int x = 0; x < w; ++x) { trySeed(x, 0); trySeed(x, h - 1); }
+        for (int y = 0; y < h; ++y) { trySeed(0, y); trySeed(w - 1, y); }
+        for (size_t idx = 0; idx < npx; ++idx) {
+            if (!isPaper[idx] && alpha[idx] < 0.18f && pixelLuma(idx) >= paperLumaSeed) {
+                isPaper[idx] = 1;
+                q.push_back((int)idx);
+            }
+        }
+
+        // 4-connected ink-stopped BFS flood-fill
+        size_t head = 0;
+        const int dx4[4] = {-1, 1, 0, 0};
+        const int dy4[4] = {0, 0, -1, 1};
+        while (head < q.size()) {
+            int cur = q[head++];
+            int cx = cur % w;
+            int cy = cur / w;
+            for (int k = 0; k < 4; ++k) {
+                int nx = cx + dx4[k];
+                int ny = cy + dy4[k];
+                if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                size_t nIdx = (size_t)ny * (size_t)w + (size_t)nx;
+                if (isPaper[nIdx]) continue;
+                float nLum = pixelLuma(nIdx);
+                // Hard-stop at dark manga ink outlines or high-confidence character interiors
+                if (nLum < inkStopLuma) continue;
+                if (alpha[nIdx] >= fgProtectProb && nLum < 0.92f) continue;
+                if (nLum >= paperLumaFlood && alpha[nIdx] < 0.85f) {
+                    isPaper[nIdx] = 1;
+                    q.push_back((int)nIdx);
+                }
+            }
+        }
+
+        // Apply paper removal + snap crisp black ink pixels bordering foreground
+        for (size_t idx = 0; idx < npx; ++idx) {
+            if (isPaper[idx]) {
+                alpha[idx] = 0.0f;
+            } else if (alpha[idx] > 0.25f && pixelLuma(idx) < 0.28f) {
+                // Reinforce solid dark manga ink strokes on the character boundary
+                alpha[idx] = fminf(1.0f, alpha[idx] * 1.25f + 0.12f);
+            }
+        }
+    }
+
+    // 2. Apply Edge Cutoff S-curve (crisper in Manga B&W mode, smooth anti-aliased in Anime mode)
+    float halfBand = mangaBWMode ? 0.08f : 0.14f;
+    float lo = fmaxf(0.01f, edgeCutoff - halfBand);
+    float hi = fminf(0.99f, edgeCutoff + halfBand);
+    float invSpan = 1.0f / fmaxf(0.01f, hi - lo);
+
+    std::vector<uint8_t> outRGBA(npx * 4);
+    for (size_t idx = 0; idx < npx; ++idx) {
+        float a = alpha[idx];
+        float t = fmaxf(0.0f, fminf(1.0f, (a - lo) * invSpan));
+        // Smoothstep
+        float sa = t * t * (3.0f - 2.0f * t);
+        if (invertMask) sa = 1.0f - sa;
+
+        // Preserve any original transparency in the input
+        float srcA = (float)srcRGBA[idx * 4 + 3] * (1.0f / 255.0f);
+        float finalA = sa * srcA;
+
+        float r = (float)srcRGBA[idx * 4 + 0] * (1.0f / 255.0f);
+        float g = (float)srcRGBA[idx * 4 + 1] * (1.0f / 255.0f);
+        float b = (float)srcRGBA[idx * 4 + 2] * (1.0f / 255.0f);
+
+        // 3. White-Halo Decontamination on semi-transparent manga ink boundaries:
+        //    Strips white paper bleed so black ink stays crisp black over dark edits!
+        if (mangaBWMode && !invertMask && finalA > 0.02f && finalA < 0.96f) {
+            float invA = 1.0f / fmaxf(0.18f, finalA);
+            r = fmaxf(0.0f, fminf(1.0f, (r - (1.0f - finalA) * 1.0f) * invA));
+            g = fmaxf(0.0f, fminf(1.0f, (g - (1.0f - finalA) * 1.0f) * invA));
+            b = fmaxf(0.0f, fminf(1.0f, (b - (1.0f - finalA) * 1.0f) * invA));
+        }
+
+        if (finalA < 0.008f) {
+            outRGBA[idx * 4 + 0] = 0;
+            outRGBA[idx * 4 + 1] = 0;
+            outRGBA[idx * 4 + 2] = 0;
+            outRGBA[idx * 4 + 3] = 0;
+        } else {
+            outRGBA[idx * 4 + 0] = (uint8_t)lrintf(r * 255.0f);
+            outRGBA[idx * 4 + 1] = (uint8_t)lrintf(g * 255.0f);
+            outRGBA[idx * 4 + 2] = (uint8_t)lrintf(b * 255.0f);
+            outRGBA[idx * 4 + 3] = (uint8_t)lrintf(finalA * 255.0f);
+        }
+    }
+
+    return AMUIImageFromStraightRGBA(outRGBA.data(), w, h);
+}
+
+// --- Native SceneElement Image Layer Replacement & Exact Cutout Layer Cloning ---
+
+static void AMClearOptionalFoundationURL(void *dstOptPtr, intptr_t slide) {
+    if (!dstOptPtr) return;
+    typedef void (*DestroyOptFn)(void *, void *, void *);
+    ((DestroyOptFn)(0x100019f70ULL + (uintptr_t)slide))(
+        dstOptPtr,
+        (void *)(0x1033229b0ULL + (uintptr_t)slide),
+        (void *)(0x1026be5a0ULL + (uintptr_t)slide));
+
+    typedef void *(*MetaFn)(uint64_t);
+    void *urlMeta = ((MetaFn)(0x1025b2098ULL + (uintptr_t)slide))(0);
+    if (!urlMeta) return;
+    void **urlVWT = *(void ***)((uint8_t *)urlMeta - 8);
+    typedef void (*StoreTagFn)(void *, uint32_t, uint32_t, void *);
+    ((StoreTagFn)urlVWT[7])(dstOptPtr, 1, 1, urlMeta); // 1 = .none
+}
+
+struct AMReplaceImageEditCtx {
+    uint64_t targetElementId;
+    NSURL * __unsafe_unretained newImageURL;
+    BOOL succeeded;
+};
+static AMReplaceImageEditCtx gAMReplaceImageEditCtx;
+
+static void AMReplaceImageEditCallback(void *scenePtr) {
+    if (!scenePtr || gAMReplaceImageEditCtx.targetElementId == 0 || !gAMReplaceImageEditCtx.newImageURL) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    void **elementsField = (void **)((uint8_t *)scenePtr + elementsOff);
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    void *arrStorage = *elementsField;
+    if (!arrStorage) return;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t elHdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + elHdrOff;
+
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t fillImageOff = *(int32_t *)((uint8_t *)elMeta + 0x2c);
+    int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
+    int32_t fillTypeOff = *(int32_t *)((uint8_t *)elMeta + 0x38);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    for (int64_t i = 0; i < count; ++i) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint64_t *)(elPtr + idOff) != gAMReplaceImageEditCtx.targetElementId) continue;
+
+        AMClearOptionalFoundationURL(elPtr + fillVideoOff, slide);
+        AMSetOptionalFoundationURL(elPtr + fillImageOff, gAMReplaceImageEditCtx.newImageURL, slide);
+        *(uint8_t *)(elPtr + fillTypeOff) = 3;
+        *(uint64_t *)(elPtr + modSerialOff) += 1;
+        gAMReplaceImageEditCtx.succeeded = YES;
+        break;
+    }
+}
+
+static BOOL AMReplaceLayerFillImage(void *holder, uint64_t elementId, NSURL *pngURL) {
+    if (!holder || elementId == 0 || !pngURL) return NO;
+    intptr_t slide = AMMainBinarySlide();
+    gAMReplaceImageEditCtx.targetElementId = elementId;
+    gAMReplaceImageEditCtx.newImageURL = pngURL;
+    gAMReplaceImageEditCtx.succeeded = NO;
+
+    struct { uint64_t cb, holderPtr, fn; } peArgs = {
+        (uint64_t)AMReplaceImageEditCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&peArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    if (gAMReplaceImageEditCtx.succeeded) {
+        AMForceImmediatePreviewRedraw();
+    }
+    return gAMReplaceImageEditCtx.succeeded;
+}
+
+static BOOL AMInsertFreshLocalImageLayer(void *holder,
+                                         NSURL *pngURL,
+                                         CGSize imgPxSize,
+                                         NSString *title,
+                                         int64_t startMs,
+                                         int64_t endMs) {
+    if (!holder || !pngURL) return NO;
+    intptr_t slide = AMMainBinarySlide();
+    if (startMs < 0) startMs = 0;
+    if (endMs <= startMs + 50) endMs = startMs + 2000;
+
+    float imgW = (imgPxSize.width > 16.0) ? (float)imgPxSize.width : 1080.0f;
+    float imgH = (imgPxSize.height > 16.0) ? (float)imgPxSize.height : 1080.0f;
+    float maxSide = MAX(imgW, imgH);
+    if (maxSide > 1080.0f) {
+        float sc = 1080.0f / maxSide;
+        imgW *= sc;
+        imgH *= sc;
+    }
+    float halfW = imgW * 0.5f;
+    float halfH = imgH * 0.5f;
+
+    typedef void *(*MetaFn)(uint64_t);
+    typedef void *(*GenericMetaFn)(void *, void *);
+    typedef void *(*AllocObjFn)(void *, size_t, size_t);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef void (*DestroyOptFn)(void *, void *, void *);
+    typedef void (*ReleaseFn)(void *);
+
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    if (!elMeta) return NO;
+    void **elVWT = *(void ***)((uint8_t *)elMeta - 8);
+    size_t elSize = (size_t)elVWT[8];
+    if (elSize < 0x100 || elSize > 0x4000) return NO;
+
+    uint8_t *elBuf = (uint8_t *)calloc(1, elSize + 64);
+    if (!elBuf) return NO;
+
+    uintptr_t initElAddr = (uintptr_t)(0x1003e19c8ULL + (uintptr_t)slide);
+    __asm__ volatile(
+        "mov x8, %[buf]\n"
+        "blr %[fn]\n"
+        :
+        : [buf] "r"(elBuf), [fn] "r"(initElAddr)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory");
+
+    elBuf[0] = 0; // type = Shape / Media
+    AMSetSceneElementLabel(elBuf, title.length ? title : @"AI Image", slide);
+    *(int64_t *)(elBuf + *(int32_t *)((uint8_t *)elMeta + 0x14)) = startMs;
+    *(int64_t *)(elBuf + *(int32_t *)((uint8_t *)elMeta + 0x18)) = endMs;
+
+    GenericMetaFn getGenMeta = (GenericMetaFn)(0x100009ee4ULL + (uintptr_t)slide);
+    AllocObjFn swiftAlloc = (AllocObjFn)(0x1025bb380ULL + (uintptr_t)slide);
+
+    void *arrMeta = getGenMeta((void *)(0x103330df0ULL + (uintptr_t)slide),
+                               (void *)(0x1026d6ee0ULL + (uintptr_t)slide));
+    void *tupMeta = getGenMeta((void *)(0x1033232d8ULL + (uintptr_t)slide),
+                               (void *)(0x1026bf2c0ULL + (uintptr_t)slide));
+    void **tupVWT = *(void ***)((uint8_t *)tupMeta - 8);
+    size_t tupStride = (size_t)tupVWT[9];
+    size_t tupAlignMask = (size_t)(*(uint8_t *)((uint8_t *)tupVWT + 0x50));
+    size_t elemStart = (tupAlignMask + 0x20) & ~tupAlignMask;
+    uint8_t *arrObj = (uint8_t *)swiftAlloc(arrMeta, elemStart + tupStride, tupAlignMask | 7);
+    if (arrObj) {
+        memcpy(arrObj + 0x10, (const void *)(0x1026be0c0ULL + (uintptr_t)slide), 16);
+        uint8_t *tupPtr = arrObj + elemStart;
+        int32_t valOff = *(int32_t *)((uint8_t *)tupMeta + 0x30);
+        uint8_t *valPtr = tupPtr + valOff;
+
+        *(uint64_t *)(tupPtr + 0) = 0x00000000657a6973ULL;
+        *(uint64_t *)(tupPtr + 8) = 0xe400000000000000ULL;
+
+        void *propBoxMeta = getGenMeta((void *)(0x10332d0e0ULL + (uintptr_t)slide),
+                                       (void *)(0x1026d32d0ULL + (uintptr_t)slide));
+        uint8_t *propObj = (uint8_t *)swiftAlloc(propBoxMeta, 0x58, 7);
+        memcpy(propObj + 0x10, (const void *)(0x1026be0c0ULL + (uintptr_t)slide), 16);
+        *(uint64_t *)(propObj + 0x48) = (uint64_t)(0x102f49558ULL + (uintptr_t)slide);
+        *(uint64_t *)(propObj + 0x50) = (uint64_t)(0x102f49838ULL + (uintptr_t)slide);
+        *(float *)(propObj + 0x20) = halfW;
+        *(float *)(propObj + 0x24) = halfH;
+        *(uint32_t *)(propObj + 0x28) = 0;
+
+        valPtr[0] = 0;
+        *(void **)(valPtr + 8) = propObj;
+        void *propEnumMeta = ((MetaFn)(0x100449304ULL + (uintptr_t)slide))(0);
+        typedef void (*StoreMultiTagFn)(void *, void *, uint32_t);
+        ((StoreMultiTagFn)(0x1025bb884ULL + (uintptr_t)slide))(valPtr, propEnumMeta, 3);
+
+        typedef void *(*DictInitFn)(void *);
+        void *dictObj = ((DictInitFn)(0x100028834ULL + (uintptr_t)slide))(arrObj);
+
+        typedef void (*DeinitBufFn)(void *);
+        ((DeinitBufFn)(0x1025bb848ULL + (uintptr_t)slide))(arrObj);
+        ((DestroyOptFn)(0x100019f70ULL + (uintptr_t)slide))(
+            tupPtr,
+            (void *)(0x1033232d8ULL + (uintptr_t)slide),
+            (void *)(0x1026bf2c0ULL + (uintptr_t)slide));
+        typedef void (*DeallocObjFn)(void *, size_t, size_t);
+        ((DeallocObjFn)(0x1025bb4a0ULL + (uintptr_t)slide))(arrObj, elemStart + tupStride, tupAlignMask | 7);
+
+        void *lsMeta = ((MetaFn)(0x100318df4ULL + (uintptr_t)slide))(0);
+        void **lsVWT = *(void ***)((uint8_t *)lsMeta - 8);
+        size_t lsSize = (size_t)lsVWT[8];
+        uint8_t *lsBuf = (uint8_t *)calloc(1, lsSize + 64);
+        if (lsBuf) {
+            uintptr_t uuidFn = (uintptr_t)(0x1025b23c8ULL + (uintptr_t)slide);
+            __asm__ volatile(
+                "mov x8, %[buf]\n"
+                "blr %[fn]\n"
+                :
+                : [buf] "r"(lsBuf), [fn] "r"(uuidFn)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                  "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory");
+
+            int32_t lsTypeOff = *(int32_t *)((uint8_t *)lsMeta + 0x14);
+            int32_t lsPropsOff = *(int32_t *)((uint8_t *)lsMeta + 0x18);
+            uint64_t rectStrPtr = ((uint64_t)(0x1029f9700ULL + (uintptr_t)slide) - 0x20ULL) | 0x8000000000000000ULL;
+            *(uint64_t *)(lsBuf + lsTypeOff) = 0xd00000000000001eULL;
+            *(uint64_t *)(lsBuf + lsTypeOff + 8) = rectStrPtr;
+            *(void **)(lsBuf + lsPropsOff) = dictObj;
+
+            void *pathObj = NULL;
+            uintptr_t buildPathFn = (uintptr_t)(0x100319d58ULL + (uintptr_t)slide);
+            __asm__ volatile(
+                "fmov s0, wzr\n"
+                "mov x20, %[ls]\n"
+                "blr %[fn]\n"
+                "mov %[out], x0\n"
+                : [out] "=r"(pathObj)
+                : [ls] "r"(lsBuf), [fn] "r"(buildPathFn)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                  "x12", "x13", "x14", "x15", "x16", "x17", "x20", "x30", "v0", "memory");
+            if (pathObj) {
+                typedef void *(*MakeOutlineFn)(void *);
+                void *outlineObj = ((MakeOutlineFn)(0x100300154ULL + (uintptr_t)slide))(pathObj);
+                ((ReleaseFn)(0x1025bb404ULL + (uintptr_t)slide))(pathObj);
+                int32_t outlineOff = *(int32_t *)((uint8_t *)elMeta + 0x40);
+                void *oldOutline = *(void **)(elBuf + outlineOff);
+                if (oldOutline) ((ReleaseFn)(0x1025bb404ULL + (uintptr_t)slide))(oldOutline);
+                *(void **)(elBuf + outlineOff) = outlineObj;
+            }
+
+            int32_t liveShapeOff = *(int32_t *)((uint8_t *)elMeta + 0x4c);
+            void *dstLS = elBuf + liveShapeOff;
+            ((DestroyOptFn)(0x100019f70ULL + (uintptr_t)slide))(
+                dstLS,
+                (void *)(0x103324d08ULL + (uintptr_t)slide),
+                (void *)(0x1026c2fd0ULL + (uintptr_t)slide));
+            typedef void *(*InitWithTakeFn)(void *, void *, void *);
+            ((InitWithTakeFn)lsVWT[4])(dstLS, lsBuf, lsMeta);
+            typedef void (*StoreTagFn)(void *, uint32_t, uint32_t, void *);
+            ((StoreTagFn)lsVWT[7])(dstLS, 0, 1, lsMeta);
+            free(lsBuf);
+        }
+    }
+
+    int32_t fillImageOff = *(int32_t *)((uint8_t *)elMeta + 0x2c);
+    int32_t fillTypeOff = *(int32_t *)((uint8_t *)elMeta + 0x38);
+    AMSetOptionalFoundationURL(elBuf + fillImageOff, pngURL, slide);
+    *(uint8_t *)(elBuf + fillTypeOff) = 3;
+
+    AMCallSceneHolderAddElement(holder, elBuf, slide);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(elBuf, (void *)(0x1003e0404ULL + (uintptr_t)slide));
+    free(elBuf);
+    AMForceImmediatePreviewRedraw();
+    return YES;
+}
+
+static BOOL AMInsertImageLayerCloningElement(void *holder,
+                                             uint64_t srcElementId,
+                                             NSURL *pngURL,
+                                             CGSize imgPxSize,
+                                             NSString *layerLabel,
+                                             BOOL startAtPlayhead) {
+    if (!holder || !pngURL) return NO;
+    intptr_t slide = AMMainBinarySlide();
+    int64_t curTimeMs = AMReadHolderCurrentTime(holder, slide);
+
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef void (*ReleaseFn)(void *);
+    typedef void *(*InitWithCopyFn)(void *, void *, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) {
+        return AMInsertFreshLocalImageLayer(holder, pngURL, imgPxSize, layerLabel, curTimeMs, curTimeMs + 2000);
+    }
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) return NO;
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t outBuf, holderPtr, fn; } csArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&csArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    ((ReleaseFn)(0x1025bb80cULL + slide))(holder);
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void **elVWT = *(void ***)((uint8_t *)elMeta - 8);
+    size_t elSize = (size_t)elVWT[8];
+    size_t elStride = (size_t)elVWT[9];
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
+    int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t fillImageOff = *(int32_t *)((uint8_t *)elMeta + 0x2c);
+    int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
+    int32_t fillTypeOff = *(int32_t *)((uint8_t *)elMeta + 0x38);
+    int32_t outlineOff = *(int32_t *)((uint8_t *)elMeta + 0x40);
+    int32_t speedOff = *(int32_t *)((uint8_t *)elMeta + 0x48);
+    int32_t inOff = *(int32_t *)((uint8_t *)elMeta + 0x50);
+    int32_t outOff = *(int32_t *)((uint8_t *)elMeta + 0x54);
+    int32_t loopOff = *(int32_t *)((uint8_t *)elMeta + 0x58);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    uint8_t *clonedBuf = NULL;
+    int64_t fallbackStartMs = curTimeMs;
+    int64_t fallbackEndMs = curTimeMs + 2000;
+
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t elHdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        uint8_t *basePtr = (uint8_t *)arrStorage + elHdrOff;
+        for (int64_t i = 0; i < count; ++i) {
+            uint8_t *srcEl = basePtr + (size_t)i * elStride;
+            if (*(uint64_t *)(srcEl + idOff) != srcElementId) continue;
+
+            fallbackStartMs = *(int64_t *)(srcEl + startOff);
+            fallbackEndMs = *(int64_t *)(srcEl + endOff);
+
+            uint8_t elType = *(uint8_t *)(srcEl + typeOff);
+            BOOL hasOutline = (*(void **)(srcEl + outlineOff) != NULL);
+            if (elType == 0 && hasOutline && elSize >= 0x100 && elSize <= 0x4000) {
+                clonedBuf = (uint8_t *)calloc(1, elSize + 64);
+                if (clonedBuf) {
+                    // Exact Swift VWT initializeWithCopy(dst, src, metadata) preserves transform, keyframes, size, outline, parent!
+                    ((InitWithCopyFn)elVWT[2])(clonedBuf, srcEl, elMeta);
+                    *(uint64_t *)(clonedBuf + idOff) = 0; // SceneHolder.addElement assigns a brand-new unique ID
+                    AMClearOptionalFoundationURL(clonedBuf + fillVideoOff, slide);
+                    AMSetOptionalFoundationURL(clonedBuf + fillImageOff, pngURL, slide);
+                    *(uint8_t *)(clonedBuf + fillTypeOff) = 3;
+                    *(uint8_t *)(clonedBuf + typeOff) = 0;
+                    *(float *)(clonedBuf + speedOff) = 1.0f;
+                    *(int64_t *)(clonedBuf + inOff) = 0;
+                    *(int64_t *)(clonedBuf + outOff) = 0;
+                    *(uint8_t *)(clonedBuf + loopOff) = 0;
+                    *(uint64_t *)(clonedBuf + modSerialOff) += 1;
+                    if (startAtPlayhead && curTimeMs > fallbackStartMs && curTimeMs < fallbackEndMs - 50) {
+                        *(int64_t *)(clonedBuf + startOff) = curTimeMs;
+                    }
+                    AMSetSceneElementLabel(clonedBuf, layerLabel, slide);
+                }
+            }
+            break;
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, (void *)(0x1003c6b10ULL + slide));
+    free(sceneBuf);
+
+    if (clonedBuf) {
+        AMCallSceneHolderAddElement(holder, clonedBuf, slide);
+        ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(clonedBuf, (void *)(0x1003e0404ULL + (uintptr_t)slide));
+        free(clonedBuf);
+        AMForceImmediatePreviewRedraw();
+        return YES;
+    }
+
+    if (startAtPlayhead && curTimeMs > fallbackStartMs && curTimeMs < fallbackEndMs - 50) {
+        fallbackStartMs = curTimeMs;
+    }
+    return AMInsertFreshLocalImageLayer(holder, pngURL, imgPxSize, layerLabel, fallbackStartMs, fallbackEndMs);
+}
+
+static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *prefix) {
+    if (!img) return nil;
+    NSData *png = UIImagePNGRepresentation(img);
+    if (!png || png.length < 64) return nil;
+    NSURL *dir = AMRockMotionMediaDirectoryURL();
+    if (!dir) return nil;
+    NSString *fname = [NSString stringWithFormat:@"%@_%lld_%04u.png",
+                       prefix ?: @"AM_AI",
+                       (long long)([[NSDate date] timeIntervalSince1970] * 1000.0),
+                       arc4random_uniform(10000)];
+    NSURL *dst = [dir URLByAppendingPathComponent:fname];
+    if (![png writeToURL:dst atomically:YES]) return nil;
+    return dst;
+}
+
+// --- Native Checkerboard Preview View (Tap to Compare Before / After) ---
+
+@interface AMCheckerboardPreviewView : UIView
+@property (nonatomic, strong, nullable) UIImage *originalImage;
+@property (nonatomic, strong, nullable) UIImage *resultImage;
+@property (nonatomic, assign) BOOL showingOriginal;
+@property (nonatomic, copy, nullable) NSString *resultBadgeText;
+- (void)refreshPreview;
+@end
+
+@implementation AMCheckerboardPreviewView {
+    UIImageView *_imgView;
+    UILabel *_badgeLabel;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.layer.cornerRadius = 8.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = AMBorderColor().CGColor;
+        self.clipsToBounds = YES;
+        self.backgroundColor = [self buildCheckerPatternColor];
+
+        _imgView = [[UIImageView alloc] init];
+        _imgView.translatesAutoresizingMaskIntoConstraints = NO;
+        _imgView.contentMode = UIViewContentModeScaleAspectFit;
+        [self addSubview:_imgView];
+
+        _badgeLabel = [[UILabel alloc] init];
+        _badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _badgeLabel.font = AMThemeFont(9.5, UIFontWeightBold);
+        _badgeLabel.textColor = [UIColor whiteColor];
+        _badgeLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.68];
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.layer.cornerRadius = 4.0;
+        _badgeLabel.layer.masksToBounds = YES;
+        _badgeLabel.text = @"ORIG";
+        [self addSubview:_badgeLabel];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_imgView.topAnchor constraintEqualToAnchor:self.topAnchor constant:2.0],
+            [_imgView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-2.0],
+            [_imgView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:2.0],
+            [_imgView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-2.0],
+
+            [_badgeLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:4.0],
+            [_badgeLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-4.0],
+            [_badgeLabel.heightAnchor constraintEqualToConstant:16.0],
+            [_badgeLabel.widthAnchor constraintGreaterThanOrEqualToConstant:36.0],
+        ]];
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTapToggle)];
+        [self addGestureRecognizer:tap];
+    }
+    return self;
+}
+
+- (UIColor *)buildCheckerPatternColor {
+    CGFloat sq = 8.0;
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(sq * 2.0, sq * 2.0), YES, 0.0);
+    [[UIColor colorWithWhite:0.20 alpha:1.0] setFill];
+    UIRectFill(CGRectMake(0, 0, sq * 2.0, sq * 2.0));
+    [[UIColor colorWithWhite:0.30 alpha:1.0] setFill];
+    UIRectFill(CGRectMake(0, 0, sq, sq));
+    UIRectFill(CGRectMake(sq, sq, sq, sq));
+    UIImage *tile = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return tile ? [UIColor colorWithPatternImage:tile] : AMInputSurfaceColor();
+}
+
+- (void)onTapToggle {
+    if (!self.resultImage) return;
+    self.showingOriginal = !self.showingOriginal;
+    [self refreshPreview];
+}
+
+- (void)refreshPreview {
+    if (self.resultImage && !self.showingOriginal) {
+        _imgView.image = self.resultImage;
+        _badgeLabel.text = [NSString stringWithFormat:@" %@ ", self.resultBadgeText.length ? self.resultBadgeText : @"RESULT"];
+        _badgeLabel.textColor = AMAccentGreenColor();
+    } else {
+        _imgView.image = self.originalImage;
+        _badgeLabel.text = @" ORIG ";
+        _badgeLabel.textColor = [UIColor whiteColor];
+    }
+}
+
+@end
+
+// --- Native Bottom Panel 1: AI Anime Upscaler (Real-ESRGAN x4plus_anime_6B) ---
+
+@interface AMUpscalePanelVC : UIViewController
+@property (nonatomic, assign) void *holder;
+@property (nonatomic, assign) uint64_t elementId;
+@end
+
+@implementation AMUpscalePanelVC {
+    AMVisualLayerMediaInfo _layerInfo;
+    UIImage *_sourceImage;
+    UIImage *_upscaledImage;
+    NSString *_sourceDesc;
+    NSInteger _scaleMode;   // 0 = 2x, 1 = 4x
+    NSInteger _outputMode;  // 0 = Replace Layer (image only), 1 = New Layer
+    BOOL _isBusy;
+    volatile int32_t _cancelFlag;
+
+    UILabel *_dimBadge;
+    UIProgressView *_progressBar;
+    AMCheckerboardPreviewView *_previewView;
+    UISegmentedControl *_scaleSeg;
+    UISegmentedControl *_outputSeg;
+    UILabel *_statusLabel;
+    UIButton *_runButton;
+    UIButton *_applyButton;
+}
+
+- (void)dealloc {
+    __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = AMBgColor();
+    _scaleMode = 0; // Default 2x Anime (sharp 4x->2x anti-aliased)
+    _outputMode = 0;
+    _cancelFlag = 0;
+
+    UIButton *backBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    backBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold];
+        [backBtn setImage:[UIImage systemImageNamed:@"chevron.left" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [backBtn setTitle:@"<" forState:UIControlStateNormal];
+    }
+    backBtn.tintColor = [UIColor whiteColor];
+    [backBtn addTarget:self action:@selector(onTapBack) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:backBtn];
+
+    UILabel *titleLbl = [[UILabel alloc] init];
+    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLbl.text = @"AI Upscale (Anime)";
+    titleLbl.font = AMThemeFont(15.0, UIFontWeightBold);
+    titleLbl.textColor = [UIColor whiteColor];
+    [self.view addSubview:titleLbl];
+
+    _dimBadge = [[UILabel alloc] init];
+    _dimBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    _dimBadge.text = @"Loading...";
+    _dimBadge.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    _dimBadge.textColor = AMAccentGreenColor();
+    [self.view addSubview:_dimBadge];
+
+    _progressBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    _progressBar.translatesAutoresizingMaskIntoConstraints = NO;
+    _progressBar.progressTintColor = AMAccentGreenColor();
+    _progressBar.trackTintColor = AMInputSurfaceColor();
+    _progressBar.progress = 0.0f;
+    [self.view addSubview:_progressBar];
+
+    _previewView = [[AMCheckerboardPreviewView alloc] init];
+    _previewView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_previewView];
+
+    UILabel *scaleLbl = [[UILabel alloc] init];
+    scaleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    scaleLbl.text = @"Scale · Real-ESRGAN Anime 6B";
+    scaleLbl.font = AMThemeFont(10.5, UIFontWeightMedium);
+    scaleLbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.68];
+    [self.view addSubview:scaleLbl];
+
+    _scaleSeg = [[UISegmentedControl alloc] initWithItems:@[@"2× Sharp", @"4× Ultra"]];
+    _scaleSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    _scaleSeg.selectedSegmentIndex = _scaleMode;
+    _scaleSeg.backgroundColor = AMInputSurfaceColor();
+    if (@available(iOS 13.0, *)) _scaleSeg.selectedSegmentTintColor = AMAccentGreenColor();
+    [_scaleSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85], NSFontAttributeName: AMThemeFont(11.5, UIFontWeightMedium)} forState:UIControlStateNormal];
+    [_scaleSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: AMSettingsTextColor(), NSFontAttributeName: AMThemeFont(11.5, UIFontWeightBold)} forState:UIControlStateSelected];
+    [_scaleSeg addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:_scaleSeg];
+
+    UILabel *outLbl = [[UILabel alloc] init];
+    outLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    outLbl.text = @"Output Layer";
+    outLbl.font = AMThemeFont(10.5, UIFontWeightMedium);
+    outLbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.68];
+    [self.view addSubview:outLbl];
+
+    _outputSeg = [[UISegmentedControl alloc] initWithItems:@[@"Replace", @"New Layer"]];
+    _outputSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    _outputSeg.selectedSegmentIndex = _outputMode;
+    _outputSeg.backgroundColor = AMInputSurfaceColor();
+    if (@available(iOS 13.0, *)) _outputSeg.selectedSegmentTintColor = AMAccentGreenColor();
+    [_outputSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85], NSFontAttributeName: AMThemeFont(11.5, UIFontWeightMedium)} forState:UIControlStateNormal];
+    [_outputSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: AMSettingsTextColor(), NSFontAttributeName: AMThemeFont(11.5, UIFontWeightBold)} forState:UIControlStateSelected];
+    [_outputSeg addTarget:self action:@selector(onOutputChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:_outputSeg];
+
+    _statusLabel = [[UILabel alloc] init];
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _statusLabel.text = @"Tap Upscale to enhance with Real-ESRGAN Anime 6B";
+    _statusLabel.font = AMThemeFont(11.0, UIFontWeightRegular);
+    _statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.66];
+    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.view addSubview:_statusLabel];
+
+    _runButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _runButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_runButton setTitle:@"Upscale" forState:UIControlStateNormal];
+    [_runButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+    _runButton.titleLabel.font = AMThemeFont(13.0, UIFontWeightBold);
+    _runButton.backgroundColor = AMAccentGreenColor();
+    _runButton.layer.cornerRadius = 8.0;
+    [_runButton addTarget:self action:@selector(onTapUpscale) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_runButton];
+
+    _applyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _applyButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_applyButton setTitle:@"Apply Layer" forState:UIControlStateNormal];
+    [_applyButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _applyButton.titleLabel.font = AMThemeFont(13.0, UIFontWeightBold);
+    _applyButton.backgroundColor = AMSurfaceColor();
+    _applyButton.layer.cornerRadius = 8.0;
+    _applyButton.layer.borderWidth = 1.0;
+    _applyButton.layer.borderColor = AMBorderColor().CGColor;
+    _applyButton.enabled = NO;
+    _applyButton.alpha = 0.45;
+    [_applyButton addTarget:self action:@selector(onTapApply) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_applyButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [backBtn.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:6.0],
+        [backBtn.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:10.0],
+        [backBtn.widthAnchor constraintEqualToConstant:30.0],
+        [backBtn.heightAnchor constraintEqualToConstant:26.0],
+
+        [titleLbl.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
+        [titleLbl.leadingAnchor constraintEqualToAnchor:backBtn.trailingAnchor constant:4.0],
+
+        [_dimBadge.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
+        [_dimBadge.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_progressBar.topAnchor constraintEqualToAnchor:backBtn.bottomAnchor constant:4.0],
+        [_progressBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_progressBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_previewView.topAnchor constraintEqualToAnchor:_progressBar.bottomAnchor constant:8.0],
+        [_previewView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_previewView.widthAnchor constraintEqualToConstant:98.0],
+        [_previewView.heightAnchor constraintEqualToConstant:98.0],
+
+        [scaleLbl.topAnchor constraintEqualToAnchor:_previewView.topAnchor],
+        [scaleLbl.leadingAnchor constraintEqualToAnchor:_previewView.trailingAnchor constant:12.0],
+        [scaleLbl.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_scaleSeg.topAnchor constraintEqualToAnchor:scaleLbl.bottomAnchor constant:4.0],
+        [_scaleSeg.leadingAnchor constraintEqualToAnchor:scaleLbl.leadingAnchor],
+        [_scaleSeg.trailingAnchor constraintEqualToAnchor:scaleLbl.trailingAnchor],
+        [_scaleSeg.heightAnchor constraintEqualToConstant:28.0],
+
+        [outLbl.topAnchor constraintEqualToAnchor:_scaleSeg.bottomAnchor constant:8.0],
+        [outLbl.leadingAnchor constraintEqualToAnchor:scaleLbl.leadingAnchor],
+        [outLbl.trailingAnchor constraintEqualToAnchor:scaleLbl.trailingAnchor],
+
+        [_outputSeg.topAnchor constraintEqualToAnchor:outLbl.bottomAnchor constant:4.0],
+        [_outputSeg.leadingAnchor constraintEqualToAnchor:scaleLbl.leadingAnchor],
+        [_outputSeg.trailingAnchor constraintEqualToAnchor:scaleLbl.trailingAnchor],
+        [_outputSeg.heightAnchor constraintEqualToConstant:28.0],
+
+        [_statusLabel.topAnchor constraintEqualToAnchor:_previewView.bottomAnchor constant:6.0],
+        [_statusLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_statusLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_runButton.topAnchor constraintEqualToAnchor:_statusLabel.bottomAnchor constant:8.0],
+        [_runButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_runButton.widthAnchor constraintEqualToAnchor:self.view.widthAnchor multiplier:0.44],
+        [_runButton.heightAnchor constraintEqualToConstant:34.0],
+
+        [_applyButton.centerYAnchor constraintEqualToAnchor:_runButton.centerYAnchor],
+        [_applyButton.leadingAnchor constraintEqualToAnchor:_runButton.trailingAnchor constant:10.0],
+        [_applyButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [_applyButton.heightAnchor constraintEqualToConstant:34.0],
+    ]];
+
+    [self loadCurrentLayerFrame];
+}
+
+- (void)loadCurrentLayerFrame {
+    _layerInfo = AMReadVisualLayerMediaInfo(self.holder, self.elementId);
+    if (!_layerInfo.hasImage) {
+        // Video / non-image layer: default to creating a new upscaled frame layer
+        _outputMode = 1;
+        _outputSeg.selectedSegmentIndex = 1;
+    }
+    int64_t curMs = AMReadHolderCurrentTime(self.holder, AMMainBinarySlide());
+    NSString *desc = nil;
+    _sourceImage = AMExtractLayerFrameImage(_layerInfo, curMs, self.view, &desc);
+    _sourceDesc = desc ?: @"Layer";
+    _previewView.originalImage = _sourceImage;
+    _previewView.showingOriginal = YES;
+    [_previewView refreshPreview];
+
+    if (_sourceImage && _sourceImage.CGImage) {
+        size_t w = CGImageGetWidth(_sourceImage.CGImage);
+        size_t h = CGImageGetHeight(_sourceImage.CGImage);
+        _dimBadge.text = [NSString stringWithFormat:@"%zux%zu", w, h];
+        BOOL cached = [[AMAIModelManager shared] isModelCached:kAMModelNameRealESRGAN];
+        _statusLabel.text = cached
+            ? [NSString stringWithFormat:@"%@ · Real-ESRGAN Anime 6B ready (offline)", _sourceDesc]
+            : [NSString stringWithFormat:@"%@ · Downloads Real-ESRGAN Anime 6B (~8.5 MB) once", _sourceDesc];
+    } else {
+        _dimBadge.text = @"No image";
+        _statusLabel.text = @"Could not read an image or frame from this layer.";
+        _runButton.enabled = NO;
+        _runButton.alpha = 0.45;
+    }
+}
+
+- (void)onTapBack {
+    __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+- (void)onScaleChanged:(UISegmentedControl *)seg {
+    _scaleMode = seg.selectedSegmentIndex;
+}
+
+- (void)onOutputChanged:(UISegmentedControl *)seg {
+    _outputMode = seg.selectedSegmentIndex;
+    [_applyButton setTitle:(_outputMode == 0 && _layerInfo.hasImage) ? @"Replace Layer" : @"Add New Layer"
+                  forState:UIControlStateNormal];
+}
+
+- (void)setBusyState:(BOOL)busy {
+    _isBusy = busy;
+    _runButton.enabled = !busy;
+    _runButton.alpha = busy ? 0.5 : 1.0;
+    _scaleSeg.enabled = !busy;
+    _outputSeg.enabled = !busy;
+    if (busy) {
+        _applyButton.enabled = NO;
+        _applyButton.alpha = 0.45;
+    }
+}
+
+- (void)onTapUpscale {
+    if (_isBusy || !_sourceImage) return;
+    __atomic_store_n(&_cancelFlag, 0, __ATOMIC_RELAXED);
+    [self setBusyState:YES];
+    _progressBar.progress = 0.05f;
+    _statusLabel.text = @"Preparing Real-ESRGAN Anime 6B...";
+
+    int scale = (_scaleMode == 1) ? 4 : 2;
+    UIImage *srcCopy = _sourceImage;
+    __weak typeof(self) weakSelf = self;
+
+    [[AMAIModelManager shared] ensureModelNamed:kAMModelNameRealESRGAN
+                                   computeUnits:MLComputeUnitsAll
+                                       progress:^(float frac, NSString *st) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s->_progressBar.progress = frac * 0.35f;
+        s->_statusLabel.text = st;
+    } completion:^(MLModel * _Nullable model, NSError * _Nullable err) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        if (!model) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [s setBusyState:NO];
+                s->_progressBar.progress = 0.0f;
+                s->_statusLabel.text = [NSString stringWithFormat:@"Model error: %@", err.localizedDescription ?: @"Download failed"];
+            });
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *upErr = nil;
+            UIImage *res = AMRunAnimeUpscalerWithModel(srcCopy, model, scale, &s->_cancelFlag, ^(float f, NSString *st) {
+                __strong typeof(weakSelf) s2 = weakSelf;
+                if (!s2) return;
+                s2->_progressBar.progress = 0.35f + f * 0.65f;
+                s2->_statusLabel.text = st;
+            }, &upErr);
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) s2 = weakSelf;
+                if (!s2) return;
+                [s2 setBusyState:NO];
+                if (!res || !res.CGImage) {
+                    s2->_progressBar.progress = 0.0f;
+                    s2->_statusLabel.text = [NSString stringWithFormat:@"Upscale failed: %@", upErr.localizedDescription ?: @"Unknown error"];
+                    return;
+                }
+                s2->_upscaledImage = res;
+                s2->_progressBar.progress = 1.0f;
+                size_t sw = CGImageGetWidth(srcCopy.CGImage), sh = CGImageGetHeight(srcCopy.CGImage);
+                size_t dw = CGImageGetWidth(res.CGImage), dh = CGImageGetHeight(res.CGImage);
+                s2->_dimBadge.text = [NSString stringWithFormat:@"%zux%zu → %zux%zu", sw, sh, dw, dh];
+                s2->_statusLabel.text = @"Done! Tap preview to compare Before / After.";
+                s2->_previewView.resultImage = res;
+                s2->_previewView.resultBadgeText = (scale == 4) ? @"4× AI" : @"2× AI";
+                s2->_previewView.showingOriginal = NO;
+                [s2->_previewView refreshPreview];
+
+                [s2->_runButton setTitle:@"Re-Upscale" forState:UIControlStateNormal];
+                s2->_runButton.backgroundColor = AMSurfaceColor();
+                [s2->_runButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                s2->_runButton.layer.borderWidth = 1.0;
+                s2->_runButton.layer.borderColor = AMBorderColor().CGColor;
+
+                s2->_applyButton.enabled = YES;
+                s2->_applyButton.alpha = 1.0;
+                s2->_applyButton.backgroundColor = AMAccentGreenColor();
+                [s2->_applyButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+                s2->_applyButton.layer.borderWidth = 0.0;
+                [s2->_applyButton setTitle:(s2->_outputMode == 0 && s2->_layerInfo.hasImage) ? @"Replace Layer" : @"Add New Layer"
+                                  forState:UIControlStateNormal];
+            });
+        });
+    }];
+}
+
+- (void)onTapApply {
+    if (!_upscaledImage || !self.holder) return;
+    _applyButton.enabled = NO;
+    _statusLabel.text = @"Saving lossless PNG & updating project...";
+
+    NSURL *pngURL = AMSavePNGToRockMotionMedia(_upscaledImage, @"AM_Upscale");
+    if (!pngURL) {
+        _applyButton.enabled = YES;
+        _statusLabel.text = @"Failed to save upscaled PNG file.";
+        return;
+    }
+
+    CGSize pxSz = CGSizeMake(CGImageGetWidth(_upscaledImage.CGImage), CGImageGetHeight(_upscaledImage.CGImage));
+    BOOL ok = NO;
+    if (_outputMode == 0 && _layerInfo.hasImage) {
+        ok = AMReplaceLayerFillImage(self.holder, self.elementId, pngURL);
+    } else {
+        NSString *lbl = (_scaleMode == 1) ? @"Upscaled 4×" : @"Upscaled 2×";
+        ok = AMInsertImageLayerCloningElement(self.holder, self.elementId, pngURL, pxSz, lbl, NO);
+    }
+
+    if (ok) {
+        [self.navigationController popViewControllerAnimated:YES];
+    } else {
+        _applyButton.enabled = YES;
+        _statusLabel.text = @"Could not apply upscaled image to scene.";
+    }
+}
+
+@end
+
+// --- Native Bottom Panel 2: AI Remove BG (BiRefNet Manga / ISNet Anime / iOS Vision) ---
+
+@interface AMRemoveBGPanelVC : UIViewController
+@property (nonatomic, assign) void *holder;
+@property (nonatomic, assign) uint64_t elementId;
+@end
+
+@implementation AMRemoveBGPanelVC {
+    AMVisualLayerMediaInfo _layerInfo;
+    UIImage *_sourceImage;
+    UIImage *_cutoutImage;
+    NSString *_sourceDesc;
+    int _srcW;
+    int _srcH;
+    std::vector<uint8_t> _srcRGBA;
+    std::vector<float> _cachedMask;
+    NSInteger _cachedMaskModel;
+
+    NSInteger _modelChoice; // AMAIBGModelChoice
+    BOOL _mangaBWMode;
+    BOOL _invertMask;
+    float _edgeCutoff;
+    BOOL _isBusy;
+    volatile int32_t _cancelFlag;
+
+    UILabel *_infoBadge;
+    UIProgressView *_progressBar;
+    AMCheckerboardPreviewView *_previewView;
+    UISegmentedControl *_modelSeg;
+    UIButton *_mangaBtn;
+    UIButton *_invertBtn;
+    UISlider *_edgeSlider;
+    UILabel *_edgeValLbl;
+    UILabel *_statusLabel;
+    UIButton *_runButton;
+    UIButton *_createLayerButton;
+}
+
+- (void)dealloc {
+    __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = AMBgColor();
+    _cachedMaskModel = -1;
+    _edgeCutoff = 0.50f;
+    _invertMask = NO;
+    _cancelFlag = 0;
+
+    if (@available(iOS 17.0, *)) {
+        _modelChoice = AMAIBGModelBiRefNetManga;
+    } else {
+        _modelChoice = AMAIBGModelISNetAnime;
+    }
+
+    UIButton *backBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    backBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold];
+        [backBtn setImage:[UIImage systemImageNamed:@"chevron.left" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [backBtn setTitle:@"<" forState:UIControlStateNormal];
+    }
+    backBtn.tintColor = [UIColor whiteColor];
+    [backBtn addTarget:self action:@selector(onTapBack) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:backBtn];
+
+    UILabel *titleLbl = [[UILabel alloc] init];
+    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLbl.text = @"AI Remove BG";
+    titleLbl.font = AMThemeFont(15.0, UIFontWeightBold);
+    titleLbl.textColor = [UIColor whiteColor];
+    [self.view addSubview:titleLbl];
+
+    _infoBadge = [[UILabel alloc] init];
+    _infoBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    _infoBadge.text = @"Frame";
+    _infoBadge.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    _infoBadge.textColor = AMAccentGreenColor();
+    [self.view addSubview:_infoBadge];
+
+    _progressBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    _progressBar.translatesAutoresizingMaskIntoConstraints = NO;
+    _progressBar.progressTintColor = AMAccentGreenColor();
+    _progressBar.trackTintColor = AMInputSurfaceColor();
+    _progressBar.progress = 0.0f;
+    [self.view addSubview:_progressBar];
+
+    _previewView = [[AMCheckerboardPreviewView alloc] init];
+    _previewView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_previewView];
+
+    _modelSeg = [[UISegmentedControl alloc] initWithItems:@[@"BiRefNet", @"ISNet Anime", @"Fast"]];
+    _modelSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    _modelSeg.selectedSegmentIndex = _modelChoice;
+    _modelSeg.backgroundColor = AMInputSurfaceColor();
+    if (@available(iOS 13.0, *)) _modelSeg.selectedSegmentTintColor = AMAccentGreenColor();
+    [_modelSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.85], NSFontAttributeName: AMThemeFont(11.0, UIFontWeightMedium)} forState:UIControlStateNormal];
+    [_modelSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: AMSettingsTextColor(), NSFontAttributeName: AMThemeFont(11.0, UIFontWeightBold)} forState:UIControlStateSelected];
+    [_modelSeg addTarget:self action:@selector(onModelChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:_modelSeg];
+
+    _mangaBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _mangaBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _mangaBtn.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    _mangaBtn.layer.cornerRadius = 6.0;
+    _mangaBtn.layer.borderWidth = 1.0;
+    [_mangaBtn addTarget:self action:@selector(onToggleMangaBW) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_mangaBtn];
+
+    _invertBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _invertBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _invertBtn.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    _invertBtn.layer.cornerRadius = 6.0;
+    _invertBtn.layer.borderWidth = 1.0;
+    [_invertBtn addTarget:self action:@selector(onToggleInvert) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_invertBtn];
+
+    UILabel *edgeLbl = [[UILabel alloc] init];
+    edgeLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    edgeLbl.text = @"Edge";
+    edgeLbl.font = AMThemeFont(11.0, UIFontWeightMedium);
+    edgeLbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.75];
+    [self.view addSubview:edgeLbl];
+
+    _edgeSlider = [[UISlider alloc] init];
+    _edgeSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    _edgeSlider.minimumValue = 0.15f;
+    _edgeSlider.maximumValue = 0.85f;
+    _edgeSlider.value = _edgeCutoff;
+    _edgeSlider.minimumTrackTintColor = AMAccentGreenColor();
+    [_edgeSlider addTarget:self action:@selector(onEdgeSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:_edgeSlider];
+
+    _edgeValLbl = [[UILabel alloc] init];
+    _edgeValLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    _edgeValLbl.text = @"50%";
+    _edgeValLbl.font = AMThemeFont(11.0, UIFontWeightSemibold);
+    _edgeValLbl.textColor = [UIColor whiteColor];
+    _edgeValLbl.textAlignment = NSTextAlignmentRight;
+    [self.view addSubview:_edgeValLbl];
+
+    _statusLabel = [[UILabel alloc] init];
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _statusLabel.text = @"Ready to remove background from current frame";
+    _statusLabel.font = AMThemeFont(11.0, UIFontWeightRegular);
+    _statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.66];
+    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.view addSubview:_statusLabel];
+
+    _runButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _runButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_runButton setTitle:@"Cutout Frame" forState:UIControlStateNormal];
+    [_runButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+    _runButton.titleLabel.font = AMThemeFont(13.0, UIFontWeightBold);
+    _runButton.backgroundColor = AMAccentGreenColor();
+    _runButton.layer.cornerRadius = 8.0;
+    [_runButton addTarget:self action:@selector(onTapRunCutout) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_runButton];
+
+    _createLayerButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _createLayerButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_createLayerButton setTitle:@"Create Cutout Layer" forState:UIControlStateNormal];
+    [_createLayerButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _createLayerButton.titleLabel.font = AMThemeFont(13.0, UIFontWeightBold);
+    _createLayerButton.backgroundColor = AMSurfaceColor();
+    _createLayerButton.layer.cornerRadius = 8.0;
+    _createLayerButton.layer.borderWidth = 1.0;
+    _createLayerButton.layer.borderColor = AMBorderColor().CGColor;
+    _createLayerButton.enabled = NO;
+    _createLayerButton.alpha = 0.45;
+    [_createLayerButton addTarget:self action:@selector(onTapCreateLayer) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_createLayerButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [backBtn.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:6.0],
+        [backBtn.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:10.0],
+        [backBtn.widthAnchor constraintEqualToConstant:30.0],
+        [backBtn.heightAnchor constraintEqualToConstant:26.0],
+
+        [titleLbl.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
+        [titleLbl.leadingAnchor constraintEqualToAnchor:backBtn.trailingAnchor constant:4.0],
+
+        [_infoBadge.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
+        [_infoBadge.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_progressBar.topAnchor constraintEqualToAnchor:backBtn.bottomAnchor constant:4.0],
+        [_progressBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_progressBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_previewView.topAnchor constraintEqualToAnchor:_progressBar.bottomAnchor constant:8.0],
+        [_previewView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_previewView.widthAnchor constraintEqualToConstant:98.0],
+        [_previewView.heightAnchor constraintEqualToConstant:98.0],
+
+        [_modelSeg.topAnchor constraintEqualToAnchor:_previewView.topAnchor],
+        [_modelSeg.leadingAnchor constraintEqualToAnchor:_previewView.trailingAnchor constant:10.0],
+        [_modelSeg.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [_modelSeg.heightAnchor constraintEqualToConstant:28.0],
+
+        [_mangaBtn.topAnchor constraintEqualToAnchor:_modelSeg.bottomAnchor constant:7.0],
+        [_mangaBtn.leadingAnchor constraintEqualToAnchor:_modelSeg.leadingAnchor],
+        [_mangaBtn.heightAnchor constraintEqualToConstant:26.0],
+
+        [_invertBtn.centerYAnchor constraintEqualToAnchor:_mangaBtn.centerYAnchor],
+        [_invertBtn.leadingAnchor constraintEqualToAnchor:_mangaBtn.trailingAnchor constant:6.0],
+        [_invertBtn.trailingAnchor constraintEqualToAnchor:_modelSeg.trailingAnchor],
+        [_invertBtn.widthAnchor constraintEqualToConstant:66.0],
+        [_invertBtn.heightAnchor constraintEqualToConstant:26.0],
+
+        [edgeLbl.topAnchor constraintEqualToAnchor:_mangaBtn.bottomAnchor constant:10.0],
+        [edgeLbl.leadingAnchor constraintEqualToAnchor:_modelSeg.leadingAnchor],
+
+        [_edgeValLbl.centerYAnchor constraintEqualToAnchor:edgeLbl.centerYAnchor],
+        [_edgeValLbl.trailingAnchor constraintEqualToAnchor:_modelSeg.trailingAnchor],
+        [_edgeValLbl.widthAnchor constraintEqualToConstant:34.0],
+
+        [_edgeSlider.centerYAnchor constraintEqualToAnchor:edgeLbl.centerYAnchor],
+        [_edgeSlider.leadingAnchor constraintEqualToAnchor:edgeLbl.trailingAnchor constant:6.0],
+        [_edgeSlider.trailingAnchor constraintEqualToAnchor:_edgeValLbl.leadingAnchor constant:-6.0],
+
+        [_statusLabel.topAnchor constraintEqualToAnchor:_previewView.bottomAnchor constant:6.0],
+        [_statusLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_statusLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+
+        [_runButton.topAnchor constraintEqualToAnchor:_statusLabel.bottomAnchor constant:8.0],
+        [_runButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14.0],
+        [_runButton.widthAnchor constraintEqualToAnchor:self.view.widthAnchor multiplier:0.40],
+        [_runButton.heightAnchor constraintEqualToConstant:34.0],
+
+        [_createLayerButton.centerYAnchor constraintEqualToAnchor:_runButton.centerYAnchor],
+        [_createLayerButton.leadingAnchor constraintEqualToAnchor:_runButton.trailingAnchor constant:10.0],
+        [_createLayerButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
+        [_createLayerButton.heightAnchor constraintEqualToConstant:34.0],
+    ]];
+
+    [self loadCurrentFrame];
+    [self refreshToggleButtons];
+}
+
+- (void)loadCurrentFrame {
+    _layerInfo = AMReadVisualLayerMediaInfo(self.holder, self.elementId);
+    int64_t curMs = AMReadHolderCurrentTime(self.holder, AMMainBinarySlide());
+    NSString *desc = nil;
+    _sourceImage = AMExtractLayerFrameImage(_layerInfo, curMs, self.view, &desc);
+    _sourceDesc = desc ?: @"Frame";
+    _previewView.originalImage = _sourceImage;
+    _previewView.showingOriginal = YES;
+    [_previewView refreshPreview];
+
+    if (_sourceImage) {
+        BOOL hasA = NO;
+        if (AMExtractStraightRGBA(_sourceImage, &_srcW, &_srcH, _srcRGBA, &hasA)) {
+            BOOL isBW = AMIsLikelyBWMangaRGBA(_srcRGBA.data(), _srcW, _srcH);
+            _mangaBWMode = isBW;
+            _infoBadge.text = isBW ? @"Manga B&W" : _sourceDesc;
+            [self updateIdleStatusText];
+            return;
+        }
+    }
+    _infoBadge.text = @"No frame";
+    _statusLabel.text = @"Could not capture current frame for this layer.";
+    _runButton.enabled = NO;
+    _runButton.alpha = 0.45;
+}
+
+- (void)refreshToggleButtons {
+    [_mangaBtn setTitle:(_mangaBWMode ? @"Manga B&W: ON" : @"Manga B&W: OFF") forState:UIControlStateNormal];
+    _mangaBtn.backgroundColor = _mangaBWMode ? [AMAccentGreenColor() colorWithAlphaComponent:0.22] : AMInputSurfaceColor();
+    _mangaBtn.layer.borderColor = _mangaBWMode ? AMAccentGreenColor().CGColor : AMBorderColor().CGColor;
+    [_mangaBtn setTitleColor:(_mangaBWMode ? AMAccentGreenColor() : [UIColor colorWithWhite:1.0 alpha:0.82]) forState:UIControlStateNormal];
+
+    [_invertBtn setTitle:(_invertMask ? @"Invert ✓" : @"Invert") forState:UIControlStateNormal];
+    _invertBtn.backgroundColor = _invertMask ? [AMAccentGreenColor() colorWithAlphaComponent:0.22] : AMInputSurfaceColor();
+    _invertBtn.layer.borderColor = _invertMask ? AMAccentGreenColor().CGColor : AMBorderColor().CGColor;
+    [_invertBtn setTitleColor:(_invertMask ? AMAccentGreenColor() : [UIColor colorWithWhite:1.0 alpha:0.82]) forState:UIControlStateNormal];
+}
+
+- (void)updateIdleStatusText {
+    if (_modelChoice == AMAIBGModelBiRefNetManga) {
+        BOOL c = [[AMAIModelManager shared] isModelCached:kAMModelNameBiRefNetLite];
+        _statusLabel.text = c ? @"BiRefNet-Lite (Manga/Anime) ready · Tap Cutout Frame"
+                              : @"BiRefNet-Lite (Best for Manga/Anime · ~82 MB 1-time download)";
+    } else if (_modelChoice == AMAIBGModelISNetAnime) {
+        BOOL c = [[AMAIModelManager shared] isModelCached:kAMModelNameISNetAnime];
+        _statusLabel.text = c ? @"ISNet-Anime ready · Tap Cutout Frame"
+                              : @"ISNet-Anime (Anime specialist · ~44 MB 1-time download)";
+    } else {
+        _statusLabel.text = @"iOS Vision Fast (Instant, offline · best for color subjects)";
+    }
+}
+
+- (void)onTapBack {
+    __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+- (void)onModelChanged:(UISegmentedControl *)seg {
+    NSInteger idx = seg.selectedSegmentIndex;
+    if (idx == AMAIBGModelBiRefNetManga) {
+        if (@available(iOS 17.0, *)) {
+            _modelChoice = idx;
+        } else {
+            _modelChoice = AMAIBGModelISNetAnime;
+            seg.selectedSegmentIndex = AMAIBGModelISNetAnime;
+            _statusLabel.text = @"BiRefNet requires iOS 17+. Using ISNet-Anime instead.";
+            return;
+        }
+    } else {
+        _modelChoice = idx;
+    }
+    [self updateIdleStatusText];
+}
+
+- (void)onToggleMangaBW {
+    _mangaBWMode = !_mangaBWMode;
+    [self refreshToggleButtons];
+    if (!_cachedMask.empty() && !_isBusy) {
+        [self recompositeFromCachedMask];
+    }
+}
+
+- (void)onToggleInvert {
+    _invertMask = !_invertMask;
+    [self refreshToggleButtons];
+    if (!_cachedMask.empty() && !_isBusy) {
+        [self recompositeFromCachedMask];
+    }
+}
+
+- (void)onEdgeSliderChanged:(UISlider *)slider {
+    _edgeCutoff = slider.value;
+    _edgeValLbl.text = [NSString stringWithFormat:@"%d%%", (int)lrintf(_edgeCutoff * 100.0f)];
+    if (!_cachedMask.empty() && !_isBusy) {
+        [self recompositeFromCachedMask];
+    }
+}
+
+- (void)recompositeFromCachedMask {
+    if (_cachedMask.empty() || _srcRGBA.empty()) return;
+    UIImage *comp = AMCompositeCutoutFromMask(_srcRGBA.data(), _srcW, _srcH, _cachedMask, _mangaBWMode, _edgeCutoff, _invertMask);
+    if (!comp) return;
+    _cutoutImage = comp;
+    _previewView.resultImage = comp;
+    _previewView.resultBadgeText = _mangaBWMode ? @"MANGA" : @"CUTOUT";
+    _previewView.showingOriginal = NO;
+    [_previewView refreshPreview];
+}
+
+- (void)setBusyState:(BOOL)busy {
+    _isBusy = busy;
+    _runButton.enabled = !busy;
+    _runButton.alpha = busy ? 0.5 : 1.0;
+    _modelSeg.enabled = !busy;
+    _mangaBtn.enabled = !busy;
+    _invertBtn.enabled = !busy;
+    _edgeSlider.enabled = !busy;
+    if (busy) {
+        _createLayerButton.enabled = NO;
+        _createLayerButton.alpha = 0.45;
+    }
+}
+
+- (void)finishCutoutWithMask:(std::vector<float> &&)mask modelUsed:(NSInteger)modelUsed error:(NSError * _Nullable)err {
+    if (mask.empty()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setBusyState:NO];
+            self->_progressBar.progress = 0.0f;
+            self->_statusLabel.text = [NSString stringWithFormat:@"Cutout failed: %@", err.localizedDescription ?: @"No mask"];
+        });
+        return;
+    }
+
+    UIImage *comp = AMCompositeCutoutFromMask(_srcRGBA.data(), _srcW, _srcH, mask, _mangaBWMode, _edgeCutoff, _invertMask);
+    std::vector<float> maskCopy = std::move(mask);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self setBusyState:NO];
+        if (!comp) {
+            self->_progressBar.progress = 0.0f;
+            self->_statusLabel.text = @"Failed to render cutout PNG.";
+            return;
+        }
+        self->_cachedMask = std::move(maskCopy);
+        self->_cachedMaskModel = modelUsed;
+        self->_cutoutImage = comp;
+        self->_progressBar.progress = 1.0f;
+        self->_previewView.resultImage = comp;
+        self->_previewView.resultBadgeText = self->_mangaBWMode ? @"MANGA" : @"CUTOUT";
+        self->_previewView.showingOriginal = NO;
+        [self->_previewView refreshPreview];
+        self->_statusLabel.text = @"Cutout ready! Adjust Edge / Manga B&W or tap Create Cutout Layer.";
+
+        [self->_runButton setTitle:@"Re-Cut" forState:UIControlStateNormal];
+        self->_runButton.backgroundColor = AMSurfaceColor();
+        [self->_runButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        self->_runButton.layer.borderWidth = 1.0;
+        self->_runButton.layer.borderColor = AMBorderColor().CGColor;
+
+        self->_createLayerButton.enabled = YES;
+        self->_createLayerButton.alpha = 1.0;
+        self->_createLayerButton.backgroundColor = AMAccentGreenColor();
+        [self->_createLayerButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+        self->_createLayerButton.layer.borderWidth = 0.0;
+    });
+}
+
+- (void)onTapRunCutout {
+    if (_isBusy || _srcRGBA.empty() || !_sourceImage) return;
+    __atomic_store_n(&_cancelFlag, 0, __ATOMIC_RELAXED);
+    [self setBusyState:YES];
+    _progressBar.progress = 0.06f;
+
+    NSInteger choice = _modelChoice;
+    __weak typeof(self) weakSelf = self;
+
+    if (choice == AMAIBGModelVisionFast) {
+        _statusLabel.text = @"Running iOS Vision cutout...";
+        UIImage *imgCopy = _sourceImage;
+        int w = _srcW, h = _srcH;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::vector<float> mask;
+            NSError *err = nil;
+            AMRunVisionMask(imgCopy, w, h, mask, &err);
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s finishCutoutWithMask:std::move(mask) modelUsed:choice error:err];
+        });
+        return;
+    }
+
+    NSString *modelName = (choice == AMAIBGModelBiRefNetManga) ? kAMModelNameBiRefNetLite : kAMModelNameISNetAnime;
+    // BiRefNet Swin-T runs most cleanly on CPU+GPU; ISNet pure CNN flies on ANE (All)
+    MLComputeUnits units = (choice == AMAIBGModelBiRefNetManga) ? MLComputeUnitsCPUAndGPU : MLComputeUnitsAll;
+    _statusLabel.text = [NSString stringWithFormat:@"Preparing %@...", modelName];
+
+    [[AMAIModelManager shared] ensureModelNamed:modelName
+                                   computeUnits:units
+                                       progress:^(float frac, NSString *st) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s->_progressBar.progress = frac * 0.65f;
+        s->_statusLabel.text = st;
+    } completion:^(MLModel * _Nullable model, NSError * _Nullable err) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        if (!model) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [s setBusyState:NO];
+                s->_progressBar.progress = 0.0f;
+                s->_statusLabel.text = [NSString stringWithFormat:@"Model error: %@", err.localizedDescription ?: @"Download failed"];
+            });
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            s->_progressBar.progress = 0.72f;
+            s->_statusLabel.text = (choice == AMAIBGModelBiRefNetManga)
+                ? @"Segmenting anime/manga with BiRefNet-Lite..."
+                : @"Segmenting character with ISNet-Anime...";
+        });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::vector<float> mask;
+            NSError *runErr = nil;
+            BOOL ok = (choice == AMAIBGModelBiRefNetManga)
+                ? AMRunBiRefNetMask(s->_srcRGBA.data(), s->_srcW, s->_srcH, model, mask, &runErr)
+                : AMRunISNetAnimeMask(s->_srcRGBA.data(), s->_srcW, s->_srcH, model, mask, &runErr);
+            if (!ok) mask.clear();
+            [s finishCutoutWithMask:std::move(mask) modelUsed:choice error:runErr];
+        });
+    }];
+}
+
+- (void)onTapCreateLayer {
+    if (!_cutoutImage || !self.holder) return;
+    _createLayerButton.enabled = NO;
+    _statusLabel.text = @"Saving transparent PNG & creating cutout layer...";
+
+    NSURL *pngURL = AMSavePNGToRockMotionMedia(_cutoutImage, @"AM_Cutout");
+    if (!pngURL) {
+        _createLayerButton.enabled = YES;
+        _statusLabel.text = @"Failed to write transparent PNG file.";
+        return;
+    }
+
+    CGSize pxSz = CGSizeMake(CGImageGetWidth(_cutoutImage.CGImage), CGImageGetHeight(_cutoutImage.CGImage));
+    // Keep full layer timing so position/scale/rotation keyframes stay 100% locked with the original layer!
+    BOOL ok = AMInsertImageLayerCloningElement(self.holder, self.elementId, pngURL, pxSz, @"Cutout Frame", NO);
+    if (ok) {
+        [self.navigationController popViewControllerAnimated:YES];
+    } else {
+        _createLayerButton.enabled = YES;
+        _statusLabel.text = @"Could not insert cutout layer into scene.";
+    }
+}
+
+@end
 
 static NSString *AMSanitizeMediaFilenameTitle(NSString *raw, NSString *fallback) {
     if (!raw.length) return fallback;
@@ -25086,7 +27985,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.01-2";
+                static NSString *const kAMModBuildVersion = @"2026.12.01-3";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData

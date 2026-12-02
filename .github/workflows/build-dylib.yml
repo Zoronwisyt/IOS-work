@@ -35,6 +35,9 @@ jobs:
             -framework CoreVideo \
             -framework Metal \
             -framework Accelerate \
+            -framework CoreImage \
+            -framework CoreML \
+            -framework Vision \
             -o AlightMotionMods.dylib \
             AlightMotionMods.mm
 
