@@ -99,50 +99,6 @@ static UIColor *AMSettingsTextColor(void) {
     return [UIColor colorWithRed:0.09 green:0.10 blue:0.14 alpha:1.0];
 }
 
-// Homepage Grey Theme palette (replaces original white homepage UI while keeping dark text legible)
-static UIColor *AMHomepageGreyBgColor(void) {
-    return [UIColor colorWithRed:0.784 green:0.792 blue:0.812 alpha:1.0]; // #C8CACF
-}
-
-static UIColor *AMHomepageGreySurfaceColor(void) {
-    return [UIColor colorWithRed:0.835 green:0.843 blue:0.863 alpha:1.0]; // #D5D7DC
-}
-
-static UIColor *AMHomepageGreyBarColor(void) {
-    return [UIColor colorWithRed:0.745 green:0.753 blue:0.776 alpha:1.0]; // #BEC0C6
-}
-
-static BOOL AMIsNearWhiteCGColor(CGColorRef cg) {
-    if (!cg) return NO;
-    CGFloat a = CGColorGetAlpha(cg);
-    if (a < 0.85) return NO;
-    size_t n = CGColorGetNumberOfComponents(cg);
-    const CGFloat *c = CGColorGetComponents(cg);
-    if (!c) return NO;
-    CGFloat r = 0, g = 0, b = 0;
-    if (n == 2) {
-        r = g = b = c[0];
-    } else if (n >= 4) {
-        r = c[0]; g = c[1]; b = c[2];
-    } else {
-        return NO;
-    }
-    return (r >= 0.90 && g >= 0.90 && b >= 0.90 && fabs(r - g) < 0.06 && fabs(g - b) < 0.06);
-}
-
-static BOOL AMIsNearWhiteColor(UIColor *color) {
-    if (!color) return NO;
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
-        return (a >= 0.85 && r >= 0.90 && g >= 0.90 && b >= 0.90 && fabs(r - g) < 0.06 && fabs(g - b) < 0.06);
-    }
-    CGFloat w = 0;
-    if ([color getWhite:&w alpha:&a]) {
-        return (a >= 0.85 && w >= 0.90);
-    }
-    return AMIsNearWhiteCGColor(color.CGColor);
-}
-
 static UIFont *AMThemeFont(CGFloat size, UIFontWeight weight) {
     UIFont *sg = nil;
     if (weight >= UIFontWeightSemibold) {
@@ -7146,7 +7102,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = AMHomepageGreyBgColor();
+        self.backgroundColor = [UIColor colorWithRed:0.965 green:0.969 blue:0.984 alpha:1.0]; // #F6F7FB
         self.clipsToBounds = YES;
         self.expandedFolderIds = [NSMutableSet set];
         self.thumbCache = [[NSCache alloc] init];
@@ -7228,7 +7184,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     // Collapsible "Folders (N)" dropdown header bar
     UIView *dropBar = [[UIView alloc] init];
     dropBar.translatesAutoresizingMaskIntoConstraints = NO;
-    dropBar.backgroundColor = AMHomepageGreySurfaceColor();
+    dropBar.backgroundColor = [UIColor whiteColor];
     dropBar.layer.cornerRadius = 11.0;
     dropBar.layer.borderWidth = 1.0;
     dropBar.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
@@ -7309,7 +7265,7 @@ trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
         // Folder Header Card
         UIView *card = [[UIView alloc] init];
         card.translatesAutoresizingMaskIntoConstraints = NO;
-        card.backgroundColor = AMHomepageGreySurfaceColor();
+        card.backgroundColor = [UIColor whiteColor];
         card.layer.cornerRadius = 12.0;
         card.layer.borderWidth = 1.0;
         card.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
@@ -10255,7 +10211,7 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
     if (!self.foldersButton) {
         UIButton *fbtn = [UIButton buttonWithType:UIButtonTypeSystem];
         fbtn.accessibilityLabel = @"Create Folder";
-        fbtn.backgroundColor = AMHomepageGreySurfaceColor();
+        fbtn.backgroundColor = [UIColor whiteColor];
         fbtn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0];
         [fbtn setTitleColor:[UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0] forState:UIControlStateNormal];
         fbtn.titleLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
@@ -10308,149 +10264,6 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
     }
 }
 
-// ============================================================================
-// Homepage Grey Theme (replaces original white homepage GUI with neutral grey)
-// ============================================================================
-static IMP gOrigUIColorNamedInBundle = NULL;
-static __weak NSBundle *gAMHomepageThemeBundle = nil;
-static __weak NSBundle *gAMCommonsThemeBundle = nil;
-
-static UIColor *AMHook_colorNamedInBundle(id self, SEL _cmd, NSString *name, NSBundle *bundle, UITraitCollection *traitCollection) {
-    UIColor *orig = gOrigUIColorNamedInBundle
-        ? ((UIColor *(*)(id, SEL, NSString *, NSBundle *, UITraitCollection *))gOrigUIColorNamedInBundle)(self, _cmd, name, bundle, traitCollection)
-        : nil;
-    if (!name.length || !bundle || gAMInProjectEditor) return orig;
-    BOOL isHomepageBundle = (bundle == gAMHomepageThemeBundle);
-    BOOL isCommonsBundle = (!isHomepageBundle && bundle == gAMCommonsThemeBundle);
-    if (!isHomepageBundle && !isCommonsBundle) {
-        NSString *bPath = bundle.bundlePath;
-        if (bPath.length > 0) {
-            if ([bPath containsString:@"AlightMotion_Homepage.bundle"]) {
-                gAMHomepageThemeBundle = bundle;
-                isHomepageBundle = YES;
-            } else if ([bPath containsString:@"AlightMotion_AlightCommons.bundle"]) {
-                gAMCommonsThemeBundle = bundle;
-                isCommonsBundle = YES;
-            }
-        }
-    }
-    if (isHomepageBundle) {
-        if ([name isEqualToString:@"quick_actions_surface"]) {
-            return AMHomepageGreySurfaceColor();
-        }
-        if ([name isEqualToString:@"white"]) {
-            return AMHomepageGreyBgColor();
-        }
-    } else if (isCommonsBundle) {
-        if ([name isEqualToString:@"FAFAFA"] ||
-            [name isEqualToString:@"FBFBFC"] ||
-            [name isEqualToString:@"Color/Light"]) {
-            return AMHomepageGreyBgColor();
-        }
-        if ([name isEqualToString:@"Card"] ||
-            [name isEqualToString:@"PW-White"] ||
-            [name isEqualToString:@"Secondary/Light"]) {
-            return AMHomepageGreySurfaceColor();
-        }
-        if ([name isEqualToString:@"EAEAEC"] ||
-            [name isEqualToString:@"Grayscale/100/Light"]) {
-            return AMHomepageGreyBarColor();
-        }
-    }
-    return orig;
-}
-
-static void AMRecolorHomepageLayerTree(CALayer *layer, NSInteger depth) {
-    if (!layer || depth > 6 || layer.hidden || layer.opacity < 0.02f) return;
-    if (layer.backgroundColor && AMIsNearWhiteCGColor(layer.backgroundColor)) {
-        UIColor *rep = (layer.cornerRadius >= 6.0) ? AMHomepageGreySurfaceColor() : AMHomepageGreyBgColor();
-        layer.backgroundColor = rep.CGColor;
-    }
-    NSArray<CALayer *> *subs = layer.sublayers;
-    if (subs.count > 0 && subs.count <= 96) {
-        for (CALayer *sub in subs) {
-            if (sub.delegate && [sub.delegate isKindOfClass:[UIView class]]) continue;
-            AMRecolorHomepageLayerTree(sub, depth + 1);
-        }
-    }
-}
-
-static void AMRecolorHomepageViewTree(UIView *view, NSInteger depth) {
-    if (!view || depth > 14 || view.hidden || view.alpha < 0.02) return;
-    if ([view isKindOfClass:[AMHomepageFoldersInlineView class]]) return;
-    if ([view isKindOfClass:[UILabel class]] ||
-        [view isKindOfClass:[UITextField class]] ||
-        [view isKindOfClass:[UITextView class]] ||
-        [view isKindOfClass:[UIImageView class]]) {
-        return;
-    }
-
-    if ([view isKindOfClass:[UITabBar class]]) {
-        UITabBar *tb = (UITabBar *)view;
-        UIColor *barCol = AMHomepageGreyBarColor();
-        if (![tb.barTintColor isEqual:barCol]) {
-            tb.barTintColor = barCol;
-            tb.backgroundColor = barCol;
-            if (@available(iOS 13.0, *)) {
-                UITabBarAppearance *app = [tb.standardAppearance copy] ?: [[UITabBarAppearance alloc] init];
-                [app configureWithOpaqueBackground];
-                app.backgroundColor = barCol;
-                tb.standardAppearance = app;
-                if (@available(iOS 15.0, *)) {
-                    tb.scrollEdgeAppearance = app;
-                }
-            }
-        }
-    } else if ([view isKindOfClass:[UINavigationBar class]]) {
-        UINavigationBar *nb = (UINavigationBar *)view;
-        UIColor *barCol = AMHomepageGreyBarColor();
-        if (![nb.barTintColor isEqual:barCol]) {
-            nb.barTintColor = barCol;
-            nb.backgroundColor = barCol;
-            if (@available(iOS 13.0, *)) {
-                UINavigationBarAppearance *app = [nb.standardAppearance copy] ?: [[UINavigationBarAppearance alloc] init];
-                [app configureWithOpaqueBackground];
-                app.backgroundColor = barCol;
-                nb.standardAppearance = app;
-                nb.scrollEdgeAppearance = app;
-            }
-        }
-    } else if (![view isKindOfClass:[UIButton class]]) {
-        NSString *clsName = NSStringFromClass([view class]) ?: @"";
-        if ([clsName containsString:@"_UIBarBackground"] || [clsName containsString:@"BarBackground"]) {
-            if (AMIsNearWhiteColor(view.backgroundColor)) {
-                view.backgroundColor = AMHomepageGreyBarColor();
-            }
-        } else if (AMIsNearWhiteColor(view.backgroundColor)) {
-            BOOL isCard = (view.layer.cornerRadius >= 6.0 && view.bounds.size.height < 260.0);
-            view.backgroundColor = isCard ? AMHomepageGreySurfaceColor() : AMHomepageGreyBgColor();
-        } else if (view.backgroundColor == nil && [clsName containsString:@"HostingView"]) {
-            view.backgroundColor = AMHomepageGreyBgColor();
-        }
-        AMRecolorHomepageLayerTree(view.layer, 0);
-    } else {
-        // Button with solid near-white background (e.g. pill/card button) -> grey surface
-        if (AMIsNearWhiteColor(view.backgroundColor)) {
-            view.backgroundColor = AMHomepageGreySurfaceColor();
-        }
-    }
-
-    for (UIView *sub in view.subviews) {
-        AMRecolorHomepageViewTree(sub, depth + 1);
-    }
-}
-
-static void AMApplyHomepageGreyTheme(UIWindow *win, UIViewController *mainVC) {
-    if (!win || !mainVC || !mainVC.isViewLoaded) return;
-    if (AMIsNearWhiteColor(win.backgroundColor) || win.backgroundColor == nil) {
-        win.backgroundColor = AMHomepageGreyBgColor();
-    }
-    if (AMIsNearWhiteColor(mainVC.view.backgroundColor) || mainVC.view.backgroundColor == nil) {
-        mainVC.view.backgroundColor = AMHomepageGreyBgColor();
-    }
-    AMRecolorHomepageViewTree(mainVC.view, 0);
-}
-
 - (void)tick {
     UIWindow *win = AMKeyWindow();
     if (!win) return;
@@ -10469,7 +10282,6 @@ static void AMApplyHomepageGreyTheme(UIWindow *win, UIViewController *mainVC) {
     [self setPollInterval:0.40];
 
     UIViewController *mainVC = AMFindMainVCInHierarchy(win.rootViewController, 0);
-    AMApplyHomepageGreyTheme(win, mainVC);
     UIView *hostView = (mainVC && mainVC.isViewLoaded && mainVC.view.window == win) ? mainVC.view : win;
 
     // When a native modal sheet (e.g. Create Project) covers the homepage, leave our HUD
@@ -19684,12 +19496,17 @@ static UIImage *AMRemoveBGTabIcon(void);
 @class AMUpscalePanelVC;
 @class AMRemoveBGPanelVC;
 
-// --- Native EditingPanelVC Hooks (Adds exact Alight Motion 'Puppet', 'Scene Cuts', 'Upscale', 'Remove BG' & 'Auto Beats' Cards!) ---
+// --- Native EditingPanelVC Hooks (Two-Tab Section with Arrow Switcher: Original Tab 0 <-> Extra Mod Tab 1) ---
 
 static IMP gOrigEditingPanelNumItems = NULL;
 static IMP gOrigEditingPanelCellForItem = NULL;
 static IMP gOrigEditingPanelSizeForItem = NULL;
 static IMP gOrigEditingPanelDidSelectItem = NULL;
+
+static const CGFloat kAMEditingPanelArrowWidth = 28.0;
+static const CGFloat kAMEditingPanelArrowGap = 8.0;
+static const CGFloat kAMEditingPanelArrowReserve = kAMEditingPanelArrowWidth + kAMEditingPanelArrowGap;
+static const void *kAMEditingPanelTabBoxKey = &kAMEditingPanelTabBoxKey;
 
 static NSInteger AMEditingPanelOrigCount(id self, UICollectionView *cv, NSInteger section) {
     if (!gOrigEditingPanelNumItems) return 0;
@@ -19697,53 +19514,313 @@ static NSInteger AMEditingPanelOrigCount(id self, UICollectionView *cv, NSIntege
         self, @selector(collectionView:numberOfItemsInSection:), cv, section);
 }
 
-static NSInteger AMEditingPanelExtraVisualCount(id self, NSInteger orig) {
-    if (orig < 4) return 0;
-    // Visual layers: Puppet + Upscale + Remove BG (+ Scene Cuts on video)
-    return AMIsEditingPanelShowingVideoLayer(self, orig) ? 4 : 3;
+static NSInteger AMEditingPanelExtraCount(id self, NSInteger orig) {
+    if (orig >= 4) {
+        // Visual layers: Puppet + Upscale + Remove BG (+ Scene Cuts on video)
+        return AMIsEditingPanelShowingVideoLayer(self, orig) ? 4 : 3;
+    }
+    if (AMIsEditingPanelShowingAudioLayer(self, orig)) {
+        // Audio layers: Auto Beats
+        return 1;
+    }
+    return 0;
+}
+
+static uint64_t AMEditingPanelCurrentSelectedId(id panelVC) {
+    if (!panelVC) return 0;
+    intptr_t slide = AMMainBinarySlide();
+    Ivar holderIvar = class_getInstanceVariable([panelVC class], "holder");
+    void *holder = holderIvar ? *(void **)((uint8_t *)(__bridge void *)panelVC + ivar_getOffset(holderIvar)) : NULL;
+    if (!holder) return 0;
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    uint64_t targetId = 0;
+    if (AMReadHolderSelectedIds(holder, slide, &selIds, &selCount) && selCount > 0) {
+        targetId = selIds[0];
+    }
+    if (selIds) free(selIds);
+    return targetId;
+}
+
+@interface AMEditingPanelTabBox : NSObject
+@property (nonatomic, weak) id panelVC;
+@property (nonatomic, weak) UICollectionView *collectionView;
+@property (nonatomic, assign) BOOL showingExtraTab;
+@property (nonatomic, assign) uint64_t lastElementId;
+@property (nonatomic, assign) BOOL hasOrigInset;
+@property (nonatomic, assign) UIEdgeInsets origSectionInset;
+@property (nonatomic, strong) UIButton *arrowButton;
+@property (nonatomic, strong) NSLayoutConstraint *arrowLeadingConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *arrowTrailingConstraint;
+@property (nonatomic, assign) BOOL swipesInstalled;
+- (UIEdgeInsets)targetSectionInsetForHasExtra:(BOOL)hasExtra;
+- (void)ensureUIForCollectionView:(UICollectionView *)cv hasExtra:(BOOL)hasExtra;
+- (void)setShowingExtraTab:(BOOL)extra animated:(BOOL)animated;
+@end
+
+@implementation AMEditingPanelTabBox
+
+- (UIEdgeInsets)targetSectionInsetForHasExtra:(BOOL)hasExtra {
+    UIEdgeInsets orig = self.hasOrigInset ? self.origSectionInset : UIEdgeInsetsZero;
+    if (!hasExtra) return orig;
+    if (self.showingExtraTab) {
+        return UIEdgeInsetsMake(orig.top, orig.left + kAMEditingPanelArrowReserve, orig.bottom, orig.right);
+    }
+    return UIEdgeInsetsMake(orig.top, orig.left, orig.bottom, orig.right + kAMEditingPanelArrowReserve);
+}
+
+- (void)updateArrowIcon {
+    UIButton *btn = self.arrowButton;
+    if (!btn) return;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightSemibold];
+        NSString *sym = self.showingExtraTab ? @"chevron.left" : @"chevron.right";
+        [btn setImage:[UIImage systemImageNamed:sym withConfiguration:cfg] forState:UIControlStateNormal];
+        [btn setTitle:nil forState:UIControlStateNormal];
+    } else {
+        [btn setTitle:(self.showingExtraTab ? @"<" : @">") forState:UIControlStateNormal];
+    }
+    btn.accessibilityLabel = self.showingExtraTab ? @"Original Layer Tools" : @"Extra Mod Tools";
+}
+
+- (void)ensureUIForCollectionView:(UICollectionView *)cv hasExtra:(BOOL)hasExtra {
+    if (!cv) return;
+    self.collectionView = cv;
+
+    UICollectionViewFlowLayout *fl = [cv.collectionViewLayout isKindOfClass:[UICollectionViewFlowLayout class]]
+        ? (UICollectionViewFlowLayout *)cv.collectionViewLayout
+        : nil;
+    if (fl && !self.hasOrigInset) {
+        self.origSectionInset = fl.sectionInset;
+        self.hasOrigInset = YES;
+    }
+
+    UIEdgeInsets targetInset = [self targetSectionInsetForHasExtra:hasExtra];
+    if (fl && !UIEdgeInsetsEqualToEdgeInsets(fl.sectionInset, targetInset)) {
+        fl.sectionInset = targetInset;
+    }
+
+    if (!hasExtra) {
+        if (self.arrowButton) self.arrowButton.hidden = YES;
+        return;
+    }
+
+    if (!self.swipesInstalled) {
+        UISwipeGestureRecognizer *swipeLeft = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onSwipeLeft:)];
+        swipeLeft.direction = UISwipeGestureRecognizerDirectionLeft;
+        swipeLeft.cancelsTouchesInView = NO;
+        [cv addGestureRecognizer:swipeLeft];
+
+        UISwipeGestureRecognizer *swipeRight = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onSwipeRight:)];
+        swipeRight.direction = UISwipeGestureRecognizerDirectionRight;
+        swipeRight.cancelsTouchesInView = NO;
+        [cv addGestureRecognizer:swipeRight];
+        self.swipesInstalled = YES;
+    }
+
+    UIView *host = cv.superview;
+    if (!host) {
+        __weak __typeof__(self) weakSelf = self;
+        __weak UICollectionView *weakCV = cv;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) s = weakSelf;
+            UICollectionView *scv = weakCV;
+            if (s && scv && scv.superview) {
+                id vc = s.panelVC;
+                if (vc) {
+                    NSInteger origCnt = AMEditingPanelOrigCount(vc, scv, 0);
+                    [s ensureUIForCollectionView:scv hasExtra:(AMEditingPanelExtraCount(vc, origCnt) > 0)];
+                }
+            }
+        });
+        return;
+    }
+
+    if (!self.arrowButton || self.arrowButton.superview != host) {
+        if (self.arrowButton) {
+            [self.arrowButton removeFromSuperview];
+        }
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        btn.backgroundColor = [UIColor colorWithRed:41.0/255.0 green:45.0/255.0 blue:64.0/255.0 alpha:1.0]; // Native #292D40 EditingPanelCell
+        btn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+        [btn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.92] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        btn.layer.cornerRadius = 5.3;
+        btn.layer.masksToBounds = YES;
+        [btn addTarget:self action:@selector(onTapArrow:) forControlEvents:UIControlEventTouchUpInside];
+        [btn addTarget:self action:@selector(onArrowTouchDown:) forControlEvents:UIControlEventTouchDown];
+        [btn addTarget:self action:@selector(onArrowTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+        [host addSubview:btn];
+
+        UIEdgeInsets orig = self.hasOrigInset ? self.origSectionInset : UIEdgeInsetsZero;
+        self.arrowLeadingConstraint = [btn.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:orig.left];
+        self.arrowTrailingConstraint = [btn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-orig.right];
+        [NSLayoutConstraint activateConstraints:@[
+            [btn.topAnchor constraintEqualToAnchor:cv.topAnchor constant:orig.top],
+            [btn.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-orig.bottom],
+            [btn.widthAnchor constraintEqualToConstant:kAMEditingPanelArrowWidth],
+        ]];
+        self.arrowButton = btn;
+    }
+
+    self.arrowButton.hidden = NO;
+    self.arrowLeadingConstraint.active = self.showingExtraTab;
+    self.arrowTrailingConstraint.active = !self.showingExtraTab;
+    [self updateArrowIcon];
+    [host bringSubviewToFront:self.arrowButton];
+}
+
+- (void)setShowingExtraTab:(BOOL)extra animated:(BOOL)animated {
+    id vc = self.panelVC;
+    UICollectionView *cv = self.collectionView;
+    if (!vc || !cv) return;
+    NSInteger orig = AMEditingPanelOrigCount(vc, cv, 0);
+    NSInteger extraCount = AMEditingPanelExtraCount(vc, orig);
+    if (extraCount <= 0) {
+        extra = NO;
+    }
+    if (extra == self.showingExtraTab) return;
+
+    self.showingExtraTab = extra;
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [haptic impactOccurred];
+
+    [self ensureUIForCollectionView:cv hasExtra:(extraCount > 0)];
+
+    if (animated) {
+        CATransition *tr = [CATransition animation];
+        tr.type = kCATransitionPush;
+        tr.subtype = extra ? kCATransitionFromRight : kCATransitionFromLeft;
+        tr.duration = 0.18;
+        tr.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [cv.layer addAnimation:tr forKey:@"AMEditingPanelTabSwitch"];
+        [UIView animateWithDuration:0.18 animations:^{
+            [cv.superview layoutIfNeeded];
+        }];
+    } else {
+        [cv.superview layoutIfNeeded];
+    }
+
+    [cv.collectionViewLayout invalidateLayout];
+    [cv reloadData];
+}
+
+- (void)onTapArrow:(id)sender {
+    (void)sender;
+    [self setShowingExtraTab:!self.showingExtraTab animated:YES];
+}
+
+- (void)onSwipeLeft:(UISwipeGestureRecognizer *)gr {
+    (void)gr;
+    if (!self.showingExtraTab) {
+        [self setShowingExtraTab:YES animated:YES];
+    }
+}
+
+- (void)onSwipeRight:(UISwipeGestureRecognizer *)gr {
+    (void)gr;
+    if (self.showingExtraTab) {
+        [self setShowingExtraTab:NO animated:YES];
+    }
+}
+
+- (void)onArrowTouchDown:(UIButton *)btn {
+    btn.alpha = 0.55;
+}
+
+- (void)onArrowTouchUp:(UIButton *)btn {
+    btn.alpha = 1.0;
+}
+
+@end
+
+static AMEditingPanelTabBox *AMEditingPanelTabBoxForVC(id panelVC, UICollectionView *cv) {
+    if (!panelVC) return nil;
+    AMEditingPanelTabBox *box = objc_getAssociatedObject(panelVC, kAMEditingPanelTabBoxKey);
+    if (!box) {
+        box = [[AMEditingPanelTabBox alloc] init];
+        box.panelVC = panelVC;
+        objc_setAssociatedObject(panelVC, kAMEditingPanelTabBoxKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (cv) box.collectionView = cv;
+    return box;
 }
 
 static NSInteger AMHook_editingPanelNumItems(id self, SEL _cmd, UICollectionView *cv, NSInteger section) {
     NSInteger orig = gOrigEditingPanelNumItems
         ? ((NSInteger (*)(id, SEL, UICollectionView *, NSInteger))gOrigEditingPanelNumItems)(self, _cmd, cv, section)
         : 0;
-    if (orig >= 4) {
-        return orig + AMEditingPanelExtraVisualCount(self, orig);
+    if (section != 0) return orig;
+
+    NSInteger extraCount = AMEditingPanelExtraCount(self, orig);
+    AMEditingPanelTabBox *box = AMEditingPanelTabBoxForVC(self, cv);
+    uint64_t curId = AMEditingPanelCurrentSelectedId(self);
+    if (curId != 0 && box.lastElementId != 0 && curId != box.lastElementId) {
+        box.showingExtraTab = NO;
     }
-    if (AMIsEditingPanelShowingAudioLayer(self, orig)) return orig + 1;
+    if (curId != 0) {
+        box.lastElementId = curId;
+    }
+    if (extraCount <= 0) {
+        box.showingExtraTab = NO;
+    }
+    [box ensureUIForCollectionView:cv hasExtra:(extraCount > 0)];
+
+    if (extraCount > 0 && box.showingExtraTab) {
+        return extraCount;
+    }
     return orig;
 }
 
 static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *indexPath) {
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
-    BOOL isAudio = (orig < 4) && AMIsEditingPanelShowingAudioLayer(self, orig);
-    if (orig < 4 && !isAudio) {
+    NSInteger extraCount = (indexPath.section == 0) ? AMEditingPanelExtraCount(self, orig) : 0;
+    if (extraCount <= 0) {
         if (gOrigEditingPanelSizeForItem) {
             return ((CGSize (*)(id, SEL, UICollectionView *, UICollectionViewLayout *, NSIndexPath *))gOrigEditingPanelSizeForItem)(
                 self, _cmd, cv, layout, indexPath);
         }
         return CGSizeMake(80.0, 64.0);
     }
-    NSInteger total = (orig >= 4) ? (orig + AMEditingPanelExtraVisualCount(self, orig)) : (orig + 1);
-    NSInteger rows = (total >= 4) ? 2 : 1;
-    NSInteger cols = total;
-    if (rows == 2) {
-        NSInteger topCols = total / 2;
-        NSInteger botCols = total - topCols;
-        cols = (indexPath.row < topCols) ? topCols : botCols;
-    }
+
+    AMEditingPanelTabBox *box = AMEditingPanelTabBoxForVC(self, cv);
+    BOOL isExtraTab = box.showingExtraTab;
+    NSInteger total = isExtraTab ? extraCount : orig;
+    if (total <= 0) return CGSizeMake(44.0, 44.0);
 
     CGFloat interSpacing = 8.0;
     CGFloat lineSpacing = 8.0;
-    UIEdgeInsets inset = UIEdgeInsetsZero;
+    UIEdgeInsets inset = [box targetSectionInsetForHasExtra:YES];
     if ([layout isKindOfClass:[UICollectionViewFlowLayout class]]) {
         UICollectionViewFlowLayout *fl = (UICollectionViewFlowLayout *)layout;
         interSpacing = fl.minimumInteritemSpacing;
         lineSpacing = fl.minimumLineSpacing;
-        inset = fl.sectionInset;
+        if (box.hasOrigInset) {
+            inset = [box targetSectionInsetForHasExtra:YES];
+        } else {
+            inset = fl.sectionInset;
+        }
     }
+
+    CGFloat availHTotal = cv.bounds.size.height - inset.top - inset.bottom;
+    NSInteger rows = 1;
+    if (isExtraTab) {
+        rows = (total >= 3 && availHTotal >= 110.0) ? 2 : 1;
+    } else {
+        rows = (total >= 4) ? 2 : 1;
+    }
+
+    NSInteger cols = total;
+    if (rows == 2) {
+        NSInteger topCols = (total + 1) / 2;
+        NSInteger botCols = total - topCols;
+        cols = (indexPath.row < topCols) ? topCols : botCols;
+    }
+    if (cols < 1) cols = 1;
+
     CGFloat availW = cv.bounds.size.width - inset.left - inset.right - interSpacing * (CGFloat)(cols - 1) - 1.0;
-    CGFloat availH = cv.bounds.size.height - inset.top - inset.bottom - lineSpacing * (CGFloat)(rows - 1) - 1.0;
+    CGFloat availH = availHTotal - lineSpacing * (CGFloat)(rows - 1) - 1.0;
     CGFloat w = floor(fmax(availW / (CGFloat)cols, 44.0));
     CGFloat h = floor(fmax(availH / (CGFloat)rows, 44.0));
     return CGSizeMake(w, h);
@@ -19751,20 +19828,22 @@ static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView
 
 static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *indexPath) {
     NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
-    BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
-    NSInteger row = indexPath.row;
-    // Visual card slot mapping:
-    //   orig + 0 -> Puppet
-    //   orig + 1 -> Upscale
-    //   orig + 2 -> Remove BG
-    //   orig + 3 -> Scene Cuts (video only)
-    BOOL isPuppet = (orig >= 4 && row == orig);
-    BOOL isUpscale = (orig >= 4 && row == orig + 1);
-    BOOL isRemoveBG = (orig >= 4 && row == orig + 2);
-    BOOL isSceneCuts = (orig >= 4 && isVideo && row == orig + 3);
-    BOOL isAutoBeats = (orig < 4 && row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
+    NSInteger extraCount = (indexPath.section == 0) ? AMEditingPanelExtraCount(self, orig) : 0;
+    AMEditingPanelTabBox *box = AMEditingPanelTabBoxForVC(self, cv);
 
-    if (isPuppet || isUpscale || isRemoveBG || isSceneCuts || isAutoBeats) {
+    if (extraCount > 0 && box.showingExtraTab) {
+        BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
+        BOOL isAudio = (orig < 4) && AMIsEditingPanelShowingAudioLayer(self, orig);
+        NSInteger row = indexPath.row;
+        // Tab 1 (Extra Mod GUI) slot mapping:
+        //   Visual layers: 0 -> Puppet, 1 -> Upscale, 2 -> Remove BG, 3 -> Scene Cuts (video only)
+        //   Audio layers:  0 -> Auto Beats
+        BOOL isPuppet = (orig >= 4 && row == 0);
+        BOOL isUpscale = (orig >= 4 && row == 1);
+        BOOL isRemoveBG = (orig >= 4 && row == 2);
+        BOOL isSceneCuts = (orig >= 4 && isVideo && row == 3);
+        BOOL isAutoBeats = (isAudio && row == 0);
+
         UICollectionViewCell *cell = [cv dequeueReusableCellWithReuseIdentifier:@"EditingPanelCell" forIndexPath:indexPath];
         cell.layer.cornerRadius = 5.3;
         cell.layer.masksToBounds = YES;
@@ -19776,9 +19855,10 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
                          : isSceneCuts ? @"Scene Cuts"
                          : isUpscale   ? @"Upscale"
                          : isRemoveBG  ? @"Remove BG"
-                                       : @"Puppet";
+                         : isPuppet    ? @"Puppet"
+                                       : @"";
                 lbl.adjustsFontSizeToFitWidth = YES;
-                lbl.minimumScaleFactor = 0.70;
+                lbl.minimumScaleFactor = 0.72;
                 lbl.numberOfLines = 2;
             }
         }
@@ -19790,7 +19870,8 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
                          : isSceneCuts ? AMSceneCutsTabIcon()
                          : isUpscale   ? AMUpscaleTabIcon()
                          : isRemoveBG  ? AMRemoveBGTabIcon()
-                                       : AMPuppetTabIcon();
+                         : isPuppet    ? AMPuppetTabIcon()
+                                       : nil;
                 iv.tintColor = [UIColor whiteColor];
                 iv.contentMode = UIViewContentModeScaleAspectFit;
             }
@@ -19804,15 +19885,16 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
         }
         return cell;
     }
+
     if (gOrigEditingPanelCellForItem) {
         UICollectionViewCell *origCell = ((UICollectionViewCell *(*)(id, SEL, UICollectionView *, NSIndexPath *))gOrigEditingPanelCellForItem)(self, _cmd, cv, indexPath);
-        if (orig >= 4) {
+        if (extraCount > 0) {
             SEL labelSel = NSSelectorFromString(@"label");
             if ([origCell respondsToSelector:labelSel]) {
                 UILabel *lbl = ((UILabel *(*)(id, SEL))objc_msgSend)(origCell, labelSel);
                 if ([lbl isKindOfClass:[UILabel class]]) {
                     lbl.adjustsFontSizeToFitWidth = YES;
-                    lbl.minimumScaleFactor = 0.70;
+                    lbl.minimumScaleFactor = 0.72;
                 }
             }
         }
@@ -19835,17 +19917,25 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
             if (sIds) free(sIds);
         }
     }
-    NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
-    BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
-    NSInteger row = indexPath.row;
-    BOOL isPuppet = (orig >= 4 && row == orig);
-    BOOL isUpscale = (orig >= 4 && row == orig + 1);
-    BOOL isRemoveBG = (orig >= 4 && row == orig + 2);
-    BOOL isSceneCuts = (orig >= 4 && isVideo && row == orig + 3);
-    BOOL isAutoBeats = (orig < 4 && row == orig && AMIsEditingPanelShowingAudioLayer(self, orig));
 
-    if (isPuppet || isUpscale || isRemoveBG || isSceneCuts || isAutoBeats) {
+    NSInteger orig = AMEditingPanelOrigCount(self, cv, indexPath.section);
+    NSInteger extraCount = (indexPath.section == 0) ? AMEditingPanelExtraCount(self, orig) : 0;
+    AMEditingPanelTabBox *box = AMEditingPanelTabBoxForVC(self, cv);
+
+    if (extraCount > 0 && box.showingExtraTab) {
         [cv deselectItemAtIndexPath:indexPath animated:YES];
+        BOOL isVideo = (orig >= 4) && AMIsEditingPanelShowingVideoLayer(self, orig);
+        BOOL isAudio = (orig < 4) && AMIsEditingPanelShowingAudioLayer(self, orig);
+        NSInteger row = indexPath.row;
+        BOOL isPuppet = (orig >= 4 && row == 0);
+        BOOL isUpscale = (orig >= 4 && row == 1);
+        BOOL isRemoveBG = (orig >= 4 && row == 2);
+        BOOL isSceneCuts = (orig >= 4 && isVideo && row == 3);
+        BOOL isAutoBeats = (isAudio && row == 0);
+        if (!isPuppet && !isUpscale && !isRemoveBG && !isSceneCuts && !isAutoBeats) {
+            return;
+        }
+
         intptr_t slide = AMMainBinarySlide();
         Ivar holderIvar = class_getInstanceVariable([self class], "holder");
         void *holder = holderIvar ? *(void **)((uint8_t *)(__bridge void *)self + ivar_getOffset(holderIvar)) : NULL;
@@ -19897,6 +19987,7 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
         }
         return;
     }
+
     if (gOrigEditingPanelDidSelectItem) {
         ((void (*)(id, SEL, UICollectionView *, NSIndexPath *))gOrigEditingPanelDidSelectItem)(self, _cmd, cv, indexPath);
     }
@@ -27609,14 +27700,6 @@ static void AlightMotionModsInit(void) {
         AMAdaptiveResReset(1);
     }
 
-    // Swizzle +[UIColor colorNamed:inBundle:compatibleWithTraitCollection:] for Homepage Grey Theme
-    {
-        Method mCol = class_getClassMethod([UIColor class], @selector(colorNamed:inBundle:compatibleWithTraitCollection:));
-        if (mCol) {
-            gOrigUIColorNamedInBundle = method_setImplementation(mCol, (IMP)AMHook_colorNamedInBundle);
-        }
-    }
-
     AMSwizzleMethod(@"FIRHTTPSCallableResult",
                     @"data",
                     (IMP)AMHook_firCallableResultData,
@@ -27985,7 +28068,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.01-3";
+                static NSString *const kAMModBuildVersion = @"2026.12.01-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
