@@ -21204,7 +21204,7 @@ static BOOL AMIsLikelyBWMangaRGBA(const uint8_t *rgba, int w, int h) {
 static inline float AMReadMLArrayFloat(const MLMultiArray *arr, NSInteger idx) {
     if (arr.dataType == MLMultiArrayDataTypeFloat32) {
         return ((const float *)arr.dataPointer)[idx];
-    } else if (arr.dataType == MLMultiArrayDataTypeFloat16) {
+    } else if ((NSInteger)arr.dataType == (0x10000 | 16)) { // MLMultiArrayDataTypeFloat16 (iOS 16+)
         return (float)((const __fp16 *)arr.dataPointer)[idx];
     } else if (arr.dataType == MLMultiArrayDataTypeDouble) {
         return (float)((const double *)arr.dataPointer)[idx];
@@ -22656,17 +22656,17 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
 
     int scale = (_scaleMode == 1) ? 4 : 2;
     UIImage *srcCopy = _sourceImage;
-    __weak typeof(self) weakSelf = self;
+    __weak __typeof__(self) weakSelf = self;
 
     [[AMAIModelManager shared] ensureModelNamed:kAMModelNameRealESRGAN
                                    computeUnits:MLComputeUnitsAll
                                        progress:^(float frac, NSString *st) {
-        __strong typeof(weakSelf) s = weakSelf;
+        __strong __typeof__(weakSelf) s = weakSelf;
         if (!s) return;
         s->_progressBar.progress = frac * 0.35f;
         s->_statusLabel.text = st;
     } completion:^(MLModel * _Nullable model, NSError * _Nullable err) {
-        __strong typeof(weakSelf) s = weakSelf;
+        __strong __typeof__(weakSelf) s = weakSelf;
         if (!s) return;
         if (!model) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -22679,14 +22679,14 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *upErr = nil;
             UIImage *res = AMRunAnimeUpscalerWithModel(srcCopy, model, scale, &s->_cancelFlag, ^(float f, NSString *st) {
-                __strong typeof(weakSelf) s2 = weakSelf;
+                __strong __typeof__(weakSelf) s2 = weakSelf;
                 if (!s2) return;
                 s2->_progressBar.progress = 0.35f + f * 0.65f;
                 s2->_statusLabel.text = st;
             }, &upErr);
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) s2 = weakSelf;
+                __strong __typeof__(weakSelf) s2 = weakSelf;
                 if (!s2) return;
                 [s2 setBusyState:NO];
                 if (!res || !res.CGImage) {
@@ -23169,7 +23169,7 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
     _progressBar.progress = 0.06f;
 
     NSInteger choice = _modelChoice;
-    __weak typeof(self) weakSelf = self;
+    __weak __typeof__(self) weakSelf = self;
 
     if (choice == AMAIBGModelVisionFast) {
         _statusLabel.text = @"Running iOS Vision cutout...";
@@ -23179,7 +23179,7 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
             std::vector<float> mask;
             NSError *err = nil;
             AMRunVisionMask(imgCopy, w, h, mask, &err);
-            __strong typeof(weakSelf) s = weakSelf;
+            __strong __typeof__(weakSelf) s = weakSelf;
             if (s) [s finishCutoutWithMask:std::move(mask) modelUsed:choice error:err];
         });
         return;
@@ -23193,12 +23193,12 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
     [[AMAIModelManager shared] ensureModelNamed:modelName
                                    computeUnits:units
                                        progress:^(float frac, NSString *st) {
-        __strong typeof(weakSelf) s = weakSelf;
+        __strong __typeof__(weakSelf) s = weakSelf;
         if (!s) return;
         s->_progressBar.progress = frac * 0.65f;
         s->_statusLabel.text = st;
     } completion:^(MLModel * _Nullable model, NSError * _Nullable err) {
-        __strong typeof(weakSelf) s = weakSelf;
+        __strong __typeof__(weakSelf) s = weakSelf;
         if (!s) return;
         if (!model) {
             dispatch_async(dispatch_get_main_queue(), ^{
