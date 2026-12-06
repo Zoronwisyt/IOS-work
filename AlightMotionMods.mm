@@ -23445,7 +23445,7 @@ static void AMDownloadURLToLocalFile(NSURL *remoteURL,
     }
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:remoteURL
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:90.0];
+                                                   timeoutInterval:30.0];
     if (userAgent.length) {
         [req setValue:userAgent forHTTPHeaderField:@"User-Agent"];
     }
@@ -23455,8 +23455,14 @@ static void AMDownloadURLToLocalFile(NSURL *remoteURL,
     [req setValue:@"*/*" forHTTPHeaderField:@"Accept"];
     [req setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
 
-    NSURLSessionDownloadTask *task = [AMLinkMediaURLSession() downloadTaskWithRequest:req
+    __block dispatch_source_t progTimer = nil;
+    __block NSURLSessionDownloadTask *task = nil;
+    task = [AMLinkMediaURLSession() downloadTaskWithRequest:req
         completionHandler:^(NSURL * _Nullable location, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+            if (progTimer) {
+                dispatch_source_cancel(progTimer);
+                progTimer = nil;
+            }
             NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
             if (error || !location || (http && (http.statusCode < 200 || http.statusCode >= 300))) {
                 NSString *host = remoteURL.host ?: @"host";
@@ -23476,6 +23482,22 @@ static void AMDownloadURLToLocalFile(NSURL *remoteURL,
             if (progressBlock) progressBlock(1.0f);
             completion(destURL, nil);
         }];
+    if (progressBlock) {
+        progTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(progTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), (uint64_t)(0.25 * NSEC_PER_SEC), (uint64_t)(0.05 * NSEC_PER_SEC));
+        __weak NSURLSessionDownloadTask *weakTask = task;
+        dispatch_source_set_event_handler(progTimer, ^{
+            NSURLSessionDownloadTask *t = weakTask;
+            if (!t) return;
+            int64_t rec = t.countOfBytesReceived;
+            int64_t exp = t.countOfBytesExpectedToReceive;
+            if (exp > 0 && rec >= 0) {
+                float frac = (float)fmin(1.0, fmax(0.0, (double)rec / (double)exp));
+                progressBlock(frac);
+            }
+        });
+        dispatch_resume(progTimer);
+    }
     [task resume];
 }
 
@@ -23593,218 +23615,225 @@ static void AMTranscodeVideoToBitrate(NSURL *sourceURL,
         completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:40 userInfo:@{NSLocalizedDescriptionKey: @"Invalid bitrate transcode parameters."}]);
         return;
     }
-    NSInteger clampedMbps = MAX(1, MIN(50, targetBitrateMbps));
-    NSInteger targetBps = clampedMbps * 1000000;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSInteger clampedMbps = MAX(1, MIN(50, targetBitrateMbps));
+        NSInteger targetBps = clampedMbps * 1000000;
 
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:sourceURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
-    AVAssetTrack *vTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-    if (!vTrack) {
-        completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:41 userInfo:@{NSLocalizedDescriptionKey: @"No video track found for bitrate encoding."}]);
-        return;
-    }
-    AVAssetTrack *aTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:sourceURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+        AVAssetTrack *vTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        if (!vTrack) {
+            completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:41 userInfo:@{NSLocalizedDescriptionKey: @"No video track found for bitrate encoding."}]);
+            return;
+        }
+        AVAssetTrack *aTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
 
-    NSError *readerErr = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerErr];
-    if (!reader || readerErr) {
-        completion(nil, readerErr ?: [NSError errorWithDomain:@"AMLinkMedia" code:42 userInfo:@{NSLocalizedDescriptionKey: @"Could not initialize AVAssetReader."}]);
-        return;
-    }
+        NSError *readerErr = nil;
+        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerErr];
+        if (!reader || readerErr) {
+            completion(nil, readerErr ?: [NSError errorWithDomain:@"AMLinkMedia" code:42 userInfo:@{NSLocalizedDescriptionKey: @"Could not initialize AVAssetReader."}]);
+            return;
+        }
 
-    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
-    NSError *writerErr = nil;
-    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:outputURL fileType:AVFileTypeMPEG4 error:&writerErr];
-    if (!writer || writerErr) {
-        completion(nil, writerErr ?: [NSError errorWithDomain:@"AMLinkMedia" code:43 userInfo:@{NSLocalizedDescriptionKey: @"Could not initialize AVAssetWriter."}]);
-        return;
-    }
-    writer.shouldOptimizeForNetworkUse = YES;
+        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+        NSError *writerErr = nil;
+        AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:outputURL fileType:AVFileTypeMPEG4 error:&writerErr];
+        if (!writer || writerErr) {
+            completion(nil, writerErr ?: [NSError errorWithDomain:@"AMLinkMedia" code:43 userInfo:@{NSLocalizedDescriptionKey: @"Could not initialize AVAssetWriter."}]);
+            return;
+        }
+        writer.shouldOptimizeForNetworkUse = NO;
 
-    NSDictionary *vReaderOpts = @{
-        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-    };
-    AVAssetReaderTrackOutput *vOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:vTrack outputSettings:vReaderOpts];
-    vOut.alwaysCopiesSampleData = NO;
-    if (![reader canAddOutput:vOut]) {
-        completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:44 userInfo:@{NSLocalizedDescriptionKey: @"Could not add video reader output."}]);
-        return;
-    }
-    [reader addOutput:vOut];
+        NSDictionary *vReaderOpts = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        };
+        AVAssetReaderTrackOutput *vOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:vTrack outputSettings:vReaderOpts];
+        vOut.alwaysCopiesSampleData = NO;
+        if (![reader canAddOutput:vOut]) {
+            completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:44 userInfo:@{NSLocalizedDescriptionKey: @"Could not add video reader output."}]);
+            return;
+        }
+        [reader addOutput:vOut];
 
-    CGSize nat = vTrack.naturalSize;
-    NSInteger w = MAX(16, (((NSInteger)llround(fabs(nat.width))) + 1) & ~1);
-    NSInteger h = MAX(16, (((NSInteger)llround(fabs(nat.height))) + 1) & ~1);
-    float fps = vTrack.nominalFrameRate;
-    if (!isfinite(fps) || fps < 1.0f || fps > 240.0f) fps = 30.0f;
+        CGSize nat = vTrack.naturalSize;
+        NSInteger w = MAX(16, (((NSInteger)llround(fabs(nat.width))) + 1) & ~1);
+        NSInteger h = MAX(16, (((NSInteger)llround(fabs(nat.height))) + 1) & ~1);
 
-    NSDictionary *vWriterSettings = @{
-        AVVideoCodecKey: AVVideoCodecTypeH264,
-        AVVideoWidthKey: @(w),
-        AVVideoHeightKey: @(h),
-        AVVideoCompressionPropertiesKey: @{
-            AVVideoAverageBitRateKey: @(targetBps),
-            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-            AVVideoExpectedSourceFrameRateKey: @(fps),
-            AVVideoMaxKeyFrameIntervalKey: @(MAX(1, (NSInteger)llround(fps))),
-            AVVideoAllowFrameReorderingKey: @NO,
-        },
-    };
-    AVAssetWriterInput *vIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo outputSettings:vWriterSettings];
-    vIn.expectsMediaDataInRealTime = NO;
-    vIn.transform = vTrack.preferredTransform;
-    if (![writer canAddInput:vIn]) {
-        completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:45 userInfo:@{NSLocalizedDescriptionKey: @"Could not add video writer input."}]);
-        return;
-    }
-    [writer addInput:vIn];
+        NSDictionary *vWriterSettings = @{
+            AVVideoCodecKey: AVVideoCodecTypeH264,
+            AVVideoWidthKey: @(w),
+            AVVideoHeightKey: @(h),
+            AVVideoCompressionPropertiesKey: @{
+                AVVideoAverageBitRateKey: @(targetBps),
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoAllowFrameReorderingKey: @NO,
+            },
+        };
+        AVAssetWriterInput *vIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo outputSettings:vWriterSettings];
+        vIn.expectsMediaDataInRealTime = NO;
+        vIn.transform = vTrack.preferredTransform;
+        if (![writer canAddInput:vIn]) {
+            completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:45 userInfo:@{NSLocalizedDescriptionKey: @"Could not add video writer input."}]);
+            return;
+        }
+        [writer addInput:vIn];
 
-    AVAssetReaderTrackOutput *aOut = nil;
-    AVAssetWriterInput *aIn = nil;
-    if (aTrack) {
-        double sampleRate = 48000.0;
-        NSInteger channels = 2;
-        NSArray *descs = aTrack.formatDescriptions;
-        if (descs.count > 0) {
-            CMAudioFormatDescriptionRef fmt = (__bridge CMAudioFormatDescriptionRef)descs.firstObject;
-            const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-            if (asbd) {
-                if (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 96000.0) sampleRate = asbd->mSampleRate;
-                if (asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) channels = (NSInteger)asbd->mChannelsPerFrame;
+        AVAssetReaderTrackOutput *aOut = nil;
+        AVAssetWriterInput *aIn = nil;
+        if (aTrack) {
+            double sampleRate = 48000.0;
+            NSInteger channels = 2;
+            NSArray *descs = aTrack.formatDescriptions;
+            if (descs.count > 0) {
+                CMAudioFormatDescriptionRef fmt = (__bridge CMAudioFormatDescriptionRef)descs.firstObject;
+                const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+                if (asbd) {
+                    if (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 96000.0) sampleRate = asbd->mSampleRate;
+                    if (asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) channels = (NSInteger)asbd->mChannelsPerFrame;
+                }
+            }
+            NSDictionary *aReaderOpts = @{
+                AVFormatIDKey: @(kAudioFormatLinearPCM),
+                AVSampleRateKey: @(sampleRate),
+                AVNumberOfChannelsKey: @(channels),
+                AVLinearPCMBitDepthKey: @16,
+                AVLinearPCMIsBigEndianKey: @NO,
+                AVLinearPCMIsFloatKey: @NO,
+                AVLinearPCMIsNonInterleaved: @NO,
+            };
+            AVAssetReaderTrackOutput *candAOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:aTrack outputSettings:aReaderOpts];
+            candAOut.alwaysCopiesSampleData = NO;
+            NSDictionary *aWriterSettings = @{
+                AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: @(sampleRate),
+                AVNumberOfChannelsKey: @(channels),
+                AVEncoderBitRateKey: @256000,
+            };
+            AVAssetWriterInput *candAIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio outputSettings:aWriterSettings];
+            candAIn.expectsMediaDataInRealTime = NO;
+            if ([reader canAddOutput:candAOut] && [writer canAddInput:candAIn]) {
+                [reader addOutput:candAOut];
+                [writer addInput:candAIn];
+                aOut = candAOut;
+                aIn = candAIn;
             }
         }
-        NSDictionary *aReaderOpts = @{
-            AVFormatIDKey: @(kAudioFormatLinearPCM),
-            AVSampleRateKey: @(sampleRate),
-            AVNumberOfChannelsKey: @(channels),
-            AVLinearPCMBitDepthKey: @16,
-            AVLinearPCMIsBigEndianKey: @NO,
-            AVLinearPCMIsFloatKey: @NO,
-            AVLinearPCMIsNonInterleaved: @NO,
-        };
-        AVAssetReaderTrackOutput *candAOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:aTrack outputSettings:aReaderOpts];
-        candAOut.alwaysCopiesSampleData = NO;
-        NSDictionary *aWriterSettings = @{
-            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: @(sampleRate),
-            AVNumberOfChannelsKey: @(channels),
-            AVEncoderBitRateKey: @256000,
-        };
-        AVAssetWriterInput *candAIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio outputSettings:aWriterSettings];
-        candAIn.expectsMediaDataInRealTime = NO;
-        if ([reader canAddOutput:candAOut] && [writer canAddInput:candAIn]) {
-            [reader addOutput:candAOut];
-            [writer addInput:candAIn];
-            aOut = candAOut;
-            aIn = candAIn;
+
+        if (![writer startWriting] || ![reader startReading]) {
+            NSError *e = writer.error ?: reader.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:46 userInfo:@{NSLocalizedDescriptionKey: @"Could not start bitrate encoder."}];
+            completion(nil, e);
+            return;
         }
-    }
+        [writer startSessionAtSourceTime:kCMTimeZero];
 
-    if (![writer startWriting] || ![reader startReading]) {
-        NSError *e = writer.error ?: reader.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:46 userInfo:@{NSLocalizedDescriptionKey: @"Could not start bitrate encoder."}];
-        completion(nil, e);
-        return;
-    }
-    [writer startSessionAtSourceTime:kCMTimeZero];
+        double totalSec = CMTimeGetSeconds(asset.duration);
+        if (!isfinite(totalSec) || totalSec <= 0.01) totalSec = 0.0;
 
-    double totalSec = CMTimeGetSeconds(asset.duration);
-    if (!isfinite(totalSec) || totalSec <= 0.01) totalSec = 0.0;
+        // Single shared serial queue for BOTH tracks: AVAssetReader is NOT thread-safe across queues!
+        dispatch_queue_t encodeQ = dispatch_queue_create("com.rockmotion.linkbitrate.encode", DISPATCH_QUEUE_SERIAL);
+        dispatch_group_t grp = dispatch_group_create();
+        __block BOOL vFinished = NO;
+        __block BOOL aFinished = (aIn == nil || aOut == nil);
+        __block float lastReported = -1.0f;
 
-    dispatch_group_t grp = dispatch_group_create();
-    dispatch_queue_t videoQ = dispatch_queue_create("com.rockmotion.linkbitrate.video", DISPATCH_QUEUE_SERIAL);
-    __block BOOL vFinished = NO;
-    __block float lastReported = -1.0f;
+        void (^finishVideo)(void) = ^{
+            if (!vFinished) {
+                vFinished = YES;
+                [vIn markAsFinished];
+                dispatch_group_leave(grp);
+            }
+        };
+        void (^finishAudio)(void) = ^{
+            if (!aFinished) {
+                aFinished = YES;
+                [aIn markAsFinished];
+                dispatch_group_leave(grp);
+            }
+        };
 
-    dispatch_group_enter(grp);
-    [vIn requestMediaDataWhenReadyOnQueue:videoQ usingBlock:^{
-        if (vFinished) return;
-        while (vIn.isReadyForMoreMediaData) {
-            @autoreleasepool {
-                if (writer.status == AVAssetWriterStatusFailed || writer.status == AVAssetWriterStatusCancelled) {
-                    vFinished = YES;
-                    [vIn markAsFinished];
-                    dispatch_group_leave(grp);
-                    return;
-                }
-                CMSampleBufferRef sample = [vOut copyNextSampleBuffer];
-                if (sample) {
-                    if (progressBlock && totalSec > 0.0) {
-                        double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-                        if (isfinite(pts) && pts >= 0.0) {
-                            float p = (float)fmin(1.0, fmax(0.0, pts / totalSec));
-                            if (p - lastReported >= 0.04f) {
-                                lastReported = p;
-                                progressBlock(p);
+        dispatch_group_enter(grp);
+        [vIn requestMediaDataWhenReadyOnQueue:encodeQ usingBlock:^{
+            if (vFinished) return;
+            while (vIn.isReadyForMoreMediaData) {
+                @autoreleasepool {
+                    if (writer.status != AVAssetWriterStatusWriting || reader.status != AVAssetReaderStatusReading) {
+                        finishVideo();
+                        finishAudio();
+                        return;
+                    }
+                    CMSampleBufferRef sample = [vOut copyNextSampleBuffer];
+                    if (sample) {
+                        if (progressBlock && totalSec > 0.0) {
+                            double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+                            if (isfinite(pts) && pts >= 0.0) {
+                                float p = (float)fmin(1.0, fmax(0.0, pts / totalSec));
+                                if (p - lastReported >= 0.03f) {
+                                    lastReported = p;
+                                    progressBlock(p);
+                                }
                             }
                         }
-                    }
-                    BOOL ok = [vIn appendSampleBuffer:sample];
-                    CFRelease(sample);
-                    if (!ok) {
-                        vFinished = YES;
-                        [vIn markAsFinished];
-                        dispatch_group_leave(grp);
-                        return;
-                    }
-                } else {
-                    vFinished = YES;
-                    [vIn markAsFinished];
-                    dispatch_group_leave(grp);
-                    return;
-                }
-            }
-        }
-    }];
-
-    if (aIn && aOut) {
-        dispatch_queue_t audioQ = dispatch_queue_create("com.rockmotion.linkbitrate.audio", DISPATCH_QUEUE_SERIAL);
-        __block BOOL aFinished = NO;
-        dispatch_group_enter(grp);
-        [aIn requestMediaDataWhenReadyOnQueue:audioQ usingBlock:^{
-            if (aFinished) return;
-            while (aIn.isReadyForMoreMediaData) {
-                @autoreleasepool {
-                    if (writer.status == AVAssetWriterStatusFailed || writer.status == AVAssetWriterStatusCancelled) {
-                        aFinished = YES;
-                        [aIn markAsFinished];
-                        dispatch_group_leave(grp);
-                        return;
-                    }
-                    CMSampleBufferRef sample = [aOut copyNextSampleBuffer];
-                    if (sample) {
-                        BOOL ok = [aIn appendSampleBuffer:sample];
+                        BOOL ok = [vIn appendSampleBuffer:sample];
                         CFRelease(sample);
                         if (!ok) {
-                            aFinished = YES;
-                            [aIn markAsFinished];
-                            dispatch_group_leave(grp);
+                            [reader cancelReading];
+                            finishVideo();
+                            finishAudio();
                             return;
                         }
                     } else {
-                        aFinished = YES;
-                        [aIn markAsFinished];
-                        dispatch_group_leave(grp);
+                        finishVideo();
                         return;
                     }
                 }
             }
         }];
-    }
 
-    dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (reader.status == AVAssetReaderStatusFailed) {
-            [writer cancelWriting];
-            [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
-            completion(nil, reader.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:47 userInfo:@{NSLocalizedDescriptionKey: @"Reader failed during bitrate encoding."}]);
-            return;
+        if (aIn && aOut) {
+            dispatch_group_enter(grp);
+            [aIn requestMediaDataWhenReadyOnQueue:encodeQ usingBlock:^{
+                if (aFinished) return;
+                while (aIn.isReadyForMoreMediaData) {
+                    @autoreleasepool {
+                        if (writer.status != AVAssetWriterStatusWriting || reader.status != AVAssetReaderStatusReading) {
+                            finishAudio();
+                            finishVideo();
+                            return;
+                        }
+                        CMSampleBufferRef sample = [aOut copyNextSampleBuffer];
+                        if (sample) {
+                            BOOL ok = [aIn appendSampleBuffer:sample];
+                            CFRelease(sample);
+                            if (!ok) {
+                                [reader cancelReading];
+                                finishAudio();
+                                finishVideo();
+                                return;
+                            }
+                        } else {
+                            finishAudio();
+                            return;
+                        }
+                    }
+                }
+            }];
         }
-        [writer finishWritingWithCompletionHandler:^{
-            if (writer.status == AVAssetWriterStatusCompleted) {
-                completion(outputURL, nil);
-            } else {
+
+        dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (reader.status == AVAssetReaderStatusFailed || reader.status == AVAssetReaderStatusCancelled) {
+                [writer cancelWriting];
                 [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
-                completion(nil, writer.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:48 userInfo:@{NSLocalizedDescriptionKey: @"Bitrate encoding failed."}]);
+                completion(nil, reader.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:47 userInfo:@{NSLocalizedDescriptionKey: @"Reader failed during bitrate encoding."}]);
+                return;
             }
-        }];
+            [writer finishWritingWithCompletionHandler:^{
+                if (writer.status == AVAssetWriterStatusCompleted) {
+                    completion(outputURL, nil);
+                } else {
+                    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+                    completion(nil, writer.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:48 userInfo:@{NSLocalizedDescriptionKey: @"Bitrate encoding failed."}]);
+                }
+            }];
+        });
     });
 }
 
@@ -24091,7 +24120,9 @@ static void AMResolveAndDownloadYouTube(NSString *videoID,
             NSURL *tmpV = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"yt_v_%@.mp4", uid]]];
             NSURL *tmpA = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"yt_a_%@.m4a", uid]]];
             NSURL *dest = [mediaDir URLByAppendingPathComponent:[NSString stringWithFormat:@"yt_%@.mp4", uid]];
-            AMDownloadURLToLocalFile([NSURL URLWithString:bestAdaptiveVideoURL], ua, nil, tmpV, nil, ^(NSURL * _Nullable vLocal, NSError * _Nullable vErr) {
+            AMDownloadURLToLocalFile([NSURL URLWithString:bestAdaptiveVideoURL], ua, nil, tmpV, ^(float p) {
+                if (statusBlock) statusBlock([NSString stringWithFormat:@"Downloading %ldp video... %d%%", (long)bestAdaptiveHeight, (int)llroundf(p * 100.0f)], 0.25f + p * 0.40f);
+            }, ^(NSURL * _Nullable vLocal, NSError * _Nullable vErr) {
                 if (vErr || !vLocal) {
                     if (bestProgURL.length) {
                         if (statusBlock) statusBlock(@"Downloading MP4 fallback...", 0.55f);
@@ -28454,7 +28485,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.05-4";
+                static NSString *const kAMModBuildVersion = @"2026.12.05-5";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
