@@ -19502,6 +19502,8 @@ static IMP gOrigEditingPanelNumItems = NULL;
 static IMP gOrigEditingPanelCellForItem = NULL;
 static IMP gOrigEditingPanelSizeForItem = NULL;
 static IMP gOrigEditingPanelDidSelectItem = NULL;
+static IMP gOrigEditingPanelViewWillAppear = NULL;
+static IMP gOrigEditingPanelViewWillDisappear = NULL;
 
 static const CGFloat kAMEditingPanelArrowWidth = 28.0;
 static const CGFloat kAMEditingPanelArrowGap = 8.0;
@@ -19632,38 +19634,60 @@ static uint64_t AMEditingPanelCurrentSelectedId(id panelVC) {
         return;
     }
 
-    if (!self.arrowButton || self.arrowButton.superview != host) {
+    UIView *navView = [self.panelVC isKindOfClass:[UIViewController class]]
+        ? ((UIViewController *)self.panelVC).navigationController.view
+        : nil;
+    UIView *anchorView = navView ?: host;
+    UIView *pillHost = anchorView.superview ?: host;
+    BOOL abovePanel = (pillHost == anchorView.superview && pillHost != host);
+
+    if (!self.arrowButton || self.arrowButton.superview != pillHost) {
         if (self.arrowButton) {
             [self.arrowButton removeFromSuperview];
         }
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.translatesAutoresizingMaskIntoConstraints = NO;
-        btn.backgroundColor = [UIColor colorWithRed:41.0/255.0 green:45.0/255.0 blue:64.0/255.0 alpha:1.0]; // Native #292D40 EditingPanelCell
+        btn.backgroundColor = [UIColor colorWithRed:41.0/255.0 green:45.0/255.0 blue:64.0/255.0 alpha:0.96]; // Native #292D40 EditingPanelCell
         btn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.92];
         [btn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.92] forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-        btn.layer.cornerRadius = 6.0;
+        btn.layer.cornerRadius = 13.0;
+        btn.layer.borderWidth = 0.5;
+        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
         btn.layer.masksToBounds = YES;
         [btn addTarget:self action:@selector(onTapArrow:) forControlEvents:UIControlEventTouchUpInside];
         [btn addTarget:self action:@selector(onArrowTouchDown:) forControlEvents:UIControlEventTouchDown];
         [btn addTarget:self action:@selector(onArrowTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
-        [host addSubview:btn];
+        [pillHost addSubview:btn];
 
-        self.arrowLeadingConstraint = [btn.leadingAnchor constraintEqualToAnchor:host.leadingAnchor constant:6.0];
-        self.arrowTrailingConstraint = [btn.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-6.0];
-        [NSLayoutConstraint activateConstraints:@[
-            [btn.topAnchor constraintEqualToAnchor:host.topAnchor constant:2.0],
-            [btn.widthAnchor constraintEqualToConstant:26.0],
-            [btn.heightAnchor constraintEqualToConstant:22.0],
-        ]];
+        if (abovePanel) {
+            [NSLayoutConstraint activateConstraints:@[
+                [btn.trailingAnchor constraintEqualToAnchor:anchorView.trailingAnchor constant:-10.0],
+                [btn.bottomAnchor constraintEqualToAnchor:anchorView.topAnchor constant:-8.0],
+                [btn.widthAnchor constraintEqualToConstant:36.0],
+                [btn.heightAnchor constraintEqualToConstant:26.0],
+            ]];
+        } else {
+            [NSLayoutConstraint activateConstraints:@[
+                [btn.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-6.0],
+                [btn.topAnchor constraintEqualToAnchor:host.topAnchor constant:2.0],
+                [btn.widthAnchor constraintEqualToConstant:36.0],
+                [btn.heightAnchor constraintEqualToConstant:26.0],
+            ]];
+        }
         self.arrowButton = btn;
     }
 
     self.arrowButton.hidden = NO;
-    self.arrowLeadingConstraint.active = self.showingExtraTab;
-    self.arrowTrailingConstraint.active = !self.showingExtraTab;
     [self updateArrowIcon];
-    [host bringSubviewToFront:self.arrowButton];
+    [pillHost bringSubviewToFront:self.arrowButton];
+}
+
+- (void)dealloc {
+    if (_arrowButton) {
+        [_arrowButton removeFromSuperview];
+        _arrowButton = nil;
+    }
 }
 
 - (void)setShowingExtraTab:(BOOL)extra animated:(BOOL)animated {
@@ -19781,6 +19805,12 @@ static CGSize AMHook_editingPanelSizeForItem(id self, SEL _cmd, UICollectionView
 
     AMEditingPanelTabBox *box = AMEditingPanelTabBoxForVC(self, cv);
     BOOL isExtraTab = box.showingExtraTab;
+    if (!isExtraTab) {
+        if (gOrigEditingPanelSizeForItem) {
+            return ((CGSize (*)(id, SEL, UICollectionView *, UICollectionViewLayout *, NSIndexPath *))gOrigEditingPanelSizeForItem)(
+                self, _cmd, cv, layout, indexPath);
+        }
+    }
     NSInteger total = isExtraTab ? extraCount : orig;
     if (total <= 0) return CGSizeMake(44.0, 44.0);
 
@@ -19985,6 +20015,28 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
 
     if (gOrigEditingPanelDidSelectItem) {
         ((void (*)(id, SEL, UICollectionView *, NSIndexPath *))gOrigEditingPanelDidSelectItem)(self, _cmd, cv, indexPath);
+    }
+}
+
+static void AMHook_editingPanelViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditingPanelViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditingPanelViewWillAppear)(self, _cmd, animated);
+    }
+    AMEditingPanelTabBox *box = objc_getAssociatedObject(self, kAMEditingPanelTabBoxKey);
+    if (box && box.collectionView) {
+        NSInteger orig = AMEditingPanelOrigCount(self, box.collectionView, 0);
+        BOOL hasExtra = (AMEditingPanelExtraCount(self, orig) > 0);
+        [box ensureUIForCollectionView:box.collectionView hasExtra:hasExtra];
+    }
+}
+
+static void AMHook_editingPanelViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEditingPanelViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigEditingPanelViewWillDisappear)(self, _cmd, animated);
+    }
+    AMEditingPanelTabBox *box = objc_getAssociatedObject(self, kAMEditingPanelTabBoxKey);
+    if (box && box.arrowButton) {
+        box.arrowButton.hidden = YES;
     }
 }
 
@@ -27955,6 +28007,14 @@ static void AlightMotionModsInit(void) {
                     @"collectionView:didSelectItemAtIndexPath:",
                     (IMP)AMHook_editingPanelDidSelectItem,
                     &gOrigEditingPanelDidSelectItem);
+    AMSwizzleMethod(@"_TtC12AlightMotion14EditingPanelVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_editingPanelViewWillAppear,
+                    &gOrigEditingPanelViewWillAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion14EditingPanelVC",
+                    @"viewWillDisappear:",
+                    (IMP)AMHook_editingPanelViewWillDisappear,
+                    &gOrigEditingPanelViewWillDisappear);
     AMSwizzleMethod(@"_TtC12AlightMotion12KeyframeView",
                     @"drawRect:",
                     (IMP)AMHook_keyframeViewDrawRect,
@@ -28063,7 +28123,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.05-2";
+                static NSString *const kAMModBuildVersion = @"2026.12.05-3";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
