@@ -23582,6 +23582,232 @@ static void AMMuxVideoAndAudioFiles(NSURL *videoURL,
     }];
 }
 
+static NSString *const kAMLinkImportBitrateMbpsKey = @"AMModLinkImportBitrateMbps";
+
+static void AMTranscodeVideoToBitrate(NSURL *sourceURL,
+                                      NSURL *outputURL,
+                                      NSInteger targetBitrateMbps,
+                                      void (^ _Nullable progressBlock)(float p),
+                                      void (^completion)(NSURL * _Nullable outURL, NSError * _Nullable err)) {
+    if (!sourceURL || !outputURL || targetBitrateMbps <= 0) {
+        completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:40 userInfo:@{NSLocalizedDescriptionKey: @"Invalid bitrate transcode parameters."}]);
+        return;
+    }
+    NSInteger clampedMbps = MAX(1, MIN(50, targetBitrateMbps));
+    NSInteger targetBps = clampedMbps * 1000000;
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:sourceURL options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    AVAssetTrack *vTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!vTrack) {
+        completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:41 userInfo:@{NSLocalizedDescriptionKey: @"No video track found for bitrate encoding."}]);
+        return;
+    }
+    AVAssetTrack *aTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+
+    NSError *readerErr = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerErr];
+    if (!reader || readerErr) {
+        completion(nil, readerErr ?: [NSError errorWithDomain:@"AMLinkMedia" code:42 userInfo:@{NSLocalizedDescriptionKey: @"Could not initialize AVAssetReader."}]);
+        return;
+    }
+
+    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+    NSError *writerErr = nil;
+    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:outputURL fileType:AVFileTypeMPEG4 error:&writerErr];
+    if (!writer || writerErr) {
+        completion(nil, writerErr ?: [NSError errorWithDomain:@"AMLinkMedia" code:43 userInfo:@{NSLocalizedDescriptionKey: @"Could not initialize AVAssetWriter."}]);
+        return;
+    }
+    writer.shouldOptimizeForNetworkUse = YES;
+
+    NSDictionary *vReaderOpts = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    };
+    AVAssetReaderTrackOutput *vOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:vTrack outputSettings:vReaderOpts];
+    vOut.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:vOut]) {
+        completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:44 userInfo:@{NSLocalizedDescriptionKey: @"Could not add video reader output."}]);
+        return;
+    }
+    [reader addOutput:vOut];
+
+    CGSize nat = vTrack.naturalSize;
+    NSInteger w = MAX(16, (((NSInteger)llround(fabs(nat.width))) + 1) & ~1);
+    NSInteger h = MAX(16, (((NSInteger)llround(fabs(nat.height))) + 1) & ~1);
+    float fps = vTrack.nominalFrameRate;
+    if (!isfinite(fps) || fps < 1.0f || fps > 240.0f) fps = 30.0f;
+
+    NSDictionary *vWriterSettings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(w),
+        AVVideoHeightKey: @(h),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(targetBps),
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+            AVVideoExpectedSourceFrameRateKey: @(fps),
+            AVVideoMaxKeyFrameIntervalKey: @(MAX(1, (NSInteger)llround(fps))),
+            AVVideoAllowFrameReorderingKey: @NO,
+        },
+    };
+    AVAssetWriterInput *vIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo outputSettings:vWriterSettings];
+    vIn.expectsMediaDataInRealTime = NO;
+    vIn.transform = vTrack.preferredTransform;
+    if (![writer canAddInput:vIn]) {
+        completion(nil, [NSError errorWithDomain:@"AMLinkMedia" code:45 userInfo:@{NSLocalizedDescriptionKey: @"Could not add video writer input."}]);
+        return;
+    }
+    [writer addInput:vIn];
+
+    AVAssetReaderTrackOutput *aOut = nil;
+    AVAssetWriterInput *aIn = nil;
+    if (aTrack) {
+        double sampleRate = 48000.0;
+        NSInteger channels = 2;
+        NSArray *descs = aTrack.formatDescriptions;
+        if (descs.count > 0) {
+            CMAudioFormatDescriptionRef fmt = (__bridge CMAudioFormatDescriptionRef)descs.firstObject;
+            const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+            if (asbd) {
+                if (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 96000.0) sampleRate = asbd->mSampleRate;
+                if (asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) channels = (NSInteger)asbd->mChannelsPerFrame;
+            }
+        }
+        NSDictionary *aReaderOpts = @{
+            AVFormatIDKey: @(kAudioFormatLinearPCM),
+            AVSampleRateKey: @(sampleRate),
+            AVNumberOfChannelsKey: @(channels),
+            AVLinearPCMBitDepthKey: @16,
+            AVLinearPCMIsBigEndianKey: @NO,
+            AVLinearPCMIsFloatKey: @NO,
+            AVLinearPCMIsNonInterleaved: @NO,
+        };
+        AVAssetReaderTrackOutput *candAOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:aTrack outputSettings:aReaderOpts];
+        candAOut.alwaysCopiesSampleData = NO;
+        NSDictionary *aWriterSettings = @{
+            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: @(sampleRate),
+            AVNumberOfChannelsKey: @(channels),
+            AVEncoderBitRateKey: @256000,
+        };
+        AVAssetWriterInput *candAIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio outputSettings:aWriterSettings];
+        candAIn.expectsMediaDataInRealTime = NO;
+        if ([reader canAddOutput:candAOut] && [writer canAddInput:candAIn]) {
+            [reader addOutput:candAOut];
+            [writer addInput:candAIn];
+            aOut = candAOut;
+            aIn = candAIn;
+        }
+    }
+
+    if (![writer startWriting] || ![reader startReading]) {
+        NSError *e = writer.error ?: reader.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:46 userInfo:@{NSLocalizedDescriptionKey: @"Could not start bitrate encoder."}];
+        completion(nil, e);
+        return;
+    }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    double totalSec = CMTimeGetSeconds(asset.duration);
+    if (!isfinite(totalSec) || totalSec <= 0.01) totalSec = 0.0;
+
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_queue_t videoQ = dispatch_queue_create("com.rockmotion.linkbitrate.video", DISPATCH_QUEUE_SERIAL);
+    __block BOOL vFinished = NO;
+    __block float lastReported = -1.0f;
+
+    dispatch_group_enter(grp);
+    [vIn requestMediaDataWhenReadyOnQueue:videoQ usingBlock:^{
+        if (vFinished) return;
+        while (vIn.isReadyForMoreMediaData) {
+            @autoreleasepool {
+                if (writer.status == AVAssetWriterStatusFailed || writer.status == AVAssetWriterStatusCancelled) {
+                    vFinished = YES;
+                    [vIn markAsFinished];
+                    dispatch_group_leave(grp);
+                    return;
+                }
+                CMSampleBufferRef sample = [vOut copyNextSampleBuffer];
+                if (sample) {
+                    if (progressBlock && totalSec > 0.0) {
+                        double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+                        if (isfinite(pts) && pts >= 0.0) {
+                            float p = (float)fmin(1.0, fmax(0.0, pts / totalSec));
+                            if (p - lastReported >= 0.04f) {
+                                lastReported = p;
+                                progressBlock(p);
+                            }
+                        }
+                    }
+                    BOOL ok = [vIn appendSampleBuffer:sample];
+                    CFRelease(sample);
+                    if (!ok) {
+                        vFinished = YES;
+                        [vIn markAsFinished];
+                        dispatch_group_leave(grp);
+                        return;
+                    }
+                } else {
+                    vFinished = YES;
+                    [vIn markAsFinished];
+                    dispatch_group_leave(grp);
+                    return;
+                }
+            }
+        }
+    }];
+
+    if (aIn && aOut) {
+        dispatch_queue_t audioQ = dispatch_queue_create("com.rockmotion.linkbitrate.audio", DISPATCH_QUEUE_SERIAL);
+        __block BOOL aFinished = NO;
+        dispatch_group_enter(grp);
+        [aIn requestMediaDataWhenReadyOnQueue:audioQ usingBlock:^{
+            if (aFinished) return;
+            while (aIn.isReadyForMoreMediaData) {
+                @autoreleasepool {
+                    if (writer.status == AVAssetWriterStatusFailed || writer.status == AVAssetWriterStatusCancelled) {
+                        aFinished = YES;
+                        [aIn markAsFinished];
+                        dispatch_group_leave(grp);
+                        return;
+                    }
+                    CMSampleBufferRef sample = [aOut copyNextSampleBuffer];
+                    if (sample) {
+                        BOOL ok = [aIn appendSampleBuffer:sample];
+                        CFRelease(sample);
+                        if (!ok) {
+                            aFinished = YES;
+                            [aIn markAsFinished];
+                            dispatch_group_leave(grp);
+                            return;
+                        }
+                    } else {
+                        aFinished = YES;
+                        [aIn markAsFinished];
+                        dispatch_group_leave(grp);
+                        return;
+                    }
+                }
+            }
+        }];
+    }
+
+    dispatch_group_notify(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (reader.status == AVAssetReaderStatusFailed) {
+            [writer cancelWriting];
+            [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+            completion(nil, reader.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:47 userInfo:@{NSLocalizedDescriptionKey: @"Reader failed during bitrate encoding."}]);
+            return;
+        }
+        [writer finishWritingWithCompletionHandler:^{
+            if (writer.status == AVAssetWriterStatusCompleted) {
+                completion(outputURL, nil);
+            } else {
+                [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+                completion(nil, writer.error ?: [NSError errorWithDomain:@"AMLinkMedia" code:48 userInfo:@{NSLocalizedDescriptionKey: @"Bitrate encoding failed."}]);
+            }
+        }];
+    });
+}
+
 static void AMFetchYouTubePlayerJSON(NSString *videoID,
                                      NSInteger clientTier,
                                      void (^completion)(NSDictionary * _Nullable json, NSString *ua, NSError * _Nullable err)) {
@@ -23701,25 +23927,35 @@ static void AMResolveAndDownloadYouTube(NSString *videoID,
             }
         }
 
-        NSInteger maxHeight = (qualityMode == 2) ? 360 : ((qualityMode == 1) ? 480 : 1080);
+        NSInteger maxHeight = (qualityMode == 2) ? 360 : ((qualityMode == 1) ? 720 : 2160);
 
         NSString *bestAdaptiveVideoURL = nil;
         NSInteger bestAdaptiveHeight = -1;
+        NSInteger bestAdaptiveBitrate = -1;
+        NSInteger bestAdaptiveFPS = -1;
         NSString *lowestAdaptiveURL = nil;
         NSInteger lowestAdaptiveHeight = NSIntegerMax;
         for (id item in adaptive) {
             if (![item isKindOfClass:[NSDictionary class]]) continue;
             NSString *u = [item[@"url"] isKindOfClass:[NSString class]] ? item[@"url"] : nil;
             NSString *mime = [item[@"mimeType"] isKindOfClass:[NSString class]] ? item[@"mimeType"] : @"";
-            if (!u.length || ![mime containsString:@"video/mp4"] || ![mime containsString:@"avc1"]) continue;
+            BOOL codecSupported = [mime containsString:@"avc1"] || [mime containsString:@"hvc1"] || [mime containsString:@"hev1"];
+            if (!u.length || ![mime containsString:@"video/mp4"] || !codecSupported) continue;
             NSInteger h = [item[@"height"] respondsToSelector:@selector(integerValue)] ? [item[@"height"] integerValue] : 0;
+            NSInteger br = [item[@"bitrate"] respondsToSelector:@selector(integerValue)] ? [item[@"bitrate"] integerValue] : 0;
+            NSInteger fps = [item[@"fps"] respondsToSelector:@selector(integerValue)] ? [item[@"fps"] integerValue] : 0;
             if (h > 0 && h < lowestAdaptiveHeight) {
                 lowestAdaptiveHeight = h;
                 lowestAdaptiveURL = u;
             }
             if (h > maxHeight) continue;
-            if (h > bestAdaptiveHeight) {
+            BOOL isBetter = (h > bestAdaptiveHeight)
+                         || (h == bestAdaptiveHeight && br > bestAdaptiveBitrate)
+                         || (h == bestAdaptiveHeight && br == bestAdaptiveBitrate && fps > bestAdaptiveFPS);
+            if (isBetter) {
                 bestAdaptiveHeight = h;
+                bestAdaptiveBitrate = br;
+                bestAdaptiveFPS = fps;
                 bestAdaptiveVideoURL = u;
             }
         }
@@ -23730,6 +23966,8 @@ static void AMResolveAndDownloadYouTube(NSString *videoID,
 
         NSString *bestProgURL = nil;
         NSInteger bestProgHeight = -1;
+        NSInteger bestProgBitrate = -1;
+        NSInteger bestProgFPS = -1;
         NSString *lowestProgURL = nil;
         NSInteger lowestProgHeight = NSIntegerMax;
         for (id item in formats) {
@@ -23738,13 +23976,20 @@ static void AMResolveAndDownloadYouTube(NSString *videoID,
             NSString *mime = [item[@"mimeType"] isKindOfClass:[NSString class]] ? item[@"mimeType"] : @"";
             if (!u.length || ![mime containsString:@"video/mp4"]) continue;
             NSInteger h = [item[@"height"] respondsToSelector:@selector(integerValue)] ? [item[@"height"] integerValue] : 0;
+            NSInteger br = [item[@"bitrate"] respondsToSelector:@selector(integerValue)] ? [item[@"bitrate"] integerValue] : 0;
+            NSInteger fps = [item[@"fps"] respondsToSelector:@selector(integerValue)] ? [item[@"fps"] integerValue] : 0;
             if (h > 0 && h < lowestProgHeight) {
                 lowestProgHeight = h;
                 lowestProgURL = u;
             }
             if (h > maxHeight) continue;
-            if (h > bestProgHeight) {
+            BOOL isBetter = (h > bestProgHeight)
+                         || (h == bestProgHeight && br > bestProgBitrate)
+                         || (h == bestProgHeight && br == bestProgBitrate && fps > bestProgFPS);
+            if (isBetter) {
                 bestProgHeight = h;
+                bestProgBitrate = br;
+                bestProgFPS = fps;
                 bestProgURL = u;
             }
         }
@@ -24036,6 +24281,10 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
 @property (nonatomic, weak) UIViewController *libraryPanelVC;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
 @property (nonatomic, strong) UISegmentedControl *qualityControl;
+@property (nonatomic, strong) UILabel *bitrateTitleLabel;
+@property (nonatomic, strong) UILabel *bitrateValueLabel;
+@property (nonatomic, strong) UISlider *bitrateSlider;
+@property (nonatomic, assign) NSInteger selectedBitrateMbps;
 @property (nonatomic, strong) UITextField *urlField;
 @property (nonatomic, strong) UIButton *importButton;
 @property (nonatomic, strong) UIButton *pasteButton;
@@ -24118,6 +24367,36 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
                                                   NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightBold]}
                                        forState:UIControlStateSelected];
     [card addSubview:self.qualityControl];
+
+    NSInteger savedMbps = [[NSUserDefaults standardUserDefaults] integerForKey:kAMLinkImportBitrateMbpsKey];
+    if (savedMbps < 0) savedMbps = 0;
+    if (savedMbps > 50) savedMbps = 50;
+    self.selectedBitrateMbps = savedMbps;
+
+    self.bitrateTitleLabel = [[UILabel alloc] init];
+    self.bitrateTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.bitrateTitleLabel.text = @"Video Bitrate (Max 50 Mbps)";
+    self.bitrateTitleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    self.bitrateTitleLabel.textColor = [UIColor colorWithRed:0.68 green:0.72 blue:0.82 alpha:1.0];
+    [card addSubview:self.bitrateTitleLabel];
+
+    self.bitrateValueLabel = [[UILabel alloc] init];
+    self.bitrateValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.bitrateValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightBold];
+    self.bitrateValueLabel.textColor = AMNativeMintColor();
+    self.bitrateValueLabel.textAlignment = NSTextAlignmentRight;
+    self.bitrateValueLabel.text = (savedMbps == 0) ? @"Source (Max)" : [NSString stringWithFormat:@"%ld Mbps", (long)savedMbps];
+    [card addSubview:self.bitrateValueLabel];
+
+    self.bitrateSlider = [[UISlider alloc] init];
+    self.bitrateSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.bitrateSlider.minimumValue = 0.0f;
+    self.bitrateSlider.maximumValue = 50.0f;
+    self.bitrateSlider.value = (float)savedMbps;
+    self.bitrateSlider.minimumTrackTintColor = AMNativeMintColor();
+    self.bitrateSlider.maximumTrackTintColor = [UIColor colorWithRed:0.20 green:0.22 blue:0.29 alpha:1.0];
+    [self.bitrateSlider addTarget:self action:@selector(onBitrateChanged:) forControlEvents:UIControlEventValueChanged];
+    [card addSubview:self.bitrateSlider];
 
     UIView *inputRow = [[UIView alloc] init];
     inputRow.translatesAutoresizingMaskIntoConstraints = NO;
@@ -24206,7 +24485,18 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
         [self.qualityControl.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
         [self.qualityControl.heightAnchor constraintEqualToConstant:30.0],
 
-        [inputRow.topAnchor constraintEqualToAnchor:self.qualityControl.bottomAnchor constant:12.0],
+        [self.bitrateTitleLabel.topAnchor constraintEqualToAnchor:self.qualityControl.bottomAnchor constant:11.0],
+        [self.bitrateTitleLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+
+        [self.bitrateValueLabel.centerYAnchor constraintEqualToAnchor:self.bitrateTitleLabel.centerYAnchor],
+        [self.bitrateValueLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+        [self.bitrateValueLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.bitrateTitleLabel.trailingAnchor constant:8.0],
+
+        [self.bitrateSlider.topAnchor constraintEqualToAnchor:self.bitrateTitleLabel.bottomAnchor constant:4.0],
+        [self.bitrateSlider.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+        [self.bitrateSlider.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+
+        [inputRow.topAnchor constraintEqualToAnchor:self.bitrateSlider.bottomAnchor constant:10.0],
         [inputRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
         [inputRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
         [inputRow.heightAnchor constraintEqualToConstant:44.0],
@@ -24246,6 +24536,19 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
     BOOL isVideo = (seg.selectedSegmentIndex == 0);
     self.qualityControl.enabled = isVideo && !self.isBusy;
     self.qualityControl.alpha = isVideo ? 1.0 : 0.45;
+    self.bitrateSlider.enabled = isVideo && !self.isBusy;
+    self.bitrateSlider.alpha = isVideo ? 1.0 : 0.45;
+    self.bitrateTitleLabel.alpha = isVideo ? 1.0 : 0.45;
+    self.bitrateValueLabel.alpha = isVideo ? 1.0 : 0.45;
+}
+
+- (void)onBitrateChanged:(UISlider *)slider {
+    NSInteger mbps = (NSInteger)llroundf(slider.value);
+    if (mbps < 0) mbps = 0;
+    if (mbps > 50) mbps = 50;
+    self.selectedBitrateMbps = mbps;
+    self.bitrateValueLabel.text = (mbps == 0) ? @"Source (Max)" : [NSString stringWithFormat:@"%ld Mbps", (long)mbps];
+    [[NSUserDefaults standardUserDefaults] setInteger:mbps forKey:kAMLinkImportBitrateMbpsKey];
 }
 
 - (void)onTapPaste {
@@ -24273,6 +24576,7 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
         self.urlField.enabled = !busy;
         self.modeControl.enabled = !busy;
         self.qualityControl.enabled = !busy && (self.modeControl.selectedSegmentIndex == 0);
+        self.bitrateSlider.enabled = !busy && (self.modeControl.selectedSegmentIndex == 0);
         self.pasteButton.enabled = !busy;
         self.progressView.hidden = !busy;
         if (busy) [self.progressView setProgress:progress animated:YES];
@@ -24301,21 +24605,18 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
 
     BOOL audioOnly = (self.modeControl.selectedSegmentIndex == 1);
     NSInteger qualityMode = self.qualityControl.selectedSegmentIndex;
+    NSInteger targetBitrateMbps = audioOnly ? 0 : self.selectedBitrateMbps;
     __weak AMLinkMediaImportVC *weakSelf = self;
 
     void (^statusCb)(NSString *, float) = ^(NSString *st, float p) {
         [weakSelf setBusyState:YES status:st progress:p isError:NO];
     };
 
-    void (^doneCb)(NSURL * _Nullable, NSString * _Nullable, NSError * _Nullable) = ^(NSURL * _Nullable localURL, NSString * _Nullable title, NSError * _Nullable err) {
+    void (^insertFinalURL)(NSURL *, NSString *) = ^(NSURL *finalURL, NSString *finalTitle) {
         dispatch_async(dispatch_get_main_queue(), ^{
             AMLinkMediaImportVC *strongSelf = weakSelf;
             if (!strongSelf) return;
-            if (err || !localURL) {
-                [strongSelf setBusyState:NO status:(err.localizedDescription ?: @"Download failed.") progress:0.0f isError:YES];
-                return;
-            }
-            [strongSelf setBusyState:YES status:@"Adding layer to timeline..." progress:0.95f isError:NO];
+            [strongSelf setBusyState:YES status:@"Adding layer to timeline..." progress:0.96f isError:NO];
             intptr_t slide = AMMainBinarySlide();
             void *holder = AMCopyActiveHolderOnMain(slide);
             if (!holder) {
@@ -24323,8 +24624,8 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
                 return;
             }
             BOOL ok = audioOnly
-                ? AMInsertLocalAudioLayer(holder, localURL, title)
-                : AMInsertLocalVideoLayer(holder, localURL, title);
+                ? AMInsertLocalAudioLayer(holder, finalURL, finalTitle)
+                : AMInsertLocalVideoLayer(holder, finalURL, finalTitle);
             AMSwiftRelease(holder, slide);
             if (!ok) {
                 [strongSelf setBusyState:NO status:@"Failed to insert media layer." progress:0.0f isError:YES];
@@ -24342,6 +24643,36 @@ static void AMResolveAndDownloadTikTok(NSString *urlString,
                 }
             }];
         });
+    };
+
+    void (^doneCb)(NSURL * _Nullable, NSString * _Nullable, NSError * _Nullable) = ^(NSURL * _Nullable localURL, NSString * _Nullable title, NSError * _Nullable err) {
+        if (err || !localURL) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AMLinkMediaImportVC *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf setBusyState:NO status:(err.localizedDescription ?: @"Download failed.") progress:0.0f isError:YES];
+            });
+            return;
+        }
+        if (!audioOnly && targetBitrateMbps > 0) {
+            NSString *encLabel = [NSString stringWithFormat:@"Encoding at %ld Mbps...", (long)targetBitrateMbps];
+            [weakSelf setBusyState:YES status:encLabel progress:0.78f isError:NO];
+            NSURL *encURL = [AMRockMotionMediaDirectoryURL() URLByAppendingPathComponent:
+                             [NSString stringWithFormat:@"am_br_%@.mp4", [NSUUID UUID].UUIDString]];
+            AMTranscodeVideoToBitrate(localURL, encURL, targetBitrateMbps, ^(float p) {
+                [weakSelf setBusyState:YES status:encLabel progress:(0.78f + p * 0.16f) isError:NO];
+            }, ^(NSURL * _Nullable outURL, NSError * _Nullable encErr) {
+                if (outURL && !encErr) {
+                    [[NSFileManager defaultManager] removeItemAtURL:localURL error:nil];
+                    insertFinalURL(outURL, title);
+                } else {
+                    [[NSFileManager defaultManager] removeItemAtURL:encURL error:nil];
+                    insertFinalURL(localURL, title);
+                }
+            });
+            return;
+        }
+        insertFinalURL(localURL, title);
     };
 
     if (ytID) {
@@ -28123,7 +28454,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.05-3";
+                static NSString *const kAMModBuildVersion = @"2026.12.05-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
