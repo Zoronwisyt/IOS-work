@@ -21350,7 +21350,451 @@ static inline float AMReadMLArrayFloat(const MLMultiArray *arr, NSInteger idx) {
     return [[arr objectAtIndexedSubscript:idx] floatValue];
 }
 
-// --- Engine 1: Real-ESRGAN x4plus_anime_6B Seamless Tiled CoreML Upscaler ---
+// --- Engine 1: iOS-Optimized Real-ESRGAN x4plus_anime_6B CoreML Upscaler (Image & Cut Video) ---
+
+static BOOL AMVImageScale4Ch(const uint8_t *src, int srcW, int srcH, size_t srcRowBytes,
+                             uint8_t *dst, int dstW, int dstH, size_t dstRowBytes) {
+    if (!src || !dst || srcW < 1 || srcH < 1 || dstW < 1 || dstH < 1) return NO;
+    vImage_Buffer vSrc = { (void *)src, (vImagePixelCount)srcH, (vImagePixelCount)srcW, srcRowBytes };
+    vImage_Buffer vDst = { (void *)dst, (vImagePixelCount)dstH, (vImagePixelCount)dstW, dstRowBytes };
+    vImage_Error err = vImageScale_ARGB8888(&vSrc, &vDst, NULL, kvImageHighQualityResampling);
+    return (err == kvImageNoError);
+}
+
+struct AMRealESRGANWorkspace {
+    static constexpr int kTileIn   = 256;
+    static constexpr int kNetScale = 4;
+    static constexpr int kTileOut  = kTileIn * kNetScale; // 1024
+
+    MLModel * __strong model = nil;
+    NSString * __strong inName = nil;
+    NSString * __strong outName = nil;
+    MLMultiArray * __strong inArr = nil;
+    MLDictionaryFeatureProvider * __strong inProv = nil;
+    MLPredictionOptions * __strong predOpts = nil;
+
+    float *inPtr = NULL;
+    NSInteger sC = 0, sY = 0, sX = 0;
+
+    int workW = 0, workH = 0;
+    int outW = 0, outH = 0;
+    int overlapIn = 24;
+    int overlapOut = 96;
+    std::vector<int> xs;
+    std::vector<int> ys;
+    std::vector<float> ramp;
+    std::vector<float> accumRGB;
+    std::vector<float> accumW;
+    std::vector<uint8_t> out4xBuf;
+    std::vector<uint8_t> workBuf;
+    std::vector<uint8_t> prevWorkBuf;
+    std::vector<uint8_t> lastFinalBGRA;
+    BOOL hasPrevFrame = NO;
+
+    BOOL prepare(MLModel *m, int w, int h, int overlapInPx, NSError **outErr) {
+        if (!m || w < 2 || h < 2) return NO;
+        model = m;
+        inName = m.modelDescription.inputDescriptionsByName.allKeys.firstObject ?: @"input";
+        outName = m.modelDescription.outputDescriptionsByName.allKeys.firstObject ?: @"output";
+
+        NSError *err = nil;
+        inArr = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(kTileIn), @(kTileIn)]
+                                           dataType:MLMultiArrayDataTypeFloat32
+                                              error:&err];
+        if (!inArr) {
+            if (outErr) *outErr = err;
+            return NO;
+        }
+        inProv = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{inName: inArr} error:&err];
+        if (!inProv) {
+            if (outErr) *outErr = err;
+            return NO;
+        }
+        predOpts = [[MLPredictionOptions alloc] init];
+        predOpts.usesCPUOnly = NO;
+
+        inPtr = (float *)inArr.dataPointer;
+        sC = inArr.strides[1].integerValue;
+        sY = inArr.strides[2].integerValue;
+        sX = inArr.strides[3].integerValue;
+
+        workW = w;
+        workH = h;
+        outW = w * kNetScale;
+        outH = h * kNetScale;
+        overlapIn = overlapInPx;
+        overlapOut = overlapInPx * kNetScale;
+        int stepIn = kTileIn - overlapIn * 2;
+
+        auto buildStarts = [](int dim, int tile, int step) -> std::vector<int> {
+            std::vector<int> starts;
+            if (dim <= tile) {
+                starts.push_back(0);
+                return starts;
+            }
+            for (int pos = 0; pos < dim; pos += step) {
+                int s = pos;
+                if (s + tile > dim) s = MAX(0, dim - tile);
+                if (starts.empty() || starts.back() != s) starts.push_back(s);
+                if (s + tile >= dim) break;
+            }
+            return starts;
+        };
+        xs = buildStarts(workW, kTileIn, stepIn);
+        ys = buildStarts(workH, kTileIn, stepIn);
+
+        ramp.assign((size_t)kTileOut, 1.0f);
+        for (int i = 0; i < overlapOut; ++i) {
+            float t = ((float)i + 0.5f) / (float)overlapOut;
+            float wgt = 0.5f - 0.5f * cosf(t * (float)M_PI);
+            ramp[i] = fmaxf(0.001f, wgt);
+            ramp[kTileOut - 1 - i] = fmaxf(0.001f, wgt);
+        }
+
+        size_t outPx = (size_t)outW * (size_t)outH;
+        if (xs.size() * ys.size() > 1) {
+            accumRGB.resize(outPx * 3);
+            accumW.resize(outPx);
+        } else {
+            accumRGB.clear();
+            accumW.clear();
+        }
+        out4xBuf.resize(outPx * 4);
+        hasPrevFrame = NO;
+        return YES;
+    }
+
+    BOOL isDuplicateWorkFrame(const uint8_t *curWork, size_t rowBytes, BOOL isBGRA) const {
+        if (!hasPrevFrame || prevWorkBuf.size() != (size_t)workW * (size_t)workH * 4) return NO;
+        const int stride = 4;
+        uint64_t sumDiff = 0;
+        uint32_t maxDiff = 0;
+        uint64_t samples = 0;
+        const int c0 = isBGRA ? 0 : 0;
+        const int c1 = 1;
+        const int c2 = 2;
+        for (int y = 0; y < workH; y += stride) {
+            const uint8_t *rCur = curWork + (size_t)y * rowBytes;
+            const uint8_t *rPrv = prevWorkBuf.data() + (size_t)y * (size_t)workW * 4;
+            for (int x = 0; x < workW; x += stride) {
+                const uint8_t *p0 = rCur + (size_t)x * 4;
+                const uint8_t *p1 = rPrv + (size_t)x * 4;
+                uint32_t d0 = (uint32_t)abs((int)p0[c0] - (int)p1[c0]);
+                uint32_t d1 = (uint32_t)abs((int)p0[c1] - (int)p1[c1]);
+                uint32_t d2 = (uint32_t)abs((int)p0[c2] - (int)p1[c2]);
+                uint32_t dm = MAX(d0, MAX(d1, d2));
+                if (dm > maxDiff) maxDiff = dm;
+                if (maxDiff > 4) return NO;
+                sumDiff += (uint64_t)(d0 + d1 + d2);
+                samples += 3;
+            }
+        }
+        if (samples == 0) return NO;
+        return ((double)sumDiff / (double)samples) < 0.35;
+    }
+
+    void saveWorkSnapshot(const uint8_t *curWork, size_t rowBytes) {
+        prevWorkBuf.resize((size_t)workW * (size_t)workH * 4);
+        if (rowBytes == (size_t)workW * 4) {
+            memcpy(prevWorkBuf.data(), curWork, prevWorkBuf.size());
+        } else {
+            for (int y = 0; y < workH; ++y) {
+                memcpy(prevWorkBuf.data() + (size_t)y * (size_t)workW * 4,
+                       curWork + (size_t)y * rowBytes,
+                       (size_t)workW * 4);
+            }
+        }
+        hasPrevFrame = YES;
+    }
+
+    // Runs Real-ESRGAN over workW x workH 4-channel input (RGBA or BGRA) -> fills out4xBuf (same channel order)
+    BOOL runFrame(const uint8_t *workPixels,
+                  size_t workRowBytes,
+                  BOOL isBGRA,
+                  BOOL preserveAlpha,
+                  volatile int32_t *cancelFlag,
+                  void (^ _Nullable tileProgress)(int tileIdx, int totalTiles),
+                  NSError **outErr) {
+        const int totalTiles = (int)(xs.size() * ys.size());
+        const BOOL singleTile = (totalTiles == 1);
+        if (!singleTile) {
+            memset(accumRGB.data(), 0, accumRGB.size() * sizeof(float));
+            memset(accumW.data(), 0, accumW.size() * sizeof(float));
+        }
+
+        const float inv255 = 1.0f / 255.0f;
+        const int rOff = isBGRA ? 2 : 0;
+        const int gOff = 1;
+        const int bOff = isBGRA ? 0 : 2;
+
+        int tileIdx = 0;
+        for (size_t yi = 0; yi < ys.size(); ++yi) {
+            for (size_t xi = 0; xi < xs.size(); ++xi) {
+                if (cancelFlag && __atomic_load_n(cancelFlag, __ATOMIC_RELAXED)) {
+                    if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:-999 userInfo:@{NSLocalizedDescriptionKey: @"Cancelled."}];
+                    return NO;
+                }
+                tileIdx++;
+                if (tileProgress) tileProgress(tileIdx, totalTiles);
+
+                const int x0 = xs[xi];
+                const int y0 = ys[yi];
+                const BOOL isLeftEdge  = (xi == 0);
+                const BOOL isRightEdge = (xi + 1 == xs.size());
+                const BOOL isTopEdge   = (yi == 0);
+                const BOOL isBotEdge   = (yi + 1 == ys.size());
+
+                // 1. Pack 256x256 RGB tile into reusable CHW Float32 MLMultiArray
+                const int maxValidX = MIN(kTileIn, workW - x0);
+                for (int ty = 0; ty < kTileIn; ++ty) {
+                    int sy = y0 + ty;
+                    if (sy >= workH) sy = workH - 1;
+                    const uint8_t *rowPtr = workPixels + (size_t)sy * workRowBytes;
+                    if (sX == 1) {
+                        float *dstR = inPtr + 0 * sC + ty * sY;
+                        float *dstG = inPtr + 1 * sC + ty * sY;
+                        float *dstB = inPtr + 2 * sC + ty * sY;
+                        const uint8_t *px = rowPtr + (size_t)x0 * 4;
+                        for (int tx = 0; tx < maxValidX; ++tx, px += 4) {
+                            dstR[tx] = (float)px[rOff] * inv255;
+                            dstG[tx] = (float)px[gOff] * inv255;
+                            dstB[tx] = (float)px[bOff] * inv255;
+                        }
+                        if (maxValidX < kTileIn) {
+                            const uint8_t *edgePx = rowPtr + (size_t)(workW - 1) * 4;
+                            float er = (float)edgePx[rOff] * inv255;
+                            float eg = (float)edgePx[gOff] * inv255;
+                            float eb = (float)edgePx[bOff] * inv255;
+                            for (int tx = maxValidX; tx < kTileIn; ++tx) {
+                                dstR[tx] = er; dstG[tx] = eg; dstB[tx] = eb;
+                            }
+                        }
+                    } else {
+                        NSInteger rowBase0 = 0 * sC + ty * sY;
+                        NSInteger rowBase1 = 1 * sC + ty * sY;
+                        NSInteger rowBase2 = 2 * sC + ty * sY;
+                        for (int tx = 0; tx < kTileIn; ++tx) {
+                            int sx = MIN(workW - 1, x0 + tx);
+                            const uint8_t *px = rowPtr + (size_t)sx * 4;
+                            inPtr[rowBase0 + tx * sX] = (float)px[rOff] * inv255;
+                            inPtr[rowBase1 + tx * sX] = (float)px[gOff] * inv255;
+                            inPtr[rowBase2 + tx * sX] = (float)px[bOff] * inv255;
+                        }
+                    }
+                }
+
+                // 2. Run CoreML inference inside tight autoreleasepool (prevents IOSurface buildup on iOS)
+                @autoreleasepool {
+                    NSError *err = nil;
+                    id<MLFeatureProvider> outProv = [model predictionFromFeatures:inProv options:predOpts error:&err];
+                    MLMultiArray *outArr = outProv ? [outProv featureValueForName:outName].multiArrayValue : nil;
+                    if (!outArr) {
+                        if (outErr) *outErr = err ?: [NSError errorWithDomain:@"AMUpscale" code:2 userInfo:@{NSLocalizedDescriptionKey: @"CoreML prediction failed."}];
+                        return NO;
+                    }
+
+                    const NSInteger oSC = outArr.strides[1].integerValue;
+                    const NSInteger oSY = outArr.strides[2].integerValue;
+                    const NSInteger oSX = outArr.strides[3].integerValue;
+                    const int ox0 = x0 * kNetScale;
+                    const int oy0 = y0 * kNetScale;
+                    const int validW = MIN(kTileOut, outW - ox0);
+                    const int validH = MIN(kTileOut, outH - oy0);
+
+                    const BOOL isF32Contig = (outArr.dataType == MLMultiArrayDataTypeFloat32 && oSX == 1);
+                    const BOOL isF16Contig = ((NSInteger)outArr.dataType == (0x10000 | 16) && oSX == 1);
+                    const float *outF32 = isF32Contig ? (const float *)outArr.dataPointer : NULL;
+                    const __fp16 *outF16 = isF16Contig ? (const __fp16 *)outArr.dataPointer : NULL;
+
+                    if (singleTile) {
+                        // Direct write to out4xBuf with zero accumulation buffer overhead
+                        for (int ty = 0; ty < validH; ++ty) {
+                            uint8_t *dstPx = out4xBuf.data() + ((size_t)(oy0 + ty) * (size_t)outW + (size_t)ox0) * 4;
+                            if (isF32Contig) {
+                                const float *rP = outF32 + 0 * oSC + ty * oSY;
+                                const float *gP = outF32 + 1 * oSC + ty * oSY;
+                                const float *bP = outF32 + 2 * oSC + ty * oSY;
+                                for (int tx = 0; tx < validW; ++tx, dstPx += 4) {
+                                    float r = rP[tx]; r = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                                    float g = gP[tx]; g = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                                    float b = bP[tx]; b = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                                    dstPx[rOff] = (uint8_t)(r * 255.0f + 0.5f);
+                                    dstPx[gOff] = (uint8_t)(g * 255.0f + 0.5f);
+                                    dstPx[bOff] = (uint8_t)(b * 255.0f + 0.5f);
+                                    dstPx[3] = 255;
+                                }
+                            } else if (isF16Contig) {
+                                const __fp16 *rP = outF16 + 0 * oSC + ty * oSY;
+                                const __fp16 *gP = outF16 + 1 * oSC + ty * oSY;
+                                const __fp16 *bP = outF16 + 2 * oSC + ty * oSY;
+                                for (int tx = 0; tx < validW; ++tx, dstPx += 4) {
+                                    float r = (float)rP[tx]; r = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                                    float g = (float)gP[tx]; g = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                                    float b = (float)bP[tx]; b = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                                    dstPx[rOff] = (uint8_t)(r * 255.0f + 0.5f);
+                                    dstPx[gOff] = (uint8_t)(g * 255.0f + 0.5f);
+                                    dstPx[bOff] = (uint8_t)(b * 255.0f + 0.5f);
+                                    dstPx[3] = 255;
+                                }
+                            } else {
+                                NSInteger oBase0 = 0 * oSC + ty * oSY;
+                                NSInteger oBase1 = 1 * oSC + ty * oSY;
+                                NSInteger oBase2 = 2 * oSC + ty * oSY;
+                                for (int tx = 0; tx < validW; ++tx, dstPx += 4) {
+                                    float r = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase0 + tx * oSX)));
+                                    float g = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase1 + tx * oSX)));
+                                    float b = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase2 + tx * oSX)));
+                                    dstPx[rOff] = (uint8_t)(r * 255.0f + 0.5f);
+                                    dstPx[gOff] = (uint8_t)(g * 255.0f + 0.5f);
+                                    dstPx[bOff] = (uint8_t)(b * 255.0f + 0.5f);
+                                    dstPx[3] = 255;
+                                }
+                            }
+                        }
+                    } else {
+                        // Multi-tile cosine-feathered accumulation with branch-free interior fast-path
+                        const int leftEnd   = isLeftEdge  ? 0 : MIN(validW, overlapOut);
+                        const int rightBeg  = isRightEdge ? validW : MAX(leftEnd, MIN(validW, kTileOut - overlapOut));
+
+                        for (int ty = 0; ty < validH; ++ty) {
+                            float wy = 1.0f;
+                            if (!isTopEdge && ty < overlapOut) wy = ramp[ty];
+                            else if (!isBotEdge && ty >= kTileOut - overlapOut) wy = ramp[ty];
+
+                            int dy = oy0 + ty;
+                            float *dstRow = accumRGB.data() + ((size_t)dy * (size_t)outW + (size_t)ox0) * 3;
+                            float *wRow = accumW.data() + (size_t)dy * (size_t)outW + (size_t)ox0;
+
+                            if (isF32Contig) {
+                                const float *rP = outF32 + 0 * oSC + ty * oSY;
+                                const float *gP = outF32 + 1 * oSC + ty * oSY;
+                                const float *bP = outF32 + 2 * oSC + ty * oSY;
+                                for (int tx = 0; tx < leftEnd; ++tx) {
+                                    float wgt = ramp[tx] * wy;
+                                    float r = rP[tx]; r = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                                    float g = gP[tx]; g = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                                    float b = bP[tx]; b = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                                    dstRow[tx * 3 + 0] += r * wgt;
+                                    dstRow[tx * 3 + 1] += g * wgt;
+                                    dstRow[tx * 3 + 2] += b * wgt;
+                                    wRow[tx] += wgt;
+                                }
+                                if (wy == 1.0f) {
+                                    for (int tx = leftEnd; tx < rightBeg; ++tx) {
+                                        float r = rP[tx]; r = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                                        float g = gP[tx]; g = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                                        float b = bP[tx]; b = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                                        dstRow[tx * 3 + 0] += r;
+                                        dstRow[tx * 3 + 1] += g;
+                                        dstRow[tx * 3 + 2] += b;
+                                        wRow[tx] += 1.0f;
+                                    }
+                                } else {
+                                    for (int tx = leftEnd; tx < rightBeg; ++tx) {
+                                        float r = rP[tx]; r = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                                        float g = gP[tx]; g = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                                        float b = bP[tx]; b = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                                        dstRow[tx * 3 + 0] += r * wy;
+                                        dstRow[tx * 3 + 1] += g * wy;
+                                        dstRow[tx * 3 + 2] += b * wy;
+                                        wRow[tx] += wy;
+                                    }
+                                }
+                                for (int tx = rightBeg; tx < validW; ++tx) {
+                                    float wgt = ramp[tx] * wy;
+                                    float r = rP[tx]; r = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                                    float g = gP[tx]; g = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                                    float b = bP[tx]; b = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                                    dstRow[tx * 3 + 0] += r * wgt;
+                                    dstRow[tx * 3 + 1] += g * wgt;
+                                    dstRow[tx * 3 + 2] += b * wgt;
+                                    wRow[tx] += wgt;
+                                }
+                            } else if (isF16Contig) {
+                                const __fp16 *rP = outF16 + 0 * oSC + ty * oSY;
+                                const __fp16 *gP = outF16 + 1 * oSC + ty * oSY;
+                                const __fp16 *bP = outF16 + 2 * oSC + ty * oSY;
+                                for (int tx = 0; tx < validW; ++tx) {
+                                    float wx = 1.0f;
+                                    if (tx < leftEnd || tx >= rightBeg) wx = ramp[tx];
+                                    float wgt = wx * wy;
+                                    float r = (float)rP[tx]; r = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                                    float g = (float)gP[tx]; g = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                                    float b = (float)bP[tx]; b = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                                    dstRow[tx * 3 + 0] += r * wgt;
+                                    dstRow[tx * 3 + 1] += g * wgt;
+                                    dstRow[tx * 3 + 2] += b * wgt;
+                                    wRow[tx] += wgt;
+                                }
+                            } else {
+                                NSInteger oBase0 = 0 * oSC + ty * oSY;
+                                NSInteger oBase1 = 1 * oSC + ty * oSY;
+                                NSInteger oBase2 = 2 * oSC + ty * oSY;
+                                for (int tx = 0; tx < validW; ++tx) {
+                                    float wx = 1.0f;
+                                    if (tx < leftEnd || tx >= rightBeg) wx = ramp[tx];
+                                    float wgt = wx * wy;
+                                    float r = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase0 + tx * oSX)));
+                                    float g = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase1 + tx * oSX)));
+                                    float b = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase2 + tx * oSX)));
+                                    dstRow[tx * 3 + 0] += r * wgt;
+                                    dstRow[tx * 3 + 1] += g * wgt;
+                                    dstRow[tx * 3 + 2] += b * wgt;
+                                    wRow[tx] += wgt;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Normalize accumulated tiles into out4xBuf
+        if (!singleTile) {
+            const size_t totalPx = (size_t)outW * (size_t)outH;
+            const float *acc = accumRGB.data();
+            const float *wgt = accumW.data();
+            uint8_t *dst = out4xBuf.data();
+            for (size_t i = 0; i < totalPx; ++i) {
+                float wv = wgt[i];
+                float scale = (wv > 1e-6f) ? (255.0f / wv) : 255.0f;
+                float rv = acc[i * 3 + 0] * scale + 0.5f;
+                float gv = acc[i * 3 + 1] * scale + 0.5f;
+                float bv = acc[i * 3 + 2] * scale + 0.5f;
+                dst[i * 4 + rOff] = (uint8_t)(rv < 0.0f ? 0.0f : (rv > 255.0f ? 255.0f : rv));
+                dst[i * 4 + gOff] = (uint8_t)(gv < 0.0f ? 0.0f : (gv > 255.0f ? 255.0f : gv));
+                dst[i * 4 + bOff] = (uint8_t)(bv < 0.0f ? 0.0f : (bv > 255.0f ? 255.0f : bv));
+                dst[i * 4 + 3] = 255;
+            }
+        }
+
+        // 4. Optional bilinear alpha preservation for transparent PNG images
+        if (preserveAlpha) {
+            for (int y = 0; y < outH; ++y) {
+                float syF = ((float)y + 0.5f) * ((float)workH / (float)outH) - 0.5f;
+                int sy0 = MAX(0, MIN(workH - 1, (int)floorf(syF)));
+                int sy1 = MIN(workH - 1, sy0 + 1);
+                float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+                const uint8_t *r0 = workPixels + (size_t)sy0 * workRowBytes;
+                const uint8_t *r1 = workPixels + (size_t)sy1 * workRowBytes;
+                uint8_t *dstRow = out4xBuf.data() + (size_t)y * (size_t)outW * 4;
+                for (int x = 0; x < outW; ++x) {
+                    float sxF = ((float)x + 0.5f) * ((float)workW / (float)outW) - 0.5f;
+                    int sx0 = MAX(0, MIN(workW - 1, (int)floorf(sxF)));
+                    int sx1 = MIN(workW - 1, sx0 + 1);
+                    float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
+                    float a00 = (float)r0[(size_t)sx0 * 4 + 3];
+                    float a10 = (float)r0[(size_t)sx1 * 4 + 3];
+                    float a01 = (float)r1[(size_t)sx0 * 4 + 3];
+                    float a11 = (float)r1[(size_t)sx1 * 4 + 3];
+                    float aVal = (a00 * (1.0f - fx) + a10 * fx) * (1.0f - fy) + (a01 * (1.0f - fx) + a11 * fx) * fy;
+                    dstRow[(size_t)x * 4 + 3] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, aVal)));
+                }
+            }
+        }
+        return YES;
+    }
+};
 
 static UIImage * _Nullable AMRunAnimeUpscalerWithModel(UIImage *sourceImage,
                                                        MLModel *model,
@@ -21366,7 +21810,6 @@ static UIImage * _Nullable AMRunAnimeUpscalerWithModel(UIImage *sourceImage,
         return nil;
     }
 
-    // Protect iOS Metal texture & RAM limits (cap 4x intermediate at 4096px max edge)
     const int maxFinalDim = 4096;
     int desiredFinalW = srcW * targetScale;
     int desiredFinalH = srcH * targetScale;
@@ -21376,207 +21819,522 @@ static UIImage * _Nullable AMRunAnimeUpscalerWithModel(UIImage *sourceImage,
         desiredFinalH = MAX(2, (int)llround((double)desiredFinalH * sc));
     }
 
-    // If source is already huge (> 1024 on longest side for 4x), pre-cap working input so tile count stays reasonable
     int workW = srcW, workH = srcH;
+    const uint8_t *workPtr = srcRGBA.data();
     std::vector<uint8_t> workRGBA;
     const int maxWorkInDim = (targetScale == 4) ? 1024 : 1536;
     if (MAX(srcW, srcH) > maxWorkInDim) {
         double sc = (double)maxWorkInDim / (double)MAX(srcW, srcH);
         workW = MAX(16, (int)llround((double)srcW * sc));
         workH = MAX(16, (int)llround((double)srcH * sc));
-        UIImage *scaled = AMResizeUIImageHighQuality(sourceImage, workW, workH);
-        if (!scaled || !AMExtractStraightRGBA(scaled, &workW, &workH, workRGBA, &hasAlpha)) {
-            workW = srcW; workH = srcH; workRGBA = srcRGBA;
-        }
-    } else {
-        workRGBA = srcRGBA;
-    }
-
-    const int tileIn = 256;
-    const int netScale = 4;
-    const int tileOut = tileIn * netScale; // 1024
-    const int overlapIn = 24;
-    const int stepIn = tileIn - overlapIn * 2; // 208
-    const int outW = workW * netScale;
-    const int outH = workH * netScale;
-
-    // Build tile start coordinates covering [0, workW) x [0, workH)
-    auto buildStarts = [](int dim, int tile, int step) -> std::vector<int> {
-        std::vector<int> starts;
-        if (dim <= tile) {
-            starts.push_back(0);
-            return starts;
-        }
-        for (int pos = 0; pos < dim; pos += step) {
-            int s = pos;
-            if (s + tile > dim) s = MAX(0, dim - tile);
-            if (starts.empty() || starts.back() != s) starts.push_back(s);
-            if (s + tile >= dim) break;
-        }
-        return starts;
-    };
-
-    std::vector<int> xs = buildStarts(workW, tileIn, stepIn);
-    std::vector<int> ys = buildStarts(workH, tileIn, stepIn);
-    int totalTiles = (int)(xs.size() * ys.size());
-
-    // Precompute smooth 1D feather ramp across overlap region (in output coords)
-    const int overlapOut = overlapIn * netScale; // 96
-    std::vector<float> ramp(tileOut, 1.0f);
-    for (int i = 0; i < overlapOut; ++i) {
-        float t = ((float)i + 0.5f) / (float)overlapOut;
-        float wgt = 0.5f - 0.5f * cosf(t * (float)M_PI);
-        ramp[i] = fmaxf(0.001f, wgt);
-        ramp[tileOut - 1 - i] = fmaxf(0.001f, wgt);
-    }
-
-    std::vector<float> accumRGB((size_t)outW * (size_t)outH * 3, 0.0f);
-    std::vector<float> accumW((size_t)outW * (size_t)outH, 0.0f);
-
-    NSString *inName = model.modelDescription.inputDescriptionsByName.allKeys.firstObject ?: @"input";
-    NSString *outName = model.modelDescription.outputDescriptionsByName.allKeys.firstObject ?: @"output";
-
-    int tileIdx = 0;
-    for (size_t yi = 0; yi < ys.size(); ++yi) {
-        for (size_t xi = 0; xi < xs.size(); ++xi) {
-            if (cancelFlag && __atomic_load_n(cancelFlag, __ATOMIC_RELAXED)) {
-                if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:-999 userInfo:@{NSLocalizedDescriptionKey: @"Cancelled."}];
-                return nil;
-            }
-            tileIdx++;
-            if (progress) {
-                float f = (float)(tileIdx - 1) / (float)MAX(1, totalTiles);
-                NSString *st = [NSString stringWithFormat:@"Upscaling tile %d / %d...", tileIdx, totalTiles];
-                dispatch_async(dispatch_get_main_queue(), ^{ progress(f, st); });
-            }
-
-            int x0 = xs[xi];
-            int y0 = ys[yi];
-            BOOL isLeftEdge = (xi == 0);
-            BOOL isRightEdge = (xi + 1 == xs.size());
-            BOOL isTopEdge = (yi == 0);
-            BOOL isBotEdge = (yi + 1 == ys.size());
-
-            @autoreleasepool {
-                NSError *err = nil;
-                MLMultiArray *inArr = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(tileIn), @(tileIn)]
-                                                                 dataType:MLMultiArrayDataTypeFloat32
-                                                                    error:&err];
-                if (!inArr) {
-                    if (outErr) *outErr = err;
-                    return nil;
-                }
-                float *inPtr = (float *)inArr.dataPointer;
-                NSInteger sC = inArr.strides[1].integerValue;
-                NSInteger sY = inArr.strides[2].integerValue;
-                NSInteger sX = inArr.strides[3].integerValue;
-
-                for (int ty = 0; ty < tileIn; ++ty) {
-                    int sy = MIN(workH - 1, MAX(0, y0 + ty));
-                    const uint8_t *rowPtr = workRGBA.data() + (size_t)sy * (size_t)workW * 4;
-                    NSInteger rowBase0 = 0 * sC + ty * sY;
-                    NSInteger rowBase1 = 1 * sC + ty * sY;
-                    NSInteger rowBase2 = 2 * sC + ty * sY;
-                    for (int tx = 0; tx < tileIn; ++tx) {
-                        int sx = MIN(workW - 1, MAX(0, x0 + tx));
-                        const uint8_t *px = rowPtr + (size_t)sx * 4;
-                        inPtr[rowBase0 + tx * sX] = (float)px[0] * (1.0f / 255.0f);
-                        inPtr[rowBase1 + tx * sX] = (float)px[1] * (1.0f / 255.0f);
-                        inPtr[rowBase2 + tx * sX] = (float)px[2] * (1.0f / 255.0f);
-                    }
-                }
-
-                MLDictionaryFeatureProvider *prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{inName: inArr} error:&err];
-                id<MLFeatureProvider> outProv = prov ? [model predictionFromFeatures:prov error:&err] : nil;
-                MLMultiArray *outArr = outProv ? [outProv featureValueForName:outName].multiArrayValue : nil;
-                if (!outArr) {
-                    if (outErr) *outErr = err ?: [NSError errorWithDomain:@"AMUpscale" code:2 userInfo:@{NSLocalizedDescriptionKey: @"CoreML prediction failed."}];
-                    return nil;
-                }
-
-                NSInteger oSC = outArr.strides[1].integerValue;
-                NSInteger oSY = outArr.strides[2].integerValue;
-                NSInteger oSX = outArr.strides[3].integerValue;
-
-                int ox0 = x0 * netScale;
-                int oy0 = y0 * netScale;
-                int validW = MIN(tileOut, outW - ox0);
-                int validH = MIN(tileOut, outH - oy0);
-
-                for (int ty = 0; ty < validH; ++ty) {
-                    float wy = 1.0f;
-                    if (!isTopEdge && ty < overlapOut) wy = ramp[ty];
-                    else if (!isBotEdge && ty >= tileOut - overlapOut) wy = ramp[ty];
-
-                    int dy = oy0 + ty;
-                    float *dstRow = accumRGB.data() + ((size_t)dy * (size_t)outW + (size_t)ox0) * 3;
-                    float *wRow = accumW.data() + (size_t)dy * (size_t)outW + (size_t)ox0;
-
-                    NSInteger oBase0 = 0 * oSC + ty * oSY;
-                    NSInteger oBase1 = 1 * oSC + ty * oSY;
-                    NSInteger oBase2 = 2 * oSC + ty * oSY;
-
-                    for (int tx = 0; tx < validW; ++tx) {
-                        float wx = 1.0f;
-                        if (!isLeftEdge && tx < overlapOut) wx = ramp[tx];
-                        else if (!isRightEdge && tx >= tileOut - overlapOut) wx = ramp[tx];
-                        float wgt = wx * wy;
-
-                        float r = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase0 + tx * oSX)));
-                        float g = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase1 + tx * oSX)));
-                        float b = fmaxf(0.0f, fminf(1.0f, AMReadMLArrayFloat(outArr, oBase2 + tx * oSX)));
-
-                        dstRow[tx * 3 + 0] += r * wgt;
-                        dstRow[tx * 3 + 1] += g * wgt;
-                        dstRow[tx * 3 + 2] += b * wgt;
-                        wRow[tx] += wgt;
-                    }
-                }
-            }
+        workRGBA.resize((size_t)workW * (size_t)workH * 4);
+        if (AMVImageScale4Ch(srcRGBA.data(), srcW, srcH, (size_t)srcW * 4,
+                             workRGBA.data(), workW, workH, (size_t)workW * 4)) {
+            workPtr = workRGBA.data();
+        } else {
+            workW = srcW; workH = srcH; workPtr = srcRGBA.data();
         }
     }
+
+    AMRealESRGANWorkspace ws;
+    if (!ws.prepare(model, workW, workH, 24, outErr)) return nil;
+
+    BOOL ok = ws.runFrame(workPtr, (size_t)workW * 4, NO, hasAlpha, cancelFlag, ^(int tileIdx, int totalTiles) {
+        if (progress) {
+            float f = (float)(tileIdx - 1) / (float)MAX(1, totalTiles);
+            NSString *st = [NSString stringWithFormat:@"Upscaling tile %d / %d...", tileIdx, totalTiles];
+            dispatch_async(dispatch_get_main_queue(), ^{ progress(f, st); });
+        }
+    }, outErr);
+    if (!ok) return nil;
 
     if (progress) {
         dispatch_async(dispatch_get_main_queue(), ^{ progress(0.96f, @"Finalizing sharp PNG..."); });
     }
 
-    // Reconstruct RGBA at 4x (with smooth bilinear alpha upscale if source had transparency)
-    std::vector<uint8_t> outRGBA((size_t)outW * (size_t)outH * 4, 255);
-    for (int y = 0; y < outH; ++y) {
-        float syF = ((float)y + 0.5f) * ((float)workH / (float)outH) - 0.5f;
-        int sy0 = MAX(0, MIN(workH - 1, (int)floorf(syF)));
-        int sy1 = MIN(workH - 1, sy0 + 1);
-        float fy = fmaxf(0.0f, fminf(1.0f, syF - (float)sy0));
+    if (desiredFinalW != ws.outW || desiredFinalH != ws.outH) {
+        std::vector<uint8_t> finalRGBA((size_t)desiredFinalW * (size_t)desiredFinalH * 4);
+        if (AMVImageScale4Ch(ws.out4xBuf.data(), ws.outW, ws.outH, (size_t)ws.outW * 4,
+                             finalRGBA.data(), desiredFinalW, desiredFinalH, (size_t)desiredFinalW * 4)) {
+            return AMUIImageFromStraightRGBA(finalRGBA.data(), desiredFinalW, desiredFinalH);
+        }
+    }
+    return AMUIImageFromStraightRGBA(ws.out4xBuf.data(), ws.outW, ws.outH);
+}
 
-        for (int x = 0; x < outW; ++x) {
-            size_t idx = (size_t)y * (size_t)outW + (size_t)x;
-            float invW = (accumW[idx] > 1e-6f) ? (1.0f / accumW[idx]) : 1.0f;
-            outRGBA[idx * 4 + 0] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, accumRGB[idx * 3 + 0] * invW * 255.0f)));
-            outRGBA[idx * 4 + 1] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, accumRGB[idx * 3 + 1] * invW * 255.0f)));
-            outRGBA[idx * 4 + 2] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, accumRGB[idx * 3 + 2] * invW * 255.0f)));
-            if (hasAlpha) {
-                float sxF = ((float)x + 0.5f) * ((float)workW / (float)outW) - 0.5f;
-                int sx0 = MAX(0, MIN(workW - 1, (int)floorf(sxF)));
-                int sx1 = MIN(workW - 1, sx0 + 1);
-                float fx = fmaxf(0.0f, fminf(1.0f, sxF - (float)sx0));
-                float a00 = (float)workRGBA[((size_t)sy0 * (size_t)workW + (size_t)sx0) * 4 + 3];
-                float a10 = (float)workRGBA[((size_t)sy0 * (size_t)workW + (size_t)sx1) * 4 + 3];
-                float a01 = (float)workRGBA[((size_t)sy1 * (size_t)workW + (size_t)sx0) * 4 + 3];
-                float a11 = (float)workRGBA[((size_t)sy1 * (size_t)workW + (size_t)sx1) * 4 + 3];
-                float aVal = (a00 * (1.0f - fx) + a10 * fx) * (1.0f - fy) + (a01 * (1.0f - fx) + a11 * fx) * fy;
-                outRGBA[idx * 4 + 3] = (uint8_t)lrintf(fmaxf(0.0f, fminf(255.0f, aVal)));
-            } else {
-                outRGBA[idx * 4 + 3] = 255;
-            }
+struct AMVideoCutInfo {
+    BOOL valid;
+    int naturalW;
+    int naturalH;
+    int displayW;
+    int displayH;
+    double assetDurSec;
+    double srcStartSec;
+    double cutDurSec;
+    double fps;
+    int estFrames;
+    CGAffineTransform preferredTransform;
+};
+
+static AMVideoCutInfo AMComputeVideoCutInfo(const AMVisualLayerMediaInfo &layerInfo) {
+    AMVideoCutInfo ci = {};
+    ci.preferredTransform = CGAffineTransformIdentity;
+    if (!layerInfo.hasVideo || !layerInfo.videoURL.isFileURL) return ci;
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:layerInfo.videoURL
+                                            options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    AVAssetTrack *vTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!vTrack) return ci;
+
+    double assetDur = CMTimeGetSeconds(asset.duration);
+    if (!isfinite(assetDur) || assetDur <= 0.02) return ci;
+
+    CGSize nat = vTrack.naturalSize;
+    int natW = MAX(16, (int)llround(fabs(nat.width)));
+    int natH = MAX(16, (int)llround(fabs(nat.height)));
+    CGRect txRect = CGRectApplyAffineTransform(CGRectMake(0, 0, nat.width, nat.height), vTrack.preferredTransform);
+    int dispW = MAX(16, (int)llround(fabs(txRect.size.width)));
+    int dispH = MAX(16, (int)llround(fabs(txRect.size.height)));
+
+    double clipDurSec = (double)MAX((int64_t)50, layerInfo.endTimeMs - layerInfo.startTimeMs) / 1000.0;
+    double startSec = fmax(0.0, (double)layerInfo.inTimeMs / 1000.0);
+    double neededSrcSec = clipDurSec * (double)layerInfo.speedFactor;
+    if (layerInfo.outTimeMs > layerInfo.inTimeMs) {
+        double explicitWin = (double)(layerInfo.outTimeMs - layerInfo.inTimeMs) / 1000.0;
+        if (explicitWin > 0.05) neededSrcSec = fmin(neededSrcSec, explicitWin);
+    }
+    if (startSec >= assetDur - 0.02) startSec = fmax(0.0, assetDur - 0.05);
+    double cutDurSec = fmin(assetDur - startSec, fmax(0.05, neededSrcSec + 0.04));
+
+    double fps = (double)vTrack.nominalFrameRate;
+    if (!isfinite(fps) || fps < 5.0 || fps > 240.0) fps = 30.0;
+
+    ci.valid = YES;
+    ci.naturalW = natW;
+    ci.naturalH = natH;
+    ci.displayW = dispW;
+    ci.displayH = dispH;
+    ci.assetDurSec = assetDur;
+    ci.srcStartSec = startSec;
+    ci.cutDurSec = cutDurSec;
+    ci.fps = fps;
+    ci.estFrames = MAX(1, (int)llround(cutDurSec * fps));
+    ci.preferredTransform = vTrack.preferredTransform;
+    return ci;
+}
+
+static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMediaInfo &layerInfo,
+                                                         MLModel *model,
+                                                         int targetScale, // 2 or 4
+                                                         volatile int32_t *cancelFlag,
+                                                         void (^ _Nullable progress)(float frac, NSString *status),
+                                                         UIImage * __autoreleasing * _Nullable outPreviewImage,
+                                                         int64_t * _Nullable outCutDurMs,
+                                                         CGSize * _Nullable outDisplaySize,
+                                                         NSError **outErr) {
+    AMVideoCutInfo ci = AMComputeVideoCutInfo(layerInfo);
+    if (!ci.valid) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:10 userInfo:@{NSLocalizedDescriptionKey: @"Could not read video track for this layer."}];
+        return nil;
+    }
+
+    // Target output dimensions (even dimensions required by H.264 VideoToolbox hardware encoder)
+    const int maxOutDim = (targetScale == 4) ? 3840 : 2160;
+    int dstW = ci.naturalW * targetScale;
+    int dstH = ci.naturalH * targetScale;
+    if (MAX(dstW, dstH) > maxOutDim) {
+        double sc = (double)maxOutDim / (double)MAX(dstW, dstH);
+        dstW = (int)llround((double)dstW * sc);
+        dstH = (int)llround((double)dstH * sc);
+    }
+    dstW = MAX(16, (dstW + 1) & ~1);
+    dstH = MAX(16, (dstH + 1) & ~1);
+
+    // iOS-optimized working input cap before 4x Real-ESRGAN net:
+    // 2x Sharp caps input at 768px (up to 3072px internal -> crisp Lanczos to dst),
+    // 4x Ultra caps input at 960px (up to 3840px 4K UHD) to stay fast & Jetsam-safe on iOS.
+    const int maxWorkInDim = (targetScale == 4) ? 960 : 768;
+    int workW = ci.naturalW;
+    int workH = ci.naturalH;
+    if (MAX(workW, workH) > maxWorkInDim) {
+        double sc = (double)maxWorkInDim / (double)MAX(workW, workH);
+        workW = MAX(16, (int)llround((double)workW * sc));
+        workH = MAX(16, (int)llround((double)workH * sc));
+    }
+
+    // Prepare reusable CoreML workspace (16px overlap = 64px 4x cosine feather, ~25% fewer tiles for video)
+    AMRealESRGANWorkspace ws;
+    if (!ws.prepare(model, workW, workH, 16, outErr)) return nil;
+    ws.workBuf.resize((size_t)workW * (size_t)workH * 4);
+    ws.lastFinalBGRA.resize((size_t)dstW * (size_t)dstH * 4);
+
+    // Build AVMutableComposition containing ONLY the cut segment [srcStartSec, srcStartSec + cutDurSec] shifted to 0.0s
+    AVURLAsset *srcAsset = [AVURLAsset URLAssetWithURL:layerInfo.videoURL
+                                               options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    AVAssetTrack *srcVTrack = [srcAsset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    AVAssetTrack *srcATrack = [srcAsset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    if (!srcVTrack) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:11 userInfo:@{NSLocalizedDescriptionKey: @"Source video track missing."}];
+        return nil;
+    }
+
+    AVMutableComposition *comp = [AVMutableComposition composition];
+    CMTime startCM = CMTimeMakeWithSeconds(ci.srcStartSec, 600);
+    CMTime durCM   = CMTimeMakeWithSeconds(ci.cutDurSec, 600);
+    CMTimeRange cutRange = CMTimeRangeMake(startCM, durCM);
+
+    AVMutableCompositionTrack *compV = [comp addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
+    NSError *insErr = nil;
+    if (![compV insertTimeRange:cutRange ofTrack:srcVTrack atTime:kCMTimeZero error:&insErr]) {
+        if (outErr) *outErr = insErr ?: [NSError errorWithDomain:@"AMUpscale" code:12 userInfo:@{NSLocalizedDescriptionKey: @"Failed to trim video cut segment."}];
+        return nil;
+    }
+    compV.preferredTransform = srcVTrack.preferredTransform;
+
+    AVMutableCompositionTrack *compA = nil;
+    if (srcATrack) {
+        compA = [comp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+        NSError *aInsErr = nil;
+        if (![compA insertTimeRange:cutRange ofTrack:srcATrack atTime:kCMTimeZero error:&aInsErr]) {
+            [comp removeTrack:compA];
+            compA = nil;
         }
     }
 
-    UIImage *full4x = AMUIImageFromStraightRGBA(outRGBA.data(), outW, outH);
-    if (!full4x) return nil;
-    if (desiredFinalW != outW || desiredFinalH != outH) {
-        return AMResizeUIImageHighQuality(full4x, desiredFinalW, desiredFinalH) ?: full4x;
+    NSError *readerErr = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:comp error:&readerErr];
+    if (!reader || readerErr) {
+        if (outErr) *outErr = readerErr ?: [NSError errorWithDomain:@"AMUpscale" code:13 userInfo:@{NSLocalizedDescriptionKey: @"Failed to create AVAssetReader."}];
+        return nil;
     }
-    return full4x;
+
+    AVAssetReaderTrackOutput *vOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:compV outputSettings:@{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+    }];
+    vOut.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:vOut]) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:14 userInfo:@{NSLocalizedDescriptionKey: @"Could not attach video reader output."}];
+        return nil;
+    }
+    [reader addOutput:vOut];
+
+    NSURL *mediaDir = AMRockMotionMediaDirectoryURL();
+    if (!mediaDir) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:15 userInfo:@{NSLocalizedDescriptionKey: @"Could not access media directory."}];
+        return nil;
+    }
+    NSString *outName = [NSString stringWithFormat:@"AM_UpscaleVid_%lld_%04u.mp4",
+                         (long long)([[NSDate date] timeIntervalSince1970] * 1000.0),
+                         arc4random_uniform(10000)];
+    NSURL *outputURL = [mediaDir URLByAppendingPathComponent:outName];
+    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+
+    NSError *writerErr = nil;
+    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:outputURL fileType:AVFileTypeMPEG4 error:&writerErr];
+    if (!writer || writerErr) {
+        if (outErr) *outErr = writerErr ?: [NSError errorWithDomain:@"AMUpscale" code:16 userInfo:@{NSLocalizedDescriptionKey: @"Failed to create AVAssetWriter."}];
+        return nil;
+    }
+    writer.shouldOptimizeForNetworkUse = NO;
+
+    int64_t targetBps = (int64_t)llround((double)dstW * (double)dstH * ci.fps * 0.28);
+    if (targetBps < 8000000) targetBps = 8000000;
+    if (targetBps > 50000000) targetBps = 50000000;
+
+    NSDictionary *vWriterSettings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(dstW),
+        AVVideoHeightKey: @(dstH),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(targetBps),
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+            AVVideoAllowFrameReorderingKey: @NO,
+        },
+    };
+    AVAssetWriterInput *vIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo outputSettings:vWriterSettings];
+    vIn.expectsMediaDataInRealTime = NO;
+    vIn.transform = ci.preferredTransform;
+    if (![writer canAddInput:vIn]) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"AMUpscale" code:17 userInfo:@{NSLocalizedDescriptionKey: @"Could not attach video writer input."}];
+        return nil;
+    }
+    [writer addInput:vIn];
+
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferWidthKey: @(dstW),
+        (id)kCVPixelBufferHeightKey: @(dstH),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    AVAssetWriterInputPixelBufferAdaptor *adaptor =
+        [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:vIn
+                                                                         sourcePixelBufferAttributes:pbAttrs];
+
+    AVAssetReaderTrackOutput *aOut = nil;
+    AVAssetWriterInput *aIn = nil;
+    if (compA) {
+        double sampleRate = 48000.0;
+        NSInteger channels = 2;
+        NSArray *descs = srcATrack.formatDescriptions;
+        if (descs.count > 0) {
+            CMAudioFormatDescriptionRef fmt = (__bridge CMAudioFormatDescriptionRef)descs.firstObject;
+            const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+            if (asbd) {
+                if (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 96000.0) sampleRate = asbd->mSampleRate;
+                if (asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) channels = (NSInteger)asbd->mChannelsPerFrame;
+            }
+        }
+        AVAssetReaderTrackOutput *candAOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:compA outputSettings:@{
+            AVFormatIDKey: @(kAudioFormatLinearPCM),
+            AVSampleRateKey: @(sampleRate),
+            AVNumberOfChannelsKey: @(channels),
+            AVLinearPCMBitDepthKey: @16,
+            AVLinearPCMIsBigEndianKey: @NO,
+            AVLinearPCMIsFloatKey: @NO,
+            AVLinearPCMIsNonInterleaved: @NO,
+        }];
+        candAOut.alwaysCopiesSampleData = NO;
+        AVAssetWriterInput *candAIn = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio outputSettings:@{
+            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: @(sampleRate),
+            AVNumberOfChannelsKey: @(channels),
+            AVEncoderBitRateKey: @256000,
+        }];
+        candAIn.expectsMediaDataInRealTime = NO;
+        if ([reader canAddOutput:candAOut] && [writer canAddInput:candAIn]) {
+            [reader addOutput:candAOut];
+            [writer addInput:candAIn];
+            aOut = candAOut;
+            aIn = candAIn;
+        }
+    }
+
+    if (![writer startWriting] || ![reader startReading]) {
+        NSError *e = writer.error ?: reader.error ?: [NSError errorWithDomain:@"AMUpscale" code:18 userInfo:@{NSLocalizedDescriptionKey: @"Could not start video upscale pipeline."}];
+        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+        if (outErr) *outErr = e;
+        return nil;
+    }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    BOOL vDone = NO;
+    BOOL aDone = (aIn == nil || aOut == nil);
+    CMTime lastVideoPTS = kCMTimeZero;
+    CMTime lastAudioPTS = kCMTimeZero;
+    int frameIdx = 0;
+    int skippedFrames = 0;
+    const double tStart = CFAbsoluteTimeGetCurrent();
+    UIImage *capturedPreview = nil;
+    BOOL failed = NO;
+    NSError *loopErr = nil;
+
+    while (!vDone || !aDone) {
+        if (cancelFlag && __atomic_load_n(cancelFlag, __ATOMIC_RELAXED)) {
+            failed = YES;
+            loopErr = [NSError errorWithDomain:@"AMUpscale" code:-999 userInfo:@{NSLocalizedDescriptionKey: @"Cancelled."}];
+            break;
+        }
+        if (writer.status != AVAssetWriterStatusWriting) {
+            failed = YES;
+            loopErr = writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:19 userInfo:@{NSLocalizedDescriptionKey: @"Video encoder stopped unexpectedly."}];
+            break;
+        }
+
+        if (!aDone && aIn.isReadyForMoreMediaData && (vDone || CMTimeCompare(lastAudioPTS, lastVideoPTS) <= 0)) {
+            @autoreleasepool {
+                CMSampleBufferRef aSample = [aOut copyNextSampleBuffer];
+                if (aSample) {
+                    CMTime aPts = CMSampleBufferGetPresentationTimeStamp(aSample);
+                    if (CMTIME_IS_NUMERIC(aPts)) lastAudioPTS = aPts;
+                    BOOL aOk = [aIn appendSampleBuffer:aSample];
+                    CFRelease(aSample);
+                    if (!aOk) {
+                        failed = YES;
+                        loopErr = writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:20 userInfo:@{NSLocalizedDescriptionKey: @"Audio mux failed."}];
+                        break;
+                    }
+                } else {
+                    [aIn markAsFinished];
+                    aDone = YES;
+                }
+            }
+            continue;
+        }
+
+        if (!vDone && vIn.isReadyForMoreMediaData) {
+            @autoreleasepool {
+                CMSampleBufferRef vSample = [vOut copyNextSampleBuffer];
+                if (!vSample) {
+                    [vIn markAsFinished];
+                    vDone = YES;
+                    continue;
+                }
+
+                CMTime pts = CMSampleBufferGetPresentationTimeStamp(vSample);
+                CVImageBufferRef srcPB = CMSampleBufferGetImageBuffer(vSample);
+                if (!srcPB) {
+                    CFRelease(vSample);
+                    continue;
+                }
+
+                CVPixelBufferLockBaseAddress(srcPB, kCVPixelBufferLock_ReadOnly);
+                const uint8_t *srcBase = (const uint8_t *)CVPixelBufferGetBaseAddress(srcPB);
+                const int srcW = (int)CVPixelBufferGetWidth(srcPB);
+                const int srcH = (int)CVPixelBufferGetHeight(srcPB);
+                const size_t srcRowBytes = CVPixelBufferGetBytesPerRow(srcPB);
+
+                const uint8_t *workInputPtr = srcBase;
+                size_t workInputRowBytes = srcRowBytes;
+                if (srcW != workW || srcH != workH) {
+                    AMVImageScale4Ch(srcBase, srcW, srcH, srcRowBytes,
+                                     ws.workBuf.data(), workW, workH, (size_t)workW * 4);
+                    workInputPtr = ws.workBuf.data();
+                    workInputRowBytes = (size_t)workW * 4;
+                }
+
+                BOOL isDup = ws.isDuplicateWorkFrame(workInputPtr, workInputRowBytes, YES);
+                BOOL frameOk = YES;
+                if (isDup) {
+                    skippedFrames++;
+                } else {
+                    ws.saveWorkSnapshot(workInputPtr, workInputRowBytes);
+                    frameOk = ws.runFrame(workInputPtr, workInputRowBytes, YES, NO, cancelFlag, nil, &loopErr);
+                    if (frameOk) {
+                        if (dstW != ws.outW || dstH != ws.outH) {
+                            AMVImageScale4Ch(ws.out4xBuf.data(), ws.outW, ws.outH, (size_t)ws.outW * 4,
+                                             ws.lastFinalBGRA.data(), dstW, dstH, (size_t)dstW * 4);
+                        } else {
+                            memcpy(ws.lastFinalBGRA.data(), ws.out4xBuf.data(), ws.lastFinalBGRA.size());
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(srcPB, kCVPixelBufferLock_ReadOnly);
+                CFRelease(vSample);
+
+                if (!frameOk) {
+                    failed = YES;
+                    break;
+                }
+
+                CVPixelBufferRef dstPB = NULL;
+                CVReturn cvRet = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &dstPB);
+                if (cvRet != kCVReturnSuccess || !dstPB) {
+                    failed = YES;
+                    loopErr = [NSError errorWithDomain:@"AMUpscale" code:21 userInfo:@{NSLocalizedDescriptionKey: @"Could not allocate output video frame buffer."}];
+                    break;
+                }
+
+                CVPixelBufferLockBaseAddress(dstPB, 0);
+                uint8_t *dstBase = (uint8_t *)CVPixelBufferGetBaseAddress(dstPB);
+                const size_t dstRowBytes = CVPixelBufferGetBytesPerRow(dstPB);
+                const size_t copyRow = (size_t)dstW * 4;
+                if (dstRowBytes == copyRow) {
+                    memcpy(dstBase, ws.lastFinalBGRA.data(), copyRow * (size_t)dstH);
+                } else {
+                    for (int y = 0; y < dstH; ++y) {
+                        memcpy(dstBase + (size_t)y * dstRowBytes,
+                               ws.lastFinalBGRA.data() + (size_t)y * copyRow,
+                               copyRow);
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(dstPB, 0);
+
+                BOOL appended = [adaptor appendPixelBuffer:dstPB withPresentationTime:pts];
+                CVPixelBufferRelease(dstPB);
+                if (!appended) {
+                    failed = YES;
+                    loopErr = writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:22 userInfo:@{NSLocalizedDescriptionKey: @"Failed to encode upscaled frame."}];
+                    break;
+                }
+
+                if (CMTIME_IS_NUMERIC(pts)) lastVideoPTS = pts;
+                frameIdx++;
+
+                // Capture first upscaled frame for Before/After comparison preview
+                if (!capturedPreview && outPreviewImage) {
+                    int pW = dstW, pH = dstH;
+                    if (MAX(pW, pH) > 512) {
+                        double sc = 512.0 / (double)MAX(pW, pH);
+                        pW = MAX(16, (int)llround((double)pW * sc));
+                        pH = MAX(16, (int)llround((double)pH * sc));
+                    }
+                    std::vector<uint8_t> prevBGRA((size_t)pW * (size_t)pH * 4);
+                    AMVImageScale4Ch(ws.lastFinalBGRA.data(), dstW, dstH, (size_t)dstW * 4,
+                                     prevBGRA.data(), pW, pH, (size_t)pW * 4);
+                    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                    CGContextRef ctx = CGBitmapContextCreate(prevBGRA.data(), (size_t)pW, (size_t)pH, 8, (size_t)pW * 4, cs,
+                                                             kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+                    CGColorSpaceRelease(cs);
+                    if (ctx) {
+                        CGImageRef cg = CGBitmapContextCreateImage(ctx);
+                        CGContextRelease(ctx);
+                        if (cg) {
+                            UIImageOrientation orient = UIImageOrientationUp;
+                            CGAffineTransform t = ci.preferredTransform;
+                            if (t.a == 0 && t.b == 1.0 && t.c == -1.0 && t.d == 0) orient = UIImageOrientationRight;
+                            else if (t.a == 0 && t.b == -1.0 && t.c == 1.0 && t.d == 0) orient = UIImageOrientationLeft;
+                            else if (t.a == -1.0 && t.b == 0 && t.c == 0 && t.d == -1.0) orient = UIImageOrientationDown;
+                            capturedPreview = AMNormalizeUprightUIImage([UIImage imageWithCGImage:cg scale:1.0 orientation:orient]);
+                            CGImageRelease(cg);
+                        }
+                    }
+                }
+
+                if (progress) {
+                    int totalEst = MAX(frameIdx, ci.estFrames);
+                    float frac = (float)fmin(0.98, (double)frameIdx / (double)MAX(1, totalEst));
+                    double elapsed = CFAbsoluteTimeGetCurrent() - tStart;
+                    double eta = (frameIdx > 1 && frac > 0.02f) ? (elapsed * (1.0 - (double)frac) / (double)frac) : 0.0;
+                    NSString *st = (skippedFrames > 0)
+                        ? [NSString stringWithFormat:@"Frame %d/%d · %d dup fast · ~%.0fs left", frameIdx, totalEst, skippedFrames, fmax(1.0, eta)]
+                        : [NSString stringWithFormat:@"Frame %d/%d · ~%.0fs left", frameIdx, totalEst, fmax(1.0, eta)];
+                    dispatch_async(dispatch_get_main_queue(), ^{ progress(frac, st); });
+                }
+
+                // Respect iOS thermal state so prolonged 4K upscales don't trigger Jetsam/thermal kill
+                if (@available(iOS 11.0, *)) {
+                    if ([NSProcessInfo processInfo].thermalState == NSProcessInfoThermalStateCritical) {
+                        usleep(12000);
+                    }
+                }
+            }
+            continue;
+        }
+
+        usleep(2000);
+    }
+
+    if (failed || reader.status == AVAssetReaderStatusFailed) {
+        [reader cancelReading];
+        [writer cancelWriting];
+        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+        if (outErr) *outErr = loopErr ?: reader.error ?: writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:23 userInfo:@{NSLocalizedDescriptionKey: @"Video upscale failed."}];
+        return nil;
+    }
+
+    if (progress) {
+        dispatch_async(dispatch_get_main_queue(), ^{ progress(0.99f, @"Finalizing upscaled MP4..."); });
+    }
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+
+    if (writer.status != AVAssetWriterStatusCompleted) {
+        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+        if (outErr) *outErr = writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:24 userInfo:@{NSLocalizedDescriptionKey: @"Could not finalize MP4."}];
+        return nil;
+    }
+
+    if (outPreviewImage) *outPreviewImage = capturedPreview;
+    if (outCutDurMs) *outCutDurMs = (int64_t)llround(ci.cutDurSec * 1000.0);
+    if (outDisplaySize) {
+        CGRect outRect = CGRectApplyAffineTransform(CGRectMake(0, 0, dstW, dstH), ci.preferredTransform);
+        *outDisplaySize = CGSizeMake(fabs(outRect.size.width), fabs(outRect.size.height));
+    }
+    return outputURL;
 }
 
 // --- Engine 2: Anime & B&W Manga Background Removal (BiRefNet-Lite / ISNet-Anime / Vision) ---
@@ -22129,6 +22887,211 @@ static BOOL AMReplaceLayerFillImage(void *holder, uint64_t elementId, NSURL *png
     return gAMReplaceImageEditCtx.succeeded;
 }
 
+struct AMReplaceVideoEditCtx {
+    uint64_t targetElementId;
+    NSURL * __unsafe_unretained newVideoURL;
+    int64_t newOutTimeMs;
+    BOOL succeeded;
+};
+static AMReplaceVideoEditCtx gAMReplaceVideoEditCtx;
+
+static void AMReplaceVideoEditCallback(void *scenePtr) {
+    if (!scenePtr || gAMReplaceVideoEditCtx.targetElementId == 0 || !gAMReplaceVideoEditCtx.newVideoURL) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    void **elementsField = (void **)((uint8_t *)scenePtr + elementsOff);
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    void *arrStorage = *elementsField;
+    if (!arrStorage) return;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t elHdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + elHdrOff;
+
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t fillImageOff = *(int32_t *)((uint8_t *)elMeta + 0x2c);
+    int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
+    int32_t fillTypeOff = *(int32_t *)((uint8_t *)elMeta + 0x38);
+    int32_t inOff = *(int32_t *)((uint8_t *)elMeta + 0x50);
+    int32_t outOff = *(int32_t *)((uint8_t *)elMeta + 0x54);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    for (int64_t i = 0; i < count; ++i) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint64_t *)(elPtr + idOff) != gAMReplaceVideoEditCtx.targetElementId) continue;
+
+        AMClearOptionalFoundationURL(elPtr + fillImageOff, slide);
+        AMSetOptionalFoundationURL(elPtr + fillVideoOff, gAMReplaceVideoEditCtx.newVideoURL, slide);
+        *(uint8_t *)(elPtr + fillTypeOff) = 3;
+        *(int64_t *)(elPtr + inOff) = 0;
+        *(int64_t *)(elPtr + outOff) = gAMReplaceVideoEditCtx.newOutTimeMs;
+        *(uint64_t *)(elPtr + modSerialOff) += 1;
+        gAMReplaceVideoEditCtx.succeeded = YES;
+        break;
+    }
+}
+
+static BOOL AMReplaceLayerFillVideo(void *holder, uint64_t elementId, NSURL *videoURL, int64_t cutDurMs) {
+    if (!holder || elementId == 0 || !videoURL) return NO;
+    intptr_t slide = AMMainBinarySlide();
+    gAMReplaceVideoEditCtx.targetElementId = elementId;
+    gAMReplaceVideoEditCtx.newVideoURL = videoURL;
+    gAMReplaceVideoEditCtx.newOutTimeMs = MAX((int64_t)0, cutDurMs);
+    gAMReplaceVideoEditCtx.succeeded = NO;
+
+    struct { uint64_t cb, holderPtr, fn; } peArgs = {
+        (uint64_t)AMReplaceVideoEditCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&peArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    if (gAMReplaceVideoEditCtx.succeeded) {
+        AMForceImmediatePreviewRedraw();
+    }
+    return gAMReplaceVideoEditCtx.succeeded;
+}
+
+static BOOL AMInsertVideoLayerCloningElement(void *holder,
+                                             uint64_t srcElementId,
+                                             NSURL *videoURL,
+                                             int64_t cutDurMs,
+                                             NSString *layerLabel) {
+    if (!holder || !videoURL) return NO;
+    intptr_t slide = AMMainBinarySlide();
+
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef void (*ReleaseFn)(void *);
+    typedef void *(*InitWithCopyFn)(void *, void *, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    if (!sceneMeta || !elMeta) return NO;
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) return NO;
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t outBuf, holderPtr, fn; } csArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&csArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    ((ReleaseFn)(0x1025bb80cULL + slide))(holder);
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void **elVWT = *(void ***)((uint8_t *)elMeta - 8);
+    size_t elSize = (size_t)elVWT[8];
+    size_t elStride = (size_t)elVWT[9];
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t fillImageOff = *(int32_t *)((uint8_t *)elMeta + 0x2c);
+    int32_t fillVideoOff = *(int32_t *)((uint8_t *)elMeta + 0x30);
+    int32_t fillTypeOff = *(int32_t *)((uint8_t *)elMeta + 0x38);
+    int32_t outlineOff = *(int32_t *)((uint8_t *)elMeta + 0x40);
+    int32_t inOff = *(int32_t *)((uint8_t *)elMeta + 0x50);
+    int32_t outOff = *(int32_t *)((uint8_t *)elMeta + 0x54);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    uint8_t *clonedBuf = NULL;
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t elHdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        uint8_t *basePtr = (uint8_t *)arrStorage + elHdrOff;
+        for (int64_t i = 0; i < count; ++i) {
+            uint8_t *srcEl = basePtr + (size_t)i * elStride;
+            if (*(uint64_t *)(srcEl + idOff) != srcElementId) continue;
+
+            uint8_t elType = *(uint8_t *)(srcEl + typeOff);
+            BOOL hasOutline = (*(void **)(srcEl + outlineOff) != NULL);
+            if (elType == 0 && hasOutline && elSize >= 0x100 && elSize <= 0x4000) {
+                clonedBuf = (uint8_t *)calloc(1, elSize + 64);
+                if (clonedBuf) {
+                    ((InitWithCopyFn)elVWT[2])(clonedBuf, srcEl, elMeta);
+                    *(uint64_t *)(clonedBuf + idOff) = 0;
+                    AMClearOptionalFoundationURL(clonedBuf + fillImageOff, slide);
+                    AMSetOptionalFoundationURL(clonedBuf + fillVideoOff, videoURL, slide);
+                    *(uint8_t *)(clonedBuf + fillTypeOff) = 3;
+                    *(uint8_t *)(clonedBuf + typeOff) = 0;
+                    *(int64_t *)(clonedBuf + inOff) = 0;
+                    *(int64_t *)(clonedBuf + outOff) = MAX((int64_t)0, cutDurMs);
+                    *(uint64_t *)(clonedBuf + modSerialOff) += 1;
+                    AMSetSceneElementLabel(clonedBuf, layerLabel, slide);
+                }
+            }
+            break;
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, (void *)(0x1003c6b10ULL + slide));
+    free(sceneBuf);
+
+    if (clonedBuf) {
+        AMCallSceneHolderAddElement(holder, clonedBuf, slide);
+        ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(clonedBuf, (void *)(0x1003e0404ULL + (uintptr_t)slide));
+        free(clonedBuf);
+        AMForceImmediatePreviewRedraw();
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL AMInsertFreshLocalImageLayer(void *holder,
                                          NSURL *pngURL,
                                          CGSize imgPxSize,
@@ -22538,14 +23501,20 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
 
 @implementation AMUpscalePanelVC {
     AMVisualLayerMediaInfo _layerInfo;
+    AMVideoCutInfo _videoCutInfo;
+    BOOL _isVideoMode;
     UIImage *_sourceImage;
     UIImage *_upscaledImage;
+    NSURL *_upscaledVideoURL;
+    int64_t _upscaledVideoDurMs;
+    BOOL _upscaledVideoApplied;
     NSString *_sourceDesc;
     NSInteger _scaleMode;   // 0 = 2x, 1 = 4x
-    NSInteger _outputMode;  // 0 = Replace Layer (image only), 1 = New Layer
+    NSInteger _outputMode;  // 0 = Replace Layer / Replace Cut, 1 = New Layer
     BOOL _isBusy;
     volatile int32_t _cancelFlag;
 
+    UILabel *_titleLabel;
     UILabel *_dimBadge;
     UIProgressView *_progressBar;
     AMCheckerboardPreviewView *_previewView;
@@ -22558,6 +23527,9 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
 
 - (void)dealloc {
     __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+    if (_upscaledVideoURL && !_upscaledVideoApplied) {
+        [[NSFileManager defaultManager] removeItemAtURL:_upscaledVideoURL error:nil];
+    }
 }
 
 - (void)viewDidLoad {
@@ -22579,12 +23551,12 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
     [backBtn addTarget:self action:@selector(onTapBack) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:backBtn];
 
-    UILabel *titleLbl = [[UILabel alloc] init];
-    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLbl.text = @"AI Upscale (Anime)";
-    titleLbl.font = AMThemeFont(15.0, UIFontWeightBold);
-    titleLbl.textColor = [UIColor whiteColor];
-    [self.view addSubview:titleLbl];
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.text = @"AI Upscale (Anime)";
+    _titleLabel.font = AMThemeFont(15.0, UIFontWeightBold);
+    _titleLabel.textColor = [UIColor whiteColor];
+    [self.view addSubview:_titleLabel];
 
     _dimBadge = [[UILabel alloc] init];
     _dimBadge.translatesAutoresizingMaskIntoConstraints = NO;
@@ -22676,8 +23648,8 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
         [backBtn.widthAnchor constraintEqualToConstant:30.0],
         [backBtn.heightAnchor constraintEqualToConstant:26.0],
 
-        [titleLbl.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
-        [titleLbl.leadingAnchor constraintEqualToAnchor:backBtn.trailingAnchor constant:4.0],
+        [_titleLabel.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:backBtn.trailingAnchor constant:4.0],
 
         [_dimBadge.centerYAnchor constraintEqualToAnchor:backBtn.centerYAnchor],
         [_dimBadge.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14.0],
@@ -22729,30 +23701,51 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
 
 - (void)loadCurrentLayerFrame {
     _layerInfo = AMReadVisualLayerMediaInfo(self.holder, self.elementId);
-    if (!_layerInfo.hasImage) {
-        // Video / non-image layer: default to creating a new upscaled frame layer
+    _videoCutInfo = AMComputeVideoCutInfo(_layerInfo);
+    _isVideoMode = (_layerInfo.hasVideo && _videoCutInfo.valid);
+
+    if (_isVideoMode) {
+        _titleLabel.text = @"AI Video Upscale";
+        _outputMode = 0; // Default Replace Cut (preserves keyframes, transforms, effects)
+        [_outputSeg setTitle:@"Replace Cut" forSegmentAtIndex:0];
+        [_outputSeg setTitle:@"New Layer" forSegmentAtIndex:1];
+        _outputSeg.selectedSegmentIndex = 0;
+        [_runButton setTitle:@"Upscale Cut" forState:UIControlStateNormal];
+    } else if (!_layerInfo.hasImage) {
         _outputMode = 1;
         _outputSeg.selectedSegmentIndex = 1;
     }
+
     int64_t curMs = AMReadHolderCurrentTime(self.holder, AMMainBinarySlide());
     NSString *desc = nil;
-    _sourceImage = AMExtractLayerFrameImage(_layerInfo, curMs, self.view, &desc);
+    // For video cut mode, preview the start of the cut segment so Before/After matches frame 0 of the upscaled clip
+    int64_t previewTimeMs = _isVideoMode ? _layerInfo.startTimeMs : curMs;
+    _sourceImage = AMExtractLayerFrameImage(_layerInfo, previewTimeMs, self.view, &desc);
     _sourceDesc = desc ?: @"Layer";
     _previewView.originalImage = _sourceImage;
     _previewView.showingOriginal = YES;
     [_previewView refreshPreview];
 
-    if (_sourceImage && _sourceImage.CGImage) {
+    BOOL cached = [[AMAIModelManager shared] isModelCached:kAMModelNameRealESRGAN];
+    if (_isVideoMode) {
+        double endSec = _videoCutInfo.srcStartSec + _videoCutInfo.cutDurSec;
+        _dimBadge.text = [NSString stringWithFormat:@"%dx%d · %.1fs cut",
+                          _videoCutInfo.displayW, _videoCutInfo.displayH, _videoCutInfo.cutDurSec];
+        _statusLabel.text = cached
+            ? [NSString stringWithFormat:@"Cut %.2fs–%.2fs (~%d frames) · Real-ESRGAN ready",
+               _videoCutInfo.srcStartSec, endSec, _videoCutInfo.estFrames]
+            : [NSString stringWithFormat:@"Cut %.2fs–%.2fs · Downloads Real-ESRGAN (~8.5 MB) once",
+               _videoCutInfo.srcStartSec, endSec];
+    } else if (_sourceImage && _sourceImage.CGImage) {
         size_t w = CGImageGetWidth(_sourceImage.CGImage);
         size_t h = CGImageGetHeight(_sourceImage.CGImage);
         _dimBadge.text = [NSString stringWithFormat:@"%zux%zu", w, h];
-        BOOL cached = [[AMAIModelManager shared] isModelCached:kAMModelNameRealESRGAN];
         _statusLabel.text = cached
             ? [NSString stringWithFormat:@"%@ · Real-ESRGAN Anime 6B ready (offline)", _sourceDesc]
             : [NSString stringWithFormat:@"%@ · Downloads Real-ESRGAN Anime 6B (~8.5 MB) once", _sourceDesc];
     } else {
-        _dimBadge.text = @"No image";
-        _statusLabel.text = @"Could not read an image or frame from this layer.";
+        _dimBadge.text = @"No media";
+        _statusLabel.text = @"Could not read an image or video from this layer.";
         _runButton.enabled = NO;
         _runButton.alpha = 0.45;
     }
@@ -22769,31 +23762,60 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
 
 - (void)onOutputChanged:(UISegmentedControl *)seg {
     _outputMode = seg.selectedSegmentIndex;
-    [_applyButton setTitle:(_outputMode == 0 && _layerInfo.hasImage) ? @"Replace Layer" : @"Add New Layer"
-                  forState:UIControlStateNormal];
+    if (_isVideoMode) {
+        [_applyButton setTitle:(_outputMode == 0) ? @"Replace Cut" : @"Add New Layer"
+                      forState:UIControlStateNormal];
+    } else {
+        [_applyButton setTitle:(_outputMode == 0 && _layerInfo.hasImage) ? @"Replace Layer" : @"Add New Layer"
+                      forState:UIControlStateNormal];
+    }
 }
 
 - (void)setBusyState:(BOOL)busy {
     _isBusy = busy;
-    _runButton.enabled = !busy;
-    _runButton.alpha = busy ? 0.5 : 1.0;
     _scaleSeg.enabled = !busy;
     _outputSeg.enabled = !busy;
     if (busy) {
         _applyButton.enabled = NO;
         _applyButton.alpha = 0.45;
+        if (_isVideoMode) {
+            // Allow 1-tap cancel during video upscaling
+            _runButton.enabled = YES;
+            _runButton.alpha = 1.0;
+            [_runButton setTitle:@"Cancel" forState:UIControlStateNormal];
+            _runButton.backgroundColor = [UIColor colorWithRed:0.78 green:0.20 blue:0.24 alpha:1.0];
+            [_runButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            _runButton.layer.borderWidth = 0.0;
+        } else {
+            _runButton.enabled = NO;
+            _runButton.alpha = 0.5;
+        }
+    } else {
+        _runButton.enabled = YES;
+        _runButton.alpha = 1.0;
     }
 }
 
 - (void)onTapUpscale {
-    if (_isBusy || !_sourceImage) return;
+    if (_isBusy) {
+        if (_isVideoMode) {
+            __atomic_store_n(&_cancelFlag, 1, __ATOMIC_RELAXED);
+            _statusLabel.text = @"Cancelling video upscale...";
+            _runButton.enabled = NO;
+            _runButton.alpha = 0.5;
+        }
+        return;
+    }
+    if (!_isVideoMode && !_sourceImage) return;
+
     __atomic_store_n(&_cancelFlag, 0, __ATOMIC_RELAXED);
     [self setBusyState:YES];
-    _progressBar.progress = 0.05f;
-    _statusLabel.text = @"Preparing Real-ESRGAN Anime 6B...";
+    _progressBar.progress = 0.04f;
+    _statusLabel.text = _isVideoMode
+        ? @"Loading Real-ESRGAN Anime 6B for cut video..."
+        : @"Preparing Real-ESRGAN Anime 6B...";
 
     int scale = (_scaleMode == 1) ? 4 : 2;
-    UIImage *srcCopy = _sourceImage;
     __weak __typeof__(self) weakSelf = self;
 
     [[AMAIModelManager shared] ensureModelNamed:kAMModelNameRealESRGAN
@@ -22801,7 +23823,7 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
                                        progress:^(float frac, NSString *st) {
         __strong __typeof__(weakSelf) s = weakSelf;
         if (!s) return;
-        s->_progressBar.progress = frac * 0.35f;
+        s->_progressBar.progress = frac * 0.20f;
         s->_statusLabel.text = st;
     } completion:^(MLModel * _Nullable model, NSError * _Nullable err) {
         __strong __typeof__(weakSelf) s = weakSelf;
@@ -22810,16 +23832,91 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
             dispatch_async(dispatch_get_main_queue(), ^{
                 [s setBusyState:NO];
                 s->_progressBar.progress = 0.0f;
+                [s->_runButton setTitle:s->_isVideoMode ? @"Upscale Cut" : @"Upscale" forState:UIControlStateNormal];
+                s->_runButton.backgroundColor = AMAccentGreenColor();
+                [s->_runButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
                 s->_statusLabel.text = [NSString stringWithFormat:@"Model error: %@", err.localizedDescription ?: @"Download failed"];
             });
             return;
         }
+
+        if (s->_isVideoMode) {
+            AMVisualLayerMediaInfo infoCopy = s->_layerInfo;
+            AMVideoCutInfo cutCopy = s->_videoCutInfo;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *upErr = nil;
+                UIImage *prevImg = nil;
+                int64_t cutDurMs = 0;
+                CGSize outDispSz = CGSizeZero;
+                NSURL *vidURL = AMRunAnimeVideoUpscalerWithModel(infoCopy, model, scale, &s->_cancelFlag, ^(float f, NSString *st) {
+                    __strong __typeof__(weakSelf) s2 = weakSelf;
+                    if (!s2) return;
+                    s2->_progressBar.progress = 0.20f + f * 0.80f;
+                    s2->_statusLabel.text = st;
+                }, &prevImg, &cutDurMs, &outDispSz, &upErr);
+
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    __strong __typeof__(weakSelf) s2 = weakSelf;
+                    if (!s2) return;
+                    [s2 setBusyState:NO];
+                    if (!vidURL) {
+                        s2->_progressBar.progress = 0.0f;
+                        [s2->_runButton setTitle:@"Upscale Cut" forState:UIControlStateNormal];
+                        s2->_runButton.backgroundColor = AMAccentGreenColor();
+                        [s2->_runButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+                        s2->_runButton.layer.borderWidth = 0.0;
+                        s2->_statusLabel.text = (upErr.code == -999)
+                            ? @"Video upscale cancelled."
+                            : [NSString stringWithFormat:@"Upscale failed: %@", upErr.localizedDescription ?: @"Unknown error"];
+                        return;
+                    }
+
+                    if (s2->_upscaledVideoURL && !s2->_upscaledVideoApplied) {
+                        [[NSFileManager defaultManager] removeItemAtURL:s2->_upscaledVideoURL error:nil];
+                    }
+                    s2->_upscaledVideoURL = vidURL;
+                    s2->_upscaledVideoDurMs = cutDurMs;
+                    s2->_upscaledVideoApplied = NO;
+                    s2->_progressBar.progress = 1.0f;
+
+                    int dw = (int)llround(outDispSz.width);
+                    int dh = (int)llround(outDispSz.height);
+                    s2->_dimBadge.text = [NSString stringWithFormat:@"%dx%d → %dx%d",
+                                          cutCopy.displayW, cutCopy.displayH, dw, dh];
+                    s2->_statusLabel.text = [NSString stringWithFormat:@"Cut upscaled (%.1fs)! Tap preview or Apply.",
+                                             cutCopy.cutDurSec];
+                    if (prevImg) {
+                        s2->_previewView.resultImage = prevImg;
+                        s2->_previewView.resultBadgeText = (scale == 4) ? @"4× VID" : @"2× VID";
+                        s2->_previewView.showingOriginal = NO;
+                        [s2->_previewView refreshPreview];
+                    }
+
+                    [s2->_runButton setTitle:@"Re-Upscale" forState:UIControlStateNormal];
+                    s2->_runButton.backgroundColor = AMSurfaceColor();
+                    [s2->_runButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                    s2->_runButton.layer.borderWidth = 1.0;
+                    s2->_runButton.layer.borderColor = AMBorderColor().CGColor;
+
+                    s2->_applyButton.enabled = YES;
+                    s2->_applyButton.alpha = 1.0;
+                    s2->_applyButton.backgroundColor = AMAccentGreenColor();
+                    [s2->_applyButton setTitleColor:AMSettingsTextColor() forState:UIControlStateNormal];
+                    s2->_applyButton.layer.borderWidth = 0.0;
+                    [s2->_applyButton setTitle:(s2->_outputMode == 0) ? @"Replace Cut" : @"Add New Layer"
+                                      forState:UIControlStateNormal];
+                });
+            });
+            return;
+        }
+
+        UIImage *srcCopy = s->_sourceImage;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *upErr = nil;
             UIImage *res = AMRunAnimeUpscalerWithModel(srcCopy, model, scale, &s->_cancelFlag, ^(float f, NSString *st) {
                 __strong __typeof__(weakSelf) s2 = weakSelf;
                 if (!s2) return;
-                s2->_progressBar.progress = 0.35f + f * 0.65f;
+                s2->_progressBar.progress = 0.20f + f * 0.80f;
                 s2->_statusLabel.text = st;
             }, &upErr);
 
@@ -22862,7 +23959,32 @@ static NSURL * _Nullable AMSavePNGToRockMotionMedia(UIImage *img, NSString *pref
 }
 
 - (void)onTapApply {
-    if (!_upscaledImage || !self.holder) return;
+    if (!self.holder) return;
+
+    if (_isVideoMode) {
+        if (!_upscaledVideoURL) return;
+        _applyButton.enabled = NO;
+        _statusLabel.text = @"Applying upscaled cut video to project...";
+
+        BOOL ok = NO;
+        if (_outputMode == 0) {
+            ok = AMReplaceLayerFillVideo(self.holder, self.elementId, _upscaledVideoURL, _upscaledVideoDurMs);
+        } else {
+            NSString *lbl = (_scaleMode == 1) ? @"Upscaled Cut 4×" : @"Upscaled Cut 2×";
+            ok = AMInsertVideoLayerCloningElement(self.holder, self.elementId, _upscaledVideoURL, _upscaledVideoDurMs, lbl);
+        }
+
+        if (ok) {
+            _upscaledVideoApplied = YES;
+            [self.navigationController popViewControllerAnimated:YES];
+        } else {
+            _applyButton.enabled = YES;
+            _statusLabel.text = @"Could not apply upscaled video to scene.";
+        }
+        return;
+    }
+
+    if (!_upscaledImage) return;
     _applyButton.enabled = NO;
     _statusLabel.text = @"Saving lossless PNG & updating project...";
 
@@ -28485,7 +29607,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.05-5";
+                static NSString *const kAMModBuildVersion = @"2026.12.05-6";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
