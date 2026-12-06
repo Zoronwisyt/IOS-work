@@ -11455,7 +11455,7 @@ static void *AMLoadInspectorHolder(id inspectorVC, intptr_t slide) {
     Ivar iv = class_getInstanceVariable([inspectorVC class], "holder");
     if (!iv) return NULL;
     void *raw = *(void **)((uint8_t *)(__bridge void *)inspectorVC + ivar_getOffset(iv));
-    if (raw && ((uintptr_t)raw > 0x100000000ULL) && (((uintptr_t)raw & 7) == 0)) {
+    if (raw && ((uintptr_t)raw > 0x100000000ULL) && ((uintptr_t)raw < 0x0000800000000000ULL) && (((uintptr_t)raw & 7) == 0)) {
         AMSwiftRetain(raw, slide);
         return raw;
     }
@@ -19561,12 +19561,8 @@ static uint64_t AMEditingPanelCurrentSelectedId(id panelVC) {
 @implementation AMEditingPanelTabBox
 
 - (UIEdgeInsets)targetSectionInsetForHasExtra:(BOOL)hasExtra {
-    UIEdgeInsets orig = self.hasOrigInset ? self.origSectionInset : UIEdgeInsetsZero;
-    if (!hasExtra) return orig;
-    if (self.showingExtraTab) {
-        return UIEdgeInsetsMake(orig.top, orig.left + kAMEditingPanelArrowReserve, orig.bottom, orig.right);
-    }
-    return UIEdgeInsetsMake(orig.top, orig.left, orig.bottom, orig.right + kAMEditingPanelArrowReserve);
+    (void)hasExtra;
+    return self.hasOrigInset ? self.origSectionInset : UIEdgeInsetsZero;
 }
 
 - (void)updateArrowIcon {
@@ -19646,20 +19642,19 @@ static uint64_t AMEditingPanelCurrentSelectedId(id panelVC) {
         btn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.92];
         [btn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.92] forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-        btn.layer.cornerRadius = 5.3;
+        btn.layer.cornerRadius = 6.0;
         btn.layer.masksToBounds = YES;
         [btn addTarget:self action:@selector(onTapArrow:) forControlEvents:UIControlEventTouchUpInside];
         [btn addTarget:self action:@selector(onArrowTouchDown:) forControlEvents:UIControlEventTouchDown];
         [btn addTarget:self action:@selector(onArrowTouchUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
         [host addSubview:btn];
 
-        UIEdgeInsets orig = self.hasOrigInset ? self.origSectionInset : UIEdgeInsetsZero;
-        self.arrowLeadingConstraint = [btn.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:orig.left];
-        self.arrowTrailingConstraint = [btn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-orig.right];
+        self.arrowLeadingConstraint = [btn.leadingAnchor constraintEqualToAnchor:host.leadingAnchor constant:6.0];
+        self.arrowTrailingConstraint = [btn.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-6.0];
         [NSLayoutConstraint activateConstraints:@[
-            [btn.topAnchor constraintEqualToAnchor:cv.topAnchor constant:orig.top],
-            [btn.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-orig.bottom],
-            [btn.widthAnchor constraintEqualToConstant:kAMEditingPanelArrowWidth],
+            [btn.topAnchor constraintEqualToAnchor:host.topAnchor constant:2.0],
+            [btn.widthAnchor constraintEqualToConstant:26.0],
+            [btn.heightAnchor constraintEqualToConstant:22.0],
         ]];
         self.arrowButton = btn;
     }
@@ -28068,7 +28063,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.01-4";
+                static NSString *const kAMModBuildVersion = @"2026.12.05-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
