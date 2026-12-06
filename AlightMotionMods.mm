@@ -10733,7 +10733,7 @@ static void AMSwiftRelease(void *obj, intptr_t slide) {
 static BOOL AMReadHolderSelectedIds(void *holder, intptr_t slide, uint64_t **outIds, NSUInteger *outCount) {
     if (outIds) *outIds = NULL;
     if (outCount) *outCount = 0;
-    if (!holder || !outIds || !outCount) return NO;
+    if (!holder || (uintptr_t)holder <= 0x100000000ULL || (uintptr_t)holder >= 0x0000800000000000ULL || (((uintptr_t)holder & 7) != 0) || !outIds || !outCount) return NO;
 
     ptrdiff_t selOff = *(ptrdiff_t *)(0x103332390ULL + slide);
     const uint8_t *selSlot = (const uint8_t *)holder + selOff;
@@ -10749,7 +10749,7 @@ static BOOL AMReadHolderSelectedIds(void *holder, intptr_t slide, uint64_t **out
         *outIds = buf;
         *outCount = 1;
         return YES;
-    } else if (kind == 1 && rawVal != 0) {
+    } else if (kind == 1 && rawVal > 0x100000000ULL && rawVal < 0x0000800000000000ULL && ((rawVal & 7) == 0)) {
         // Multi selection: rawVal is Swift._ContiguousArrayStorage<ElementId> *
         const uint8_t *arr = (const uint8_t *)rawVal;
         int64_t cnt = *(const int64_t *)(arr + 0x10);
@@ -28063,7 +28063,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.05-1";
+                static NSString *const kAMModBuildVersion = @"2026.12.05-2";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
