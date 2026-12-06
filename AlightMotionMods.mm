@@ -22037,17 +22037,19 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
     }
     writer.shouldOptimizeForNetworkUse = NO;
 
-    int64_t targetBps = (int64_t)llround((double)dstW * (double)dstH * ci.fps * 0.28);
-    if (targetBps < 8000000) targetBps = 8000000;
-    if (targetBps > 50000000) targetBps = 50000000;
+    int64_t targetBps = (int64_t)llround((double)dstW * (double)dstH * ci.fps * 0.22);
+    if (targetBps < 6000000) targetBps = 6000000;
+    if (targetBps > 25000000) targetBps = 25000000;
 
+    // Use HEVC above 2048px (avoids H.264 4K/portrait level rejections on iOS VideoToolbox) and omit
+    // hard-coded profile level so VideoToolbox auto-selects a valid level for any aspect ratio/fps.
+    AVVideoCodecType chosenCodec = (MAX(dstW, dstH) > 2048) ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264;
     NSDictionary *vWriterSettings = @{
-        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoCodecKey: chosenCodec,
         AVVideoWidthKey: @(dstW),
         AVVideoHeightKey: @(dstH),
         AVVideoCompressionPropertiesKey: @{
             AVVideoAverageBitRateKey: @(targetBps),
-            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
             AVVideoAllowFrameReorderingKey: @NO,
         },
     };
@@ -22073,21 +22075,25 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
     AVAssetReaderTrackOutput *aOut = nil;
     AVAssetWriterInput *aIn = nil;
     if (compA) {
-        double sampleRate = 48000.0;
         NSInteger channels = 2;
         NSArray *descs = srcATrack.formatDescriptions;
         if (descs.count > 0) {
             CMAudioFormatDescriptionRef fmt = (__bridge CMAudioFormatDescriptionRef)descs.firstObject;
             const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-            if (asbd) {
-                if (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 96000.0) sampleRate = asbd->mSampleRate;
-                if (asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) channels = (NSInteger)asbd->mChannelsPerFrame;
-            }
+            if (asbd && asbd->mChannelsPerFrame == 1) channels = 1;
         }
+        // Standardize to 48kHz + explicit Mono/Stereo layout + valid AAC bitrate so iOS AAC encoder never rejects odd tracks
+        const double sampleRate = 48000.0;
+        const NSInteger audioBitrate = (channels == 1) ? 96000 : 192000;
+        AudioChannelLayout acl = {};
+        acl.mChannelLayoutTag = (channels == 1) ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo;
+        NSData *aclData = [NSData dataWithBytes:&acl length:sizeof(acl)];
+
         AVAssetReaderTrackOutput *candAOut = [[AVAssetReaderTrackOutput alloc] initWithTrack:compA outputSettings:@{
             AVFormatIDKey: @(kAudioFormatLinearPCM),
             AVSampleRateKey: @(sampleRate),
             AVNumberOfChannelsKey: @(channels),
+            AVChannelLayoutKey: aclData,
             AVLinearPCMBitDepthKey: @16,
             AVLinearPCMIsBigEndianKey: @NO,
             AVLinearPCMIsFloatKey: @NO,
@@ -22098,7 +22104,8 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
             AVFormatIDKey: @(kAudioFormatMPEG4AAC),
             AVSampleRateKey: @(sampleRate),
             AVNumberOfChannelsKey: @(channels),
-            AVEncoderBitRateKey: @256000,
+            AVChannelLayoutKey: aclData,
+            AVEncoderBitRateKey: @(audioBitrate),
         }];
         candAIn.expectsMediaDataInRealTime = NO;
         if ([reader canAddOutput:candAOut] && [writer canAddInput:candAIn]) {
@@ -22109,8 +22116,17 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
         }
     }
 
+    auto formatWriterErr = ^NSError *(NSString *fallback, NSError *rawErr) {
+        if (!rawErr) return [NSError errorWithDomain:@"AMUpscale" code:25 userInfo:@{NSLocalizedDescriptionKey: fallback}];
+        NSError *under = rawErr.userInfo[NSUnderlyingErrorKey];
+        NSString *msg = under
+            ? [NSString stringWithFormat:@"%@ (%ld/%ld)", rawErr.localizedDescription ?: fallback, (long)rawErr.code, (long)under.code]
+            : [NSString stringWithFormat:@"%@ (%ld)", rawErr.localizedDescription ?: fallback, (long)rawErr.code];
+        return [NSError errorWithDomain:@"AMUpscale" code:rawErr.code userInfo:@{NSLocalizedDescriptionKey: msg}];
+    };
+
     if (![writer startWriting] || ![reader startReading]) {
-        NSError *e = writer.error ?: reader.error ?: [NSError errorWithDomain:@"AMUpscale" code:18 userInfo:@{NSLocalizedDescriptionKey: @"Could not start video upscale pipeline."}];
+        NSError *e = formatWriterErr(@"Could not start video upscale pipeline.", writer.error ?: reader.error);
         [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
         if (outErr) *outErr = e;
         return nil;
@@ -22119,6 +22135,8 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
 
     BOOL vDone = NO;
     BOOL aDone = (aIn == nil || aOut == nil);
+    BOOL hasAppendedVideo = NO;
+    BOOL hasAppendedAudio = NO;
     CMTime lastVideoPTS = kCMTimeZero;
     CMTime lastAudioPTS = kCMTimeZero;
     int frameIdx = 0;
@@ -22136,7 +22154,7 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
         }
         if (writer.status != AVAssetWriterStatusWriting) {
             failed = YES;
-            loopErr = writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:19 userInfo:@{NSLocalizedDescriptionKey: @"Video encoder stopped unexpectedly."}];
+            loopErr = formatWriterErr(@"Video encoder stopped unexpectedly.", writer.error);
             break;
         }
 
@@ -22145,13 +22163,21 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
                 CMSampleBufferRef aSample = [aOut copyNextSampleBuffer];
                 if (aSample) {
                     CMTime aPts = CMSampleBufferGetPresentationTimeStamp(aSample);
-                    if (CMTIME_IS_NUMERIC(aPts)) lastAudioPTS = aPts;
-                    BOOL aOk = [aIn appendSampleBuffer:aSample];
-                    CFRelease(aSample);
-                    if (!aOk) {
-                        failed = YES;
-                        loopErr = writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:20 userInfo:@{NSLocalizedDescriptionKey: @"Audio mux failed."}];
-                        break;
+                    BOOL skipAudio = (!CMTIME_IS_NUMERIC(aPts) ||
+                                      CMTimeCompare(aPts, kCMTimeZero) < 0 ||
+                                      (hasAppendedAudio && CMTimeCompare(aPts, lastAudioPTS) <= 0));
+                    if (skipAudio) {
+                        CFRelease(aSample);
+                    } else {
+                        BOOL aOk = [aIn appendSampleBuffer:aSample];
+                        CFRelease(aSample);
+                        if (!aOk) {
+                            failed = YES;
+                            loopErr = formatWriterErr(@"Audio encode failed.", writer.error);
+                            break;
+                        }
+                        lastAudioPTS = aPts;
+                        hasAppendedAudio = YES;
                     }
                 } else {
                     [aIn markAsFinished];
@@ -22172,9 +22198,21 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
 
                 CMTime pts = CMSampleBufferGetPresentationTimeStamp(vSample);
                 CVImageBufferRef srcPB = CMSampleBufferGetImageBuffer(vSample);
-                if (!srcPB) {
+                if (!srcPB || !CMTIME_IS_NUMERIC(pts)) {
                     CFRelease(vSample);
                     continue;
+                }
+                // Guard against negative or duplicate/non-monotonic PTS from trimmed AVMutableComposition
+                if (CMTimeCompare(pts, kCMTimeZero) < 0) {
+                    if (!hasAppendedVideo) {
+                        pts = kCMTimeZero;
+                    } else {
+                        CFRelease(vSample);
+                        continue;
+                    }
+                }
+                if (hasAppendedVideo && CMTimeCompare(pts, lastVideoPTS) <= 0) {
+                    pts = CMTimeAdd(lastVideoPTS, CMTimeMake(1, 600));
                 }
 
                 CVPixelBufferLockBaseAddress(srcPB, kCVPixelBufferLock_ReadOnly);
@@ -22243,11 +22281,12 @@ static NSURL * _Nullable AMRunAnimeVideoUpscalerWithModel(const AMVisualLayerMed
                 CVPixelBufferRelease(dstPB);
                 if (!appended) {
                     failed = YES;
-                    loopErr = writer.error ?: [NSError errorWithDomain:@"AMUpscale" code:22 userInfo:@{NSLocalizedDescriptionKey: @"Failed to encode upscaled frame."}];
+                    loopErr = formatWriterErr(@"Failed to encode upscaled frame.", writer.error);
                     break;
                 }
 
-                if (CMTIME_IS_NUMERIC(pts)) lastVideoPTS = pts;
+                lastVideoPTS = pts;
+                hasAppendedVideo = YES;
                 frameIdx++;
 
                 // Capture first upscaled frame for Before/After comparison preview
@@ -29607,7 +29646,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.05-6";
+                static NSString *const kAMModBuildVersion = @"2026.12.05-7";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
