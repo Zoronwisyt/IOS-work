@@ -148,6 +148,8 @@ static volatile BOOL gAMPreviewPlayerPaused = YES;
 
 static NSCache<NSString *, id<MTLLibrary>> *gAMPreviewShaderLibCache = nil;
 static NSCache<NSString *, id<MTLRenderPipelineState>> *gAMPreviewPipelineCache = nil;
+static NSCache<NSString *, id<MTLComputePipelineState>> *gAMPreviewComputePipelineCache = nil;
+static NSCache<NSString *, id<MTLSamplerState>> *gAMPreviewSamplerCache = nil;
 static os_unfair_lock gAMPreviewShaderCacheLock = OS_UNFAIR_LOCK_INIT;
 
 static os_unfair_lock gAMPrivateHeapLock = OS_UNFAIR_LOCK_INIT;
@@ -169,10 +171,16 @@ static const void *kAMShaderFuncTagKey = &kAMShaderFuncTagKey;
 static const void *kAMShaderLibFuncCacheKey = &kAMShaderLibFuncCacheKey;
 
 static IMP gOrigAVPlayerSetRate = NULL;
+static IMP gOrigAVPlayerPlay = NULL;
+static IMP gOrigAVPlayerPause = NULL;
+static IMP gOrigAVPlayerPlayAtRate = NULL;
 static IMP gOrigCADisplayLinkWithTarget = NULL;
 static IMP gOrigMTLNewLibSync = NULL;
 static IMP gOrigMTLNewLibAsync = NULL;
 static IMP gOrigMTLNewRenderPipelineSync = NULL;
+static IMP gOrigMTLNewComputePipelineSync = NULL;
+static IMP gOrigMTLNewSamplerState = NULL;
+static IMP gOrigMTLNewCommandQueue = NULL;
 static IMP gOrigMTLNewTextureWithDesc = NULL;
 static IMP gOrigMTKNewTexCGImage = NULL;
 
@@ -235,6 +243,8 @@ static void AMPurgeMetalEngineCaches(BOOL releaseHeap, BOOL clearPipelines) {
         os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
         @try {
             [gAMPreviewPipelineCache removeAllObjects];
+            [gAMPreviewComputePipelineCache removeAllObjects];
+            [gAMPreviewSamplerCache removeAllObjects];
             [gAMPreviewShaderLibCache removeAllObjects];
         } @finally {
             os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
@@ -592,6 +602,112 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
     return rps;
 }
 
+typedef id<MTLComputePipelineState> (*AMOrigMTLNewComputePSFn)(id, SEL, id<MTLFunction>, NSError **) NS_RETURNS_RETAINED;
+static id<MTLComputePipelineState> AMHook_mtlNewComputePipelineSync(id self, SEL _cmd, id<MTLFunction> fn, NSError **error) NS_RETURNS_RETAINED {
+    NSString *key = nil;
+    if (gAMPreviewComputePipelineCache && fn) {
+        @try {
+            NSString *fnTag = objc_getAssociatedObject(fn, kAMShaderFuncTagKey);
+            if (fnTag.length > 0) {
+                key = [NSString stringWithFormat:@"%lx|%@", (unsigned long)(uintptr_t)(__bridge void *)self, fnTag];
+                id<MTLComputePipelineState> cached = nil;
+                os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+                @try {
+                    cached = [gAMPreviewComputePipelineCache objectForKey:key];
+                } @finally {
+                    os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+                }
+                if (cached) {
+                    return cached;
+                }
+            }
+        } @catch (__unused NSException *ex) {
+            key = nil;
+        }
+    }
+    id<MTLComputePipelineState> cps = gOrigMTLNewComputePipelineSync
+        ? ((AMOrigMTLNewComputePSFn)gOrigMTLNewComputePipelineSync)(self, _cmd, fn, error)
+        : nil;
+    if (cps && key && gAMPreviewComputePipelineCache) {
+        @try {
+            os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+            @try {
+                [gAMPreviewComputePipelineCache setObject:cps forKey:key];
+            } @finally {
+                os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    return cps;
+}
+
+typedef id<MTLSamplerState> (*AMOrigMTLNewSamplerFn)(id, SEL, MTLSamplerDescriptor *) NS_RETURNS_RETAINED;
+static id<MTLSamplerState> AMHook_mtlNewSamplerState(id self, SEL _cmd, MTLSamplerDescriptor *desc) NS_RETURNS_RETAINED {
+    NSString *key = nil;
+    if (gAMPreviewSamplerCache && desc && !desc.supportArgumentBuffers) {
+        @try {
+            uint32_t lodMinBits = 0, lodMaxBits = 0;
+            float lmin = desc.lodMinClamp;
+            float lmax = desc.lodMaxClamp;
+            memcpy(&lodMinBits, &lmin, sizeof(uint32_t));
+            memcpy(&lodMaxBits, &lmax, sizeof(uint32_t));
+            NSUInteger borderCol = [desc respondsToSelector:@selector(borderColor)] ? (NSUInteger)desc.borderColor : 0;
+            key = [NSString stringWithFormat:@"%lx|%lu:%lu:%lu:%lu|%lu:%lu:%lu:%lu|%d:%u:%u:%lu",
+                (unsigned long)(uintptr_t)(__bridge void *)self,
+                (unsigned long)desc.minFilter,
+                (unsigned long)desc.magFilter,
+                (unsigned long)desc.mipFilter,
+                (unsigned long)desc.maxAnisotropy,
+                (unsigned long)desc.sAddressMode,
+                (unsigned long)desc.tAddressMode,
+                (unsigned long)desc.rAddressMode,
+                (unsigned long)borderCol,
+                desc.normalizedCoordinates ? 1 : 0,
+                lodMinBits,
+                lodMaxBits,
+                (unsigned long)desc.compareFunction];
+            id<MTLSamplerState> cached = nil;
+            os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+            @try {
+                cached = [gAMPreviewSamplerCache objectForKey:key];
+            } @finally {
+                os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+            }
+            if (cached) {
+                return cached;
+            }
+        } @catch (__unused NSException *ex) {
+            key = nil;
+        }
+    }
+    id<MTLSamplerState> ss = gOrigMTLNewSamplerState
+        ? ((AMOrigMTLNewSamplerFn)gOrigMTLNewSamplerState)(self, _cmd, desc)
+        : nil;
+    if (ss && key && gAMPreviewSamplerCache) {
+        @try {
+            os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+            @try {
+                [gAMPreviewSamplerCache setObject:ss forKey:key];
+            } @finally {
+                os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    return ss;
+}
+
+typedef id<MTLCommandQueue> (*AMOrigMTLNewCommandQueueFn)(id, SEL) NS_RETURNS_RETAINED;
+static id<MTLCommandQueue> AMHook_mtlNewCommandQueue(id self, SEL _cmd) NS_RETURNS_RETAINED {
+    id<MTLDevice> dev = (id<MTLDevice>)self;
+    if ([dev respondsToSelector:@selector(newCommandQueueWithMaxCommandBufferCount:)]) {
+        id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:256];
+        if (q) return q;
+    }
+    return gOrigMTLNewCommandQueue
+        ? ((AMOrigMTLNewCommandQueueFn)gOrigMTLNewCommandQueue)(self, _cmd)
+        : nil;
+}
+
 static id<MTLHeap> AMGetOrCreatePrivateScratchHeapLocked(id<MTLDevice> dev, NSUInteger *outHeapSize) {
     if (gAMPrivateScratchHeap && gAMPrivateScratchHeapDev == dev) {
         if (outHeapSize) *outHeapSize = gAMPrivateScratchHeapSize;
@@ -609,7 +725,9 @@ static id<MTLHeap> AMGetOrCreatePrivateScratchHeapLocked(id<MTLDevice> dev, NSUI
     }
     unsigned long long physMem = [NSProcessInfo processInfo].physicalMemory;
     NSUInteger targetSize = 32U * 1024U * 1024U;
-    if (physMem > 4800000000ULL) {
+    if (physMem > 5400000000ULL && avail >= (512ULL * 1024ULL * 1024ULL)) {
+        targetSize = 80U * 1024U * 1024U;
+    } else if (physMem > 4800000000ULL) {
         targetSize = 64U * 1024U * 1024U;
     } else if (physMem > 3700000000ULL) {
         targetSize = 48U * 1024U * 1024U;
@@ -731,7 +849,7 @@ static void AMApplyDisplayLinkRate(CADisplayLink *dl) {
                 dl.preferredFrameRateRange = CAFrameRateRangeMake(15.0f, 30.0f, 30.0f);
             } else if (isProMotion) {
                 if (playing) {
-                    dl.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
+                    dl.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 120.0f, 60.0f);
                 } else {
                     dl.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 120.0f, 120.0f);
                 }
@@ -803,13 +921,9 @@ static void *AMHook_initWithPlayerItem(void *selfPtr, SEL _cmd, AVPlayerItem *it
 
 static volatile int64_t gAMCompositorStartCount = 0;
 
-static void AMHook_avPlayerSetRate(id self, SEL _cmd, float rate) {
-    if (gOrigAVPlayerSetRate) {
-        ((void (*)(id, SEL, float))gOrigAVPlayerSetRate)(self, _cmd, rate);
-    }
-    AVPlayer *p = (AVPlayer *)self;
+static void AMUpdatePreviewPlayerPausedState(AVPlayer *p, BOOL newPaused) {
+    if (!p) return;
     if (p == gActivePreviewPlayer || AMItemUsesAMCompositor(p.currentItem)) {
-        BOOL newPaused = (rate == 0.0f);
         if (newPaused != gAMPreviewPlayerPaused) {
             gAMPreviewPlayerPaused = newPaused;
             if (gAMPreviewMaxScreenFPS >= 90) {
@@ -817,6 +931,35 @@ static void AMHook_avPlayerSetRate(id self, SEL _cmd, float rate) {
             }
         }
     }
+}
+
+static void AMHook_avPlayerSetRate(id self, SEL _cmd, float rate) {
+    if (gOrigAVPlayerSetRate) {
+        ((void (*)(id, SEL, float))gOrigAVPlayerSetRate)(self, _cmd, rate);
+    }
+    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, (rate == 0.0f));
+}
+
+static void AMHook_avPlayerPlay(id self, SEL _cmd) {
+    if (gOrigAVPlayerPlay) {
+        ((void (*)(id, SEL))gOrigAVPlayerPlay)(self, _cmd);
+    }
+    AVPlayer *p = (AVPlayer *)self;
+    AMUpdatePreviewPlayerPausedState(p, (p.rate == 0.0f));
+}
+
+static void AMHook_avPlayerPause(id self, SEL _cmd) {
+    if (gOrigAVPlayerPause) {
+        ((void (*)(id, SEL))gOrigAVPlayerPause)(self, _cmd);
+    }
+    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, YES);
+}
+
+static void AMHook_avPlayerPlayAtRate(id self, SEL _cmd, float rate) {
+    if (gOrigAVPlayerPlayAtRate) {
+        ((void (*)(id, SEL, float))gOrigAVPlayerPlayAtRate)(self, _cmd, rate);
+    }
+    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, (rate == 0.0f));
 }
 
 static void AMInstallPreviewEngineOptimizer(void) {
@@ -831,9 +974,13 @@ static void AMInstallPreviewEngineOptimizer(void) {
         }
 
         gAMPreviewShaderLibCache = [[NSCache alloc] init];
-        gAMPreviewShaderLibCache.countLimit = 256;
+        gAMPreviewShaderLibCache.countLimit = 384;
         gAMPreviewPipelineCache = [[NSCache alloc] init];
-        gAMPreviewPipelineCache.countLimit = 320;
+        gAMPreviewPipelineCache.countLimit = 512;
+        gAMPreviewComputePipelineCache = [[NSCache alloc] init];
+        gAMPreviewComputePipelineCache.countLimit = 128;
+        gAMPreviewSamplerCache = [[NSCache alloc] init];
+        gAMPreviewSamplerCache.countLimit = 64;
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification
@@ -868,6 +1015,20 @@ static void AMInstallPreviewEngineOptimizer(void) {
         Method mRate = class_getInstanceMethod(avPlayerCls, @selector(setRate:));
         if (mRate) {
             gOrigAVPlayerSetRate = method_setImplementation(mRate, (IMP)AMHook_avPlayerSetRate);
+        }
+        Method mPlay = class_getInstanceMethod(avPlayerCls, @selector(play));
+        if (mPlay) {
+            gOrigAVPlayerPlay = method_setImplementation(mPlay, (IMP)AMHook_avPlayerPlay);
+        }
+        Method mPause = class_getInstanceMethod(avPlayerCls, @selector(pause));
+        if (mPause) {
+            gOrigAVPlayerPause = method_setImplementation(mPause, (IMP)AMHook_avPlayerPause);
+        }
+        if (@available(iOS 10.0, *)) {
+            Method mPlayAtRate = class_getInstanceMethod(avPlayerCls, @selector(playImmediatelyAtRate:));
+            if (mPlayAtRate) {
+                gOrigAVPlayerPlayAtRate = method_setImplementation(mPlayAtRate, (IMP)AMHook_avPlayerPlayAtRate);
+            }
         }
 
         // Dynamic ProMotion / Thermal CADisplayLink frame pacing (120Hz edit/scrub, 60Hz playback, 30Hz Critical/LPM)
@@ -908,6 +1069,18 @@ static void AMInstallPreviewEngineOptimizer(void) {
                 Method mRPS = class_getInstanceMethod(devCls, @selector(newRenderPipelineStateWithDescriptor:error:));
                 if (mRPS) {
                     gOrigMTLNewRenderPipelineSync = method_setImplementation(mRPS, (IMP)AMHook_mtlNewRenderPipelineSync);
+                }
+                Method mCPS = class_getInstanceMethod(devCls, @selector(newComputePipelineStateWithFunction:error:));
+                if (mCPS) {
+                    gOrigMTLNewComputePipelineSync = method_setImplementation(mCPS, (IMP)AMHook_mtlNewComputePipelineSync);
+                }
+                Method mSamp = class_getInstanceMethod(devCls, @selector(newSamplerStateWithDescriptor:));
+                if (mSamp) {
+                    gOrigMTLNewSamplerState = method_setImplementation(mSamp, (IMP)AMHook_mtlNewSamplerState);
+                }
+                Method mQueue = class_getInstanceMethod(devCls, @selector(newCommandQueue));
+                if (mQueue) {
+                    gOrigMTLNewCommandQueue = method_setImplementation(mQueue, (IMP)AMHook_mtlNewCommandQueue);
                 }
                 Method mTex = class_getInstanceMethod(devCls, @selector(newTextureWithDescriptor:));
                 if (mTex) {
@@ -1105,13 +1278,13 @@ static void AMAdaptiveResRecordFinish(id request, BOOL isExport) {
     if (curDiv < 1 || curDiv > 4) curDiv = 1;
     NSInteger newDiv = curDiv;
 
-    double slowThresh = thermalTight ? 21.0 : 27.0;
-    double spikeThresh = thermalTight ? 42.0 : 52.0;
+    double slowThresh = thermalTight ? 19.0 : 23.0;
+    double spikeThresh = thermalTight ? 36.0 : 44.0;
     double fastThresh = (curDiv <= 2) ? (thermalTight ? 8.5 : 10.5) : (thermalTight ? 10.5 : 13.0);
 
     if (curDiv < 4) {
         if (frameMs >= spikeThresh) {
-            if (gAMAdaptiveLastStepNs == 0 || (nowNs - gAMAdaptiveLastStepNs) >= 180000000ULL) {
+            if (gAMAdaptiveLastStepNs == 0 || (nowNs - gAMAdaptiveLastStepNs) >= 150000000ULL) {
                 newDiv = curDiv + 1;
                 gAMAdaptiveSlowStreak = 0;
                 gAMAdaptiveFastStreak = 0;
@@ -1121,7 +1294,7 @@ static void AMAdaptiveResRecordFinish(id request, BOOL isExport) {
         } else if (frameMs >= slowThresh || gAMAdaptiveEmaMs >= slowThresh) {
             gAMAdaptiveSlowStreak++;
             gAMAdaptiveFastStreak = 0;
-            if (gAMAdaptiveSlowStreak >= 2 && (gAMAdaptiveLastStepNs == 0 || (nowNs - gAMAdaptiveLastStepNs) >= 220000000ULL)) {
+            if (gAMAdaptiveSlowStreak >= 2 && (gAMAdaptiveLastStepNs == 0 || (nowNs - gAMAdaptiveLastStepNs) >= 180000000ULL)) {
                 newDiv = curDiv + 1;
                 gAMAdaptiveSlowStreak = 0;
                 gAMAdaptiveEmaMs = frameMs * 0.60;
@@ -1211,6 +1384,8 @@ static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
     }
 }
 
+static void AMCompositorFinishInFlightRequest(id req);
+
 static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef frame) {
     BOOL isExport = NO;
     if (frame) {
@@ -1228,6 +1403,7 @@ static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef fram
     if (gOrigAVCompReqFinishFrame) {
         ((void (*)(id, SEL, CVPixelBufferRef))gOrigAVCompReqFinishFrame)(self, _cmd, frame);
     }
+    AMCompositorFinishInFlightRequest(self);
     AMNotifyCompositorRequestFinished();
 }
 
@@ -1236,6 +1412,7 @@ static void AMHook_avCompReqFinishCancel(id self, SEL _cmd) {
     if (gOrigAVCompReqFinishCancel) {
         ((void (*)(id, SEL))gOrigAVCompReqFinishCancel)(self, _cmd);
     }
+    AMCompositorFinishInFlightRequest(self);
     // Do not clear gAMLiveRedrawInFlight on cancel: a cancelled stale request must not
     // interrupt the newer in-flight frame (the 85ms safety watchdog handles any dropped frame).
 }
@@ -1245,6 +1422,7 @@ static void AMHook_avCompReqFinishError(id self, SEL _cmd, NSError *err) {
     if (gOrigAVCompReqFinishError) {
         ((void (*)(id, SEL, NSError *))gOrigAVCompReqFinishError)(self, _cmd, err);
     }
+    AMCompositorFinishInFlightRequest(self);
     AMNotifyCompositorRequestFinished();
 }
 
@@ -1342,10 +1520,48 @@ static void AMRequestCoalescedPreviewRedraw(void) {
 }
 
 static IMP gOrigStartVideoCompReq = NULL;
+static IMP gOrigCancelAllPendingCompReqs = NULL;
 static ptrdiff_t gCompImplOffset = -1;
 static ptrdiff_t gDynaResOffset = -1;
 static ptrdiff_t gAccumValOffset = -1;
 static Class gCompositorMetalClass = Nil;
+
+static const void *kAMCompositorQueueStateKey = &kAMCompositorQueueStateKey;
+static const void *kAMReqQueueStateKey = &kAMReqQueueStateKey;
+static os_unfair_lock gAMCompositorStateAttachLock = OS_UNFAIR_LOCK_INIT;
+
+@interface AMCompositorPreviewQueueState : NSObject {
+@public
+    os_unfair_lock _lock;
+    __weak id _compositor;
+    AVAsynchronousVideoCompositionRequest *_inFlightReq;
+    uint64_t _inFlightStartNs;
+    AVAsynchronousVideoCompositionRequest *_pendingReq;
+}
+@end
+
+@implementation AMCompositorPreviewQueueState
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+@end
+
+static AMCompositorPreviewQueueState *AMGetOrCreateCompositorQueueState(id comp) {
+    if (!comp) return nil;
+    os_unfair_lock_lock(&gAMCompositorStateAttachLock);
+    AMCompositorPreviewQueueState *state = objc_getAssociatedObject(comp, kAMCompositorQueueStateKey);
+    if (!state) {
+        state = [[AMCompositorPreviewQueueState alloc] init];
+        state->_compositor = comp;
+        objc_setAssociatedObject(comp, kAMCompositorQueueStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    os_unfair_lock_unlock(&gAMCompositorStateAttachLock);
+    return state;
+}
 
 static void AMResolveCompositorOffsets(Class compClass) {
     static dispatch_once_t onceToken;
@@ -1362,23 +1578,9 @@ static void AMResolveCompositorOffsets(Class compClass) {
     });
 }
 
-static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
-    __atomic_add_fetch(&gAMCompositorStartCount, 1, __ATOMIC_RELAXED);
-    AMResolveCompositorOffsets(object_getClass(self));
-    BOOL isExportRequest = NO;
-    if ([request isKindOfClass:[AVAsynchronousVideoCompositionRequest class]]) {
-        @try {
-            AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)request;
-            if (req.renderContext && req.renderContext.highQualityRendering) {
-                isExportRequest = YES;
-            }
-        } @catch (__unused NSException *ex) {}
-    }
-    if (!isExportRequest && gPreviewAdaptiveMode) {
-        AMAdaptiveResRecordStart(request);
-    }
+static void AMApplyCompositorPreviewDivisor(id comp, BOOL isExportRequest) {
     if (gCompImplOffset >= 0 && gDynaResOffset >= 0 && gAccumValOffset >= 0 && gCompositorMetalClass != Nil) {
-        void *compImplPtr = *(void **)((uint8_t *)(__bridge void *)self + gCompImplOffset);
+        void *compImplPtr = *(void **)((uint8_t *)(__bridge void *)comp + gCompImplOffset);
         if (compImplPtr != NULL) {
             id compObj = (__bridge id)compImplPtr;
             if (object_getClass(compObj) == gCompositorMetalClass) {
@@ -1391,8 +1593,120 @@ static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
             }
         }
     }
+}
+
+static void AMDispatchCompositorPreviewRequestNow(id comp, id req) {
+    if (!comp || !req) return;
+    if (gPreviewAdaptiveMode) {
+        AMAdaptiveResRecordStart(req);
+    }
+    AMApplyCompositorPreviewDivisor(comp, NO);
     if (gOrigStartVideoCompReq) {
-        ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(self, _cmd, request);
+        ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(comp, @selector(startVideoCompositionRequest:), req);
+    }
+}
+
+static void AMCompositorFinishInFlightRequest(id req) {
+    if (!req) return;
+    AMCompositorPreviewQueueState *state = objc_getAssociatedObject(req, kAMReqQueueStateKey);
+    if (!state) return;
+    objc_setAssociatedObject(req, kAMReqQueueStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    AVAsynchronousVideoCompositionRequest *nextReq = nil;
+    id comp = nil;
+    os_unfair_lock_lock(&state->_lock);
+    if (state->_inFlightReq == req) {
+        state->_inFlightReq = nil;
+        state->_inFlightStartNs = 0;
+        nextReq = state->_pendingReq;
+        state->_pendingReq = nil;
+        if (nextReq) {
+            state->_inFlightReq = nextReq;
+            state->_inFlightStartNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            comp = state->_compositor;
+        }
+    }
+    os_unfair_lock_unlock(&state->_lock);
+
+    if (nextReq) {
+        if (comp) {
+            objc_setAssociatedObject(nextReq, kAMReqQueueStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            AMDispatchCompositorPreviewRequestNow(comp, nextReq);
+        } else {
+            [nextReq finishCancelledRequest];
+        }
+    }
+}
+
+static void AMHook_cancelAllPendingVideoCompositionRequests(id self, SEL _cmd) {
+    if (gOrigCancelAllPendingCompReqs) {
+        ((void (*)(id, SEL))gOrigCancelAllPendingCompReqs)(self, _cmd);
+    }
+    AMCompositorPreviewQueueState *state = objc_getAssociatedObject(self, kAMCompositorQueueStateKey);
+    if (!state) return;
+    AVAsynchronousVideoCompositionRequest *pending = nil;
+    os_unfair_lock_lock(&state->_lock);
+    pending = state->_pendingReq;
+    state->_pendingReq = nil;
+    os_unfair_lock_unlock(&state->_lock);
+    if (pending) {
+        [pending finishCancelledRequest];
+    }
+}
+
+static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
+    __atomic_add_fetch(&gAMCompositorStartCount, 1, __ATOMIC_RELAXED);
+    AMResolveCompositorOffsets(object_getClass(self));
+    BOOL isAvReq = [request isKindOfClass:[AVAsynchronousVideoCompositionRequest class]];
+    BOOL isExportRequest = NO;
+    if (isAvReq) {
+        @try {
+            AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)request;
+            if (req.renderContext && req.renderContext.highQualityRendering) {
+                isExportRequest = YES;
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    if (isExportRequest || !isAvReq) {
+        AMApplyCompositorPreviewDivisor(self, isExportRequest);
+        if (gOrigStartVideoCompReq) {
+            ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(self, _cmd, request);
+        }
+        return;
+    }
+
+    AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)request;
+    AMCompositorPreviewQueueState *state = AMGetOrCreateCompositorQueueState(self);
+    if (!state) {
+        AMDispatchCompositorPreviewRequestNow(self, req);
+        return;
+    }
+
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    BOOL dispatchNow = NO;
+    AVAsynchronousVideoCompositionRequest *superseded = nil;
+    os_unfair_lock_lock(&state->_lock);
+    if (state->_inFlightReq != nil && state->_inFlightStartNs > 0 && nowNs > state->_inFlightStartNs &&
+        (nowNs - state->_inFlightStartNs) > 1200000000ULL) {
+        state->_inFlightReq = nil;
+        state->_inFlightStartNs = 0;
+    }
+    if (state->_inFlightReq == nil) {
+        state->_inFlightReq = req;
+        state->_inFlightStartNs = nowNs;
+        dispatchNow = YES;
+    } else {
+        superseded = state->_pendingReq;
+        state->_pendingReq = req;
+    }
+    os_unfair_lock_unlock(&state->_lock);
+
+    if (superseded) {
+        [superseded finishCancelledRequest];
+    }
+    if (dispatchNow) {
+        objc_setAssociatedObject(req, kAMReqQueueStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        AMDispatchCompositorPreviewRequestNow(self, req);
     }
 }
 
@@ -10265,6 +10579,7 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
 }
 
 - (void)tick {
+    if (gAMInProjectEditor && !gAMPreviewPlayerPaused) return;
     UIWindow *win = AMKeyWindow();
     if (!win) return;
     BOOL inEditor = (win.rootViewController != nil) && AMVCTreeContainsEditor(win.rootViewController, 0);
@@ -29327,6 +29642,20 @@ static void AlightMotionModsInit(void) {
                     @"startVideoCompositionRequest:",
                     (IMP)AMHook_startVideoCompositionRequest,
                     &gOrigStartVideoCompReq);
+    {
+        Class compCls = NSClassFromString(@"_TtC12AlightMotion12AMCompositor");
+        SEL cancelSel = @selector(cancelAllPendingVideoCompositionRequests);
+        if (compCls) {
+            if (class_getInstanceMethod(compCls, cancelSel)) {
+                AMSwizzleMethod(@"_TtC12AlightMotion12AMCompositor",
+                                @"cancelAllPendingVideoCompositionRequests",
+                                (IMP)AMHook_cancelAllPendingVideoCompositionRequests,
+                                &gOrigCancelAllPendingCompReqs);
+            } else {
+                class_addMethod(compCls, cancelSel, (IMP)AMHook_cancelAllPendingVideoCompositionRequests, "v@:");
+            }
+        }
+    }
     AMSwizzleMethod(@"AVAsynchronousVideoCompositionRequest",
                     @"finishWithComposedVideoFrame:",
                     (IMP)AMHook_avCompReqFinishFrame,
@@ -29646,7 +29975,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.05-7";
+                static NSString *const kAMModBuildVersion = @"2026.12.10-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
