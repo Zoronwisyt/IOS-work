@@ -426,6 +426,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
         else if ([source containsString:@"amTimeSliceFastMagic"]) customKind = 2;
         else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
         else if ([source containsString:@"amRSMBMagic"]) customKind = 4;
+        else if ([source containsString:@"amGlitchifyMagic"]) customKind = 5;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -484,6 +485,7 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
         else if ([source containsString:@"amTimeSliceFastMagic"]) customKind = 2;
         else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
         else if ([source containsString:@"amRSMBMagic"]) customKind = 4;
+        else if ([source containsString:@"amGlitchifyMagic"]) customKind = 5;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -29844,6 +29846,7 @@ static constexpr float kAMDeepGlowMagicFloat     = 246810.25f;
 static constexpr float kAMTimeSliceFastMagicFloat = 246820.25f;
 static constexpr float kAMMBLooksMagicFloat       = 246830.25f;
 static constexpr float kAMRSMBMagicFloat          = 246840.25f;
+static constexpr float kAMGlitchifyMagicFloat     = 246850.25f;
 static constexpr float kAMDGFSigmaScale          = 0.2449489742783178f; // sqrt(0.06)
 static constexpr float kAMDGFGammaToLin          = 2.222222f;
 static constexpr float kAMDGFlinToGamma          = 0.45454545f;
@@ -29854,7 +29857,8 @@ enum AMDGFParamFieldType : uint8_t {
     AMDGF_FT_FLOAT  = 1,
     AMDGF_FT_INT32  = 2,
     AMDGF_FT_BOOL   = 3,
-    AMDGF_FT_FLOAT4 = 4
+    AMDGF_FT_FLOAT4 = 4,
+    AMDGF_FT_FLOAT2 = 5
 };
 
 struct AMDGFFieldSpec {
@@ -29919,6 +29923,26 @@ struct AMRSMBUniformLayout {
     AMDGFFieldSpec quality;
 };
 
+struct AMGlitchifyUniformLayout {
+    BOOL valid = NO;
+    AMDGFFieldSpec magic;
+    AMDGFFieldSpec glitchAmount, glitchSpeed, randomSeed;
+    AMDGFFieldSpec trCompletion, trSoftness, trChannel;
+    AMDGFFieldSpec tfSpeed, tfPos, tfPosWiggle, tfScale, tfScaleWiggle;
+    AMDGFFieldSpec tfCropTL, tfCropBR, tfCropWiggle, tfOpacity, tfBlendMode, tfCompOver;
+    AMDGFFieldSpec chEnable, chSplitMode, chSplitH, chSplitV, chSplitSpeed;
+    AMDGFFieldSpec chScaleAmt, chScaleChan, chScaleVert, chScaleOffset, chScaleSpeed, chBlendMode;
+    AMDGFFieldSpec colEnable, colOffset, colAmount, colOpacity, colBlendMode;
+    AMDGFFieldSpec imgEnable, pxStreak, pxVertSort;
+    AMDGFFieldSpec slAmount, slPos, slOpacity, slBlendMode;
+    AMDGFFieldSpec blkAmount, blkSpeed, blkHSize, blkVSize, blkDir, imgBlendMode;
+    AMDGFFieldSpec compEnable, compMult, compDither, compJpeg;
+    AMDGFFieldSpec advShowNoise, advGain, advLacunarity, advOctaves;
+    AMDGFFieldSpec advRepeatEdge, advSigmoidal, advScaleQuant, advFillGaps;
+    AMDGFFieldSpec advPxUseNoise, advPxCutoff;
+    AMDGFFieldSpec advSlQuality, advSlMaxShift, advSlQuant, advBlkGroup, advWiggleQuant;
+};
+
 struct AMDGFPSORecord {
     const void *psoPtr;
     BOOL blendEnabled;
@@ -29930,6 +29954,7 @@ static AMDGFUniformLayout gAMDeepGlowLayout;
 static AMTSFUniformLayout gAMTimeSliceLayout;
 static AMMBLooksUniformLayout gAMMBLooksLayout;
 static AMRSMBUniformLayout gAMRSMBLayout;
+static AMGlitchifyUniformLayout gAMGlitchifyLayout;
 static AMDGFPSORecord gAMDeepGlowPSOs[32];
 static int gAMDeepGlowPSOCount = 0;
 
@@ -29985,7 +30010,7 @@ static void AMParseACShaderParams(NSString *source, void (^onField)(NSString *na
                    [typeStr isEqualToString:@"uint"] || [typeStr isEqualToString:@"uint32_t"]) {
             sz = 4; align = 4; ftype = AMDGF_FT_INT32;
         } else if ([typeStr isEqualToString:@"float2"] || [typeStr isEqualToString:@"vec2"]) {
-            sz = 8; align = 8;
+            sz = 8; align = 8; ftype = AMDGF_FT_FLOAT2;
         } else if ([typeStr isEqualToString:@"float3"] || [typeStr isEqualToString:@"vec3"] ||
                    [typeStr isEqualToString:@"float4"] || [typeStr isEqualToString:@"vec4"]) {
             sz = 16; align = 16; ftype = AMDGF_FT_FLOAT4;
@@ -30111,6 +30136,87 @@ static void AMCustomShaderRegisterSource(NSString *source, uint8_t kind) {
             parsed.valid = YES;
             os_unfair_lock_lock(&gAMDeepGlowLock);
             gAMRSMBLayout = parsed;
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+        }
+    } else if (kind == 5) {
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        BOOL alreadyValid = gAMGlitchifyLayout.valid;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+        if (alreadyValid) return;
+
+        __block AMGlitchifyUniformLayout parsed;
+        AMParseACShaderParams(source, ^(NSString *n, AMDGFFieldSpec spec) {
+            if      ([n isEqualToString:@"amGlitchifyMagic"]) parsed.magic = spec;
+            else if ([n isEqualToString:@"glitchAmount"])     parsed.glitchAmount = spec;
+            else if ([n isEqualToString:@"glitchSpeed"])      parsed.glitchSpeed = spec;
+            else if ([n isEqualToString:@"randomSeed"])       parsed.randomSeed = spec;
+            else if ([n isEqualToString:@"trCompletion"])     parsed.trCompletion = spec;
+            else if ([n isEqualToString:@"trSoftness"])       parsed.trSoftness = spec;
+            else if ([n isEqualToString:@"trChannel"])        parsed.trChannel = spec;
+            else if ([n isEqualToString:@"tfSpeed"])          parsed.tfSpeed = spec;
+            else if ([n isEqualToString:@"tfPos"])            parsed.tfPos = spec;
+            else if ([n isEqualToString:@"tfPosWiggle"])      parsed.tfPosWiggle = spec;
+            else if ([n isEqualToString:@"tfScale"])          parsed.tfScale = spec;
+            else if ([n isEqualToString:@"tfScaleWiggle"])    parsed.tfScaleWiggle = spec;
+            else if ([n isEqualToString:@"tfCropTL"])         parsed.tfCropTL = spec;
+            else if ([n isEqualToString:@"tfCropBR"])         parsed.tfCropBR = spec;
+            else if ([n isEqualToString:@"tfCropWiggle"])     parsed.tfCropWiggle = spec;
+            else if ([n isEqualToString:@"tfOpacity"])        parsed.tfOpacity = spec;
+            else if ([n isEqualToString:@"tfBlendMode"])      parsed.tfBlendMode = spec;
+            else if ([n isEqualToString:@"tfCompOver"])       parsed.tfCompOver = spec;
+            else if ([n isEqualToString:@"chEnable"])         parsed.chEnable = spec;
+            else if ([n isEqualToString:@"chSplitMode"])      parsed.chSplitMode = spec;
+            else if ([n isEqualToString:@"chSplitH"])         parsed.chSplitH = spec;
+            else if ([n isEqualToString:@"chSplitV"])         parsed.chSplitV = spec;
+            else if ([n isEqualToString:@"chSplitSpeed"])     parsed.chSplitSpeed = spec;
+            else if ([n isEqualToString:@"chScaleAmt"])       parsed.chScaleAmt = spec;
+            else if ([n isEqualToString:@"chScaleChan"])      parsed.chScaleChan = spec;
+            else if ([n isEqualToString:@"chScaleVert"])      parsed.chScaleVert = spec;
+            else if ([n isEqualToString:@"chScaleOffset"])    parsed.chScaleOffset = spec;
+            else if ([n isEqualToString:@"chScaleSpeed"])     parsed.chScaleSpeed = spec;
+            else if ([n isEqualToString:@"chBlendMode"])      parsed.chBlendMode = spec;
+            else if ([n isEqualToString:@"colEnable"])        parsed.colEnable = spec;
+            else if ([n isEqualToString:@"colOffset"])        parsed.colOffset = spec;
+            else if ([n isEqualToString:@"colAmount"])        parsed.colAmount = spec;
+            else if ([n isEqualToString:@"colOpacity"])       parsed.colOpacity = spec;
+            else if ([n isEqualToString:@"colBlendMode"])     parsed.colBlendMode = spec;
+            else if ([n isEqualToString:@"imgEnable"])        parsed.imgEnable = spec;
+            else if ([n isEqualToString:@"pxStreak"])         parsed.pxStreak = spec;
+            else if ([n isEqualToString:@"pxVertSort"])       parsed.pxVertSort = spec;
+            else if ([n isEqualToString:@"slAmount"])         parsed.slAmount = spec;
+            else if ([n isEqualToString:@"slPos"])            parsed.slPos = spec;
+            else if ([n isEqualToString:@"slOpacity"])        parsed.slOpacity = spec;
+            else if ([n isEqualToString:@"slBlendMode"])      parsed.slBlendMode = spec;
+            else if ([n isEqualToString:@"blkAmount"])        parsed.blkAmount = spec;
+            else if ([n isEqualToString:@"blkSpeed"])         parsed.blkSpeed = spec;
+            else if ([n isEqualToString:@"blkHSize"])         parsed.blkHSize = spec;
+            else if ([n isEqualToString:@"blkVSize"])         parsed.blkVSize = spec;
+            else if ([n isEqualToString:@"blkDir"])           parsed.blkDir = spec;
+            else if ([n isEqualToString:@"imgBlendMode"])     parsed.imgBlendMode = spec;
+            else if ([n isEqualToString:@"compEnable"])       parsed.compEnable = spec;
+            else if ([n isEqualToString:@"compMult"])         parsed.compMult = spec;
+            else if ([n isEqualToString:@"compDither"])       parsed.compDither = spec;
+            else if ([n isEqualToString:@"compJpeg"])         parsed.compJpeg = spec;
+            else if ([n isEqualToString:@"advShowNoise"])     parsed.advShowNoise = spec;
+            else if ([n isEqualToString:@"advGain"])          parsed.advGain = spec;
+            else if ([n isEqualToString:@"advLacunarity"])    parsed.advLacunarity = spec;
+            else if ([n isEqualToString:@"advOctaves"])       parsed.advOctaves = spec;
+            else if ([n isEqualToString:@"advRepeatEdge"])    parsed.advRepeatEdge = spec;
+            else if ([n isEqualToString:@"advSigmoidal"])     parsed.advSigmoidal = spec;
+            else if ([n isEqualToString:@"advScaleQuant"])    parsed.advScaleQuant = spec;
+            else if ([n isEqualToString:@"advFillGaps"])      parsed.advFillGaps = spec;
+            else if ([n isEqualToString:@"advPxUseNoise"])    parsed.advPxUseNoise = spec;
+            else if ([n isEqualToString:@"advPxCutoff"])      parsed.advPxCutoff = spec;
+            else if ([n isEqualToString:@"advSlQuality"])     parsed.advSlQuality = spec;
+            else if ([n isEqualToString:@"advSlMaxShift"])    parsed.advSlMaxShift = spec;
+            else if ([n isEqualToString:@"advSlQuant"])       parsed.advSlQuant = spec;
+            else if ([n isEqualToString:@"advBlkGroup"])      parsed.advBlkGroup = spec;
+            else if ([n isEqualToString:@"advWiggleQuant"])   parsed.advWiggleQuant = spec;
+        });
+        if (parsed.magic.offset >= 0 && parsed.glitchAmount.offset >= 0) {
+            parsed.valid = YES;
+            os_unfair_lock_lock(&gAMDeepGlowLock);
+            gAMGlitchifyLayout = parsed;
             os_unfair_lock_unlock(&gAMDeepGlowLock);
         }
     }
@@ -30244,6 +30350,18 @@ static inline void AMDGFReadColor(const uint8_t *buf, NSUInteger len, AMDGFField
         *b = rgba[2];
     } else {
         *r = 1.0f; *g = 0.5f; *b = 0.2f;
+    }
+}
+
+static inline void AMDGFReadFloat2(const uint8_t *buf, NSUInteger len, AMDGFFieldSpec f, float *outX, float *outY, float defX, float defY) {
+    if (f.offset >= 0 && f.type == AMDGF_FT_FLOAT2 && (NSUInteger)f.offset + 8 <= len) {
+        float xy[2] = {defX, defY};
+        memcpy(xy, buf + f.offset, 8);
+        *outX = xy[0];
+        *outY = xy[1];
+    } else {
+        *outX = defX;
+        *outY = defY;
     }
 }
 
@@ -30956,7 +31074,7 @@ struct AMDeepGlowPendingState {
     BOOL hasShaderIn = NO;
     BOOL shouldExecute = NO;
     NSUInteger paramsLen = 0;
-    uint8_t paramsBuf[512] = {0};
+    uint8_t paramsBuf[1024] = {0};
     float screenSize[2] = {0.0f, 0.0f};
     float previewSize[2] = {0.0f, 0.0f};
     float shaderTimeSec = 0.0f;
@@ -31027,6 +31145,15 @@ static BOOL AMRSMBHasValidMagic(const uint8_t *buf, NSUInteger len) {
     if (!lay.valid) return NO;
     float m = AMDGFReadFloat(buf, len, lay.magic, 0.0f);
     return fabsf(m - kAMRSMBMagicFloat) < 0.5f;
+}
+
+static BOOL AMGlitchifyHasValidMagic(const uint8_t *buf, NSUInteger len) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    AMGlitchifyUniformLayout lay = gAMGlitchifyLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return NO;
+    float m = AMDGFReadFloat(buf, len, lay.magic, 0.0f);
+    return fabsf(m - kAMGlitchifyMagicFloat) < 0.5f;
 }
 
 static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
@@ -36300,6 +36427,7 @@ static void AMHook_mtlEncSetFragmentTexture(id self, SEL _cmd, id<MTLTexture> te
 }
 
 static void AMRSMBExecuteOnCommandBuffer(const AMDeepGlowPendingState &state);
+static void AMGlitchifyExecuteOnCommandBuffer(const AMDeepGlowPendingState &state);
 
 static BOOL AMDGFShouldInterceptDraw(id enc) {
     if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) == 0, 1)) return NO;
@@ -36313,6 +36441,8 @@ static BOOL AMDGFShouldInterceptDraw(id enc) {
         if (!AMMBLooksHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
     } else if (gAMDeepGlowEncState.effectKind == 4) {
         if (!AMRSMBHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
+    } else if (gAMDeepGlowEncState.effectKind == 5) {
+        if (!AMGlitchifyHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
     } else {
         return NO;
     }
@@ -36364,6 +36494,8 @@ static void AMHook_mtlEncEndEncoding(id self, SEL _cmd) {
             AMMBLooksExecuteOnCommandBuffer(captured);
         } else if (captured.effectKind == 4) {
             AMRSMBExecuteOnCommandBuffer(captured);
+        } else if (captured.effectKind == 5) {
+            AMGlitchifyExecuteOnCommandBuffer(captured);
         }
     }
 }
@@ -37107,6 +37239,587 @@ static void AMRSMBExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
     AMRSMBReturnState(st);
 }
 
+// ============================================================================
+// Module 31: CSpice Glitchify 1.0.0 Native Metal Engine
+// ============================================================================
+
+struct AMGlitchifyParams {
+    uint32_t width;
+    uint32_t height;
+    float timeSec;
+    float glitchAmount;
+
+    float glitchSpeed;
+    uint32_t randomSeed;
+    float trCompletion;
+    float trSoftness;
+
+    uint32_t trChannel;
+    float tfPosX;
+    float tfPosY;
+    float tfScale;
+
+    float tfCropL;
+    float tfCropT;
+    float tfCropR;
+    float tfCropB;
+
+    float tfOpacity;
+    uint32_t tfBlendMode;
+    uint32_t tfCompOver;
+    uint32_t chSplitMode;
+
+    float chSplitH;
+    float chSplitV;
+    float chSplitSpeed;
+    float chScaleAmt;
+
+    uint32_t chScaleChan;
+    uint32_t chScaleVert;
+    float chScaleOffset;
+    float chScaleSpeed;
+
+    uint32_t chBlendMode;
+    float colOffset;
+    float colAmount;
+    float colOpacity;
+
+    uint32_t colBlendMode;
+    float pxStreak;
+    uint32_t pxVertSort;
+    float slAmount;
+
+    float slPos;
+    float slOpacity;
+    uint32_t slBlendMode;
+    float blkAmount;
+
+    float blkSpeed;
+    float blkHSize;
+    float blkVSize;
+    uint32_t blkDir;
+
+    uint32_t imgBlendMode;
+    float compMult;
+    float compDither;
+    float compJpeg;
+
+    float advGain;
+    float advLacunarity;
+    uint32_t advOctaves;
+    uint32_t advRepeatEdge;
+
+    uint32_t advSigmoidal;
+    float advScaleQuant;
+    uint32_t advFillGaps;
+    uint32_t advPxUseNoise;
+
+    float advPxCutoff;
+    float advSlQuality;
+    float advSlMaxShift;
+    float advSlQuant;
+
+    float advBlkGroup;
+    float period;
+    float framePhase;
+    uint32_t frameIdx;
+};
+
+static inline float AMGlitchHash21(float x, float y, uint32_t seed) {
+    uint32_t ix = (uint32_t)(int32_t)floorf(x);
+    uint32_t iy = (uint32_t)(int32_t)floorf(y);
+    uint32_t h = ix * 374761393u + iy * 668265263u + seed * 1442695041u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h = h ^ (h >> 16);
+    return (float)(h & 0x00ffffffu) / 16777216.0f;
+}
+
+static inline float AMGlitchVNoise(float x, float y, uint32_t seed) {
+    float ix = floorf(x), iy = floorf(y);
+    float fx = x - ix, fy = y - iy;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uy = fy * fy * (3.0f - 2.0f * fy);
+    float a = AMGlitchHash21(ix, iy, seed);
+    float b = AMGlitchHash21(ix + 1.0f, iy, seed);
+    float c = AMGlitchHash21(ix, iy + 1.0f, seed);
+    float d = AMGlitchHash21(ix + 1.0f, iy + 1.0f, seed);
+    float ab = a + (b - a) * ux;
+    float cd = c + (d - c) * ux;
+    return ab + (cd - ab) * uy;
+}
+
+static float AMGlitchFbmCPU(float x, float y, float t, const AMGlitchifyParams &p) {
+    float freq = 1.0f, amp = 1.0f, sum = 0.0f, norm = 0.0f;
+    uint32_t oct = (p.advOctaves < 1u) ? 1u : ((p.advOctaves > 16u) ? 16u : p.advOctaves);
+    float gain = fminf(fmaxf(p.advGain, 0.0f), 5.0f);
+    float lac = fmaxf(p.advLacunarity, 0.01f);
+    float invLac = 1.0f / lac;
+
+    float tScaled = t / fmaxf(p.period, 0.001f);
+    uint32_t f0 = (uint32_t)fmaxf(floorf(tScaled), 0.0f);
+    float fracT = tScaled - floorf(tScaled);
+    uint32_t s0 = p.randomSeed + f0 * 97u;
+    uint32_t s1 = p.randomSeed + (f0 + 1u) * 97u;
+
+    for (uint32_t o = 0; o < oct; ++o) {
+        float n0 = AMGlitchVNoise(x * 0.01f * freq, y * 0.01f * freq, s0 + o * 13u);
+        float n1 = AMGlitchVNoise(x * 0.01f * freq, y * 0.01f * freq, s1 + o * 13u);
+        sum += (n0 + (n1 - n0) * fracT) * amp;
+        norm += amp;
+        freq *= lac;
+        amp *= fminf(fmaxf(gain * invLac * 2.0f, 0.0f), 1.0f);
+        if (amp < 0.001f) break;
+    }
+    return fminf(fmaxf(sum / fmaxf(norm, 1e-5f), 0.0f), 1.0f);
+}
+
+// 12-tap wiggle matching Glitchify 0x1800683c0
+static float AMGlitchWiggleCPU(float x, float y, float qSteps, float speedMult, float t, const AMGlitchifyParams &p) {
+    float sum = 0.0f;
+    float cy = y;
+    for (int i = 0; i < 12; ++i) {
+        sum += AMGlitchFbmCPU(x, cy, t * speedMult, p);
+        cy += 30.0f;
+    }
+    float v = (sum - 6.0f) / 6.0f;
+    float q = fmaxf(qSteps, 1.0f);
+    return (float)((int)(v * q)) / q;
+}
+
+@interface AMGlitchifyDevicePipelines : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLLibrary> library;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsShowNoise;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsTransform;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsChannelSplit;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsChannelScale;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsColorGlitch;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsPixelSort;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsSlice;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsBlock;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsDither;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsJpegDct;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsTransition;
+@property (nonatomic, strong) id<MTLFunction> vertFunc;
+@property (nonatomic, strong) id<MTLFunction> fragFunc;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *renderPSOs;
+@end
+
+@implementation AMGlitchifyDevicePipelines
+@end
+
+@interface AMGlitchifyTexPool : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, assign) uint32_t width;
+@property (nonatomic, assign) uint32_t height;
+@property (nonatomic, strong) id<MTLTexture> texA;
+@property (nonatomic, strong) id<MTLTexture> texB;
+@end
+
+@implementation AMGlitchifyTexPool
+@end
+
+static NSMutableArray<AMGlitchifyDevicePipelines *> *gAMGlitchifyBanks = nil;
+static NSMutableArray<AMGlitchifyTexPool *> *gAMGlitchifyPools = nil;
+
+static AMGlitchifyDevicePipelines *AMGlitchifyGetPipelinesForDevice(id<MTLDevice> dev) {
+    if (!dev) return nil;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    for (AMGlitchifyDevicePipelines *b in gAMGlitchifyBanks) {
+        if (b.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return b;
+        }
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    NSString *path = [[NSBundle mainBundle] pathForResource:@"glitchify_engine" ofType:@"metal"];
+    NSError *err = nil;
+    NSString *src = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&err] : nil;
+    if (!src.length) {
+        // Fallback: load from BuiltinEffects or embedded source
+        NSString *alt = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"BuiltinEffects/glitchify_engine.metal"];
+        src = [NSString stringWithContentsOfFile:alt encoding:NSUTF8StringEncoding error:&err];
+    }
+    if (!src.length) return nil;
+
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.fastMathEnabled = YES;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+    if (!lib) return nil;
+
+    auto mkCPS = [&](NSString *name) -> id<MTLComputePipelineState> {
+        id<MTLFunction> f = [lib newFunctionWithName:name];
+        return f ? [dev newComputePipelineStateWithFunction:f error:nil] : nil;
+    };
+
+    AMGlitchifyDevicePipelines *bank = [[AMGlitchifyDevicePipelines alloc] init];
+    bank.device = dev;
+    bank.library = lib;
+    bank.cpsShowNoise    = mkCPS(@"glitchify_show_noise");
+    bank.cpsTransform    = mkCPS(@"glitchify_transform");
+    bank.cpsChannelSplit = mkCPS(@"glitchify_channel_split");
+    bank.cpsChannelScale = mkCPS(@"glitchify_channel_scale");
+    bank.cpsColorGlitch  = mkCPS(@"glitchify_color_glitch");
+    bank.cpsPixelSort    = mkCPS(@"glitchify_pixel_sort");
+    bank.cpsSlice        = mkCPS(@"glitchify_slice");
+    bank.cpsBlock        = mkCPS(@"glitchify_block");
+    bank.cpsDither       = mkCPS(@"glitchify_dither");
+    bank.cpsJpegDct      = mkCPS(@"glitchify_jpeg_dct");
+    bank.cpsTransition   = mkCPS(@"glitchify_transition");
+    bank.vertFunc        = [lib newFunctionWithName:@"glitchify_vs"];
+    bank.fragFunc        = [lib newFunctionWithName:@"glitchify_fs"];
+    bank.renderPSOs      = [NSMutableDictionary dictionary];
+
+    if (!bank.cpsShowNoise || !bank.cpsTransform || !bank.cpsChannelSplit || !bank.cpsChannelScale ||
+        !bank.cpsColorGlitch || !bank.cpsPixelSort || !bank.cpsSlice || !bank.cpsBlock ||
+        !bank.cpsDither || !bank.cpsJpegDct || !bank.cpsTransition || !bank.vertFunc || !bank.fragFunc) {
+        return nil;
+    }
+
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMGlitchifyBanks) gAMGlitchifyBanks = [NSMutableArray array];
+    for (AMGlitchifyDevicePipelines *existing in gAMGlitchifyBanks) {
+        if (existing.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return existing;
+        }
+    }
+    [gAMGlitchifyBanks addObject:bank];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    return bank;
+}
+
+static id<MTLRenderPipelineState> AMGlitchifyGetRenderPSO(AMGlitchifyDevicePipelines *bank, MTLPixelFormat fmt, BOOL blendEnabled) {
+    NSNumber *key = @(((uint64_t)fmt << 1) | (blendEnabled ? 1ULL : 0ULL));
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    id<MTLRenderPipelineState> cached = bank.renderPSOs[key];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (cached) return cached;
+
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = bank.vertFunc;
+    rpd.fragmentFunction = bank.fragFunc;
+    MTLRenderPipelineColorAttachmentDescriptor *att = rpd.colorAttachments[0];
+    att.pixelFormat = fmt;
+    if (blendEnabled) {
+        att.blendingEnabled = YES;
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorOne;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    } else {
+        att.blendingEnabled = NO;
+    }
+    id<MTLRenderPipelineState> pso = [bank.device newRenderPipelineStateWithDescriptor:rpd error:nil];
+    if (pso) {
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        bank.renderPSOs[key] = pso;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+    }
+    return pso;
+}
+
+static AMGlitchifyTexPool *AMGlitchifyCheckoutPool(id<MTLDevice> dev, uint32_t W, uint32_t H) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMGlitchifyPools) gAMGlitchifyPools = [NSMutableArray array];
+    for (NSUInteger i = 0; i < gAMGlitchifyPools.count; ++i) {
+        AMGlitchifyTexPool *p = gAMGlitchifyPools[i];
+        if (p.device == dev && p.width == W && p.height == H) {
+            [gAMGlitchifyPools removeObjectAtIndex:i];
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return p;
+        }
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:W
+                                                                                 height:H
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+
+    AMGlitchifyTexPool *p = [[AMGlitchifyTexPool alloc] init];
+    p.device = dev;
+    p.width = W;
+    p.height = H;
+    p.texA = [dev newTextureWithDescriptor:td];
+    p.texB = [dev newTextureWithDescriptor:td];
+    if (!p.texA || !p.texB) return nil;
+    return p;
+}
+
+static void AMGlitchifyReturnPool(AMGlitchifyTexPool *p) {
+    if (!p) return;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMGlitchifyPools) gAMGlitchifyPools = [NSMutableArray array];
+    if (gAMGlitchifyPools.count < 4) {
+        [gAMGlitchifyPools addObject:p];
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
+static void AMGlitchifyExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
+    id<MTLCommandBuffer> cb = state.cmdBuf;
+    id<MTLTexture> srcTex = state.srcTex;
+    id<MTLTexture> dstTex = state.dstTex;
+    if (!cb || !srcTex || !dstTex) return;
+
+    uint32_t W = (uint32_t)dstTex.width;
+    uint32_t H = (uint32_t)dstTex.height;
+    if (W == 0 || H == 0) return;
+
+    AMGlitchifyUniformLayout lay;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    lay = gAMGlitchifyLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return;
+
+    const uint8_t *pb = state.paramsBuf;
+    NSUInteger plen = state.paramsLen;
+
+    AMGlitchifyParams p;
+    memset(&p, 0, sizeof(p));
+    p.width         = W;
+    p.height        = H;
+    p.timeSec       = state.hasShaderIn ? state.shaderTimeSec : 0.0f;
+    p.glitchAmount  = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.glitchAmount, 50.0f), 0.0f), 100.0f);
+    p.glitchSpeed   = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.glitchSpeed, 50.0f), 0.0f), 100.0f);
+    p.randomSeed    = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.randomSeed, 0));
+
+    p.trCompletion  = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.trCompletion, 0.0f), 0.0f), 100.0f);
+    p.trSoftness    = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.trSoftness, 10.0f), 0.0f), 100.0f);
+    p.trChannel     = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.trChannel, 5));
+
+    float tfSpeed     = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.tfSpeed, 1.0f), 0.0f), 100.0f);
+    float tfPosX = 50.0f, tfPosY = 50.0f;
+    AMDGFReadFloat2(pb, plen, lay.tfPos, &tfPosX, &tfPosY, 50.0f, 50.0f);
+    float tfPosWiggle = fmaxf(AMDGFReadFloat(pb, plen, lay.tfPosWiggle, 0.0f), 0.0f);
+    float tfScale     = fmaxf(AMDGFReadFloat(pb, plen, lay.tfScale, 100.0f), 0.0f);
+    float tfScaleWig  = fmaxf(AMDGFReadFloat(pb, plen, lay.tfScaleWiggle, 0.0f), 0.0f);
+    float cropLX = 0.0f, cropTY = 0.0f, cropRX = 100.0f, cropBY = 100.0f;
+    AMDGFReadFloat2(pb, plen, lay.tfCropTL, &cropLX, &cropTY, 0.0f, 0.0f);
+    AMDGFReadFloat2(pb, plen, lay.tfCropBR, &cropRX, &cropBY, 100.0f, 100.0f);
+    float tfCropWig   = fmaxf(AMDGFReadFloat(pb, plen, lay.tfCropWiggle, 0.0f), 0.0f);
+    p.tfOpacity       = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.tfOpacity, 100.0f), 0.0f), 100.0f) * 0.01f;
+    p.tfBlendMode     = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.tfBlendMode, 0));
+    p.tfCompOver      = AMDGFReadBool(pb, plen, lay.tfCompOver, NO) ? 1u : 0u;
+
+    BOOL chEnable     = AMDGFReadBool(pb, plen, lay.chEnable, YES);
+    p.chSplitMode     = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.chSplitMode, 7));
+    p.chSplitH        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.chSplitH, 50.0f), -100.0f), 100.0f);
+    p.chSplitV        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.chSplitV, 0.0f), -100.0f), 100.0f);
+    p.chSplitSpeed    = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.chSplitSpeed, 0.0f), 0.0f), 10.0f);
+    p.chScaleAmt      = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.chScaleAmt, 30.0f), -800.0f), 800.0f);
+    p.chScaleChan     = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.chScaleChan, 0));
+    p.chScaleVert     = AMDGFReadBool(pb, plen, lay.chScaleVert, NO) ? 1u : 0u;
+    p.chScaleOffset   = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.chScaleOffset, 50.0f), 0.0f), 100.0f);
+    p.chScaleSpeed    = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.chScaleSpeed, 3.0f), 0.0f), 10.0f);
+    p.chBlendMode     = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.chBlendMode, 0));
+
+    BOOL colEnable    = AMDGFReadBool(pb, plen, lay.colEnable, YES);
+    p.colOffset       = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.colOffset, 20.0f), 0.0f), 100.0f);
+    p.colAmount       = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.colAmount, 80.0f), 0.0f), 100.0f);
+    p.colOpacity      = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.colOpacity, 100.0f), 0.0f), 100.0f) * 0.01f;
+    p.colBlendMode    = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.colBlendMode, 0));
+
+    BOOL imgEnable    = AMDGFReadBool(pb, plen, lay.imgEnable, YES);
+    p.pxStreak        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.pxStreak, 25.0f), 0.0f), 100.0f);
+    p.pxVertSort      = AMDGFReadBool(pb, plen, lay.pxVertSort, NO) ? 1u : 0u;
+    p.slAmount        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.slAmount, 50.0f), 0.0f), 100.0f);
+    p.slPos           = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.slPos, 50.0f), 0.0f), 100.0f);
+    p.slOpacity       = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.slOpacity, 50.0f), 0.0f), 100.0f) * 0.01f;
+    p.slBlendMode     = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.slBlendMode, 7));
+    p.blkAmount       = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.blkAmount, 50.0f), 0.0f), 100.0f);
+    p.blkSpeed        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.blkSpeed, 50.0f), 0.0f), 100.0f);
+    p.blkHSize        = fmaxf(AMDGFReadFloat(pb, plen, lay.blkHSize, 150.0f), 4.0f);
+    p.blkVSize        = fmaxf(AMDGFReadFloat(pb, plen, lay.blkVSize, 50.0f), 4.0f);
+    p.blkDir          = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.blkDir, 0));
+    p.imgBlendMode    = (uint32_t)MAX(0, AMDGFReadInt(pb, plen, lay.imgBlendMode, 3));
+
+    BOOL compEnable   = AMDGFReadBool(pb, plen, lay.compEnable, NO);
+    p.compMult        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.compMult, 50.0f), 0.0f), 100.0f);
+    p.compDither      = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.compDither, 50.0f), 0.0f), 100.0f);
+    p.compJpeg        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.compJpeg, 50.0f), 0.0f), 100.0f);
+
+    BOOL advShowNoise = AMDGFReadBool(pb, plen, lay.advShowNoise, NO);
+    p.advGain         = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.advGain, 1.5f), 0.0f), 5.0f);
+    p.advLacunarity   = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.advLacunarity, 10.0f), 0.01f), 30.0f);
+    p.advOctaves      = (uint32_t)MIN(16, MAX(1, AMDGFReadInt(pb, plen, lay.advOctaves, 2)));
+    p.advRepeatEdge   = AMDGFReadBool(pb, plen, lay.advRepeatEdge, YES) ? 1u : 0u;
+    p.advSigmoidal    = AMDGFReadBool(pb, plen, lay.advSigmoidal, NO) ? 1u : 0u;
+    p.advScaleQuant   = (float)MIN(64, MAX(1, AMDGFReadInt(pb, plen, lay.advScaleQuant, 2)));
+    p.advFillGaps     = AMDGFReadBool(pb, plen, lay.advFillGaps, NO) ? 1u : 0u;
+    p.advPxUseNoise   = AMDGFReadBool(pb, plen, lay.advPxUseNoise, YES) ? 1u : 0u;
+    p.advPxCutoff     = (float)MIN(100, MAX(0, AMDGFReadInt(pb, plen, lay.advPxCutoff, 50)));
+    p.advSlQuality    = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.advSlQuality, 10.0f), 0.0f), 100.0f);
+    p.advSlMaxShift   = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.advSlMaxShift, 40.0f), 0.0f), 100.0f);
+    p.advSlQuant      = (float)MIN(64, MAX(1, AMDGFReadInt(pb, plen, lay.advSlQuant, 8)));
+    p.advBlkGroup     = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.advBlkGroup, 5.0f), 0.0f), 1000.0f);
+    float wQuant      = (float)MIN(64, MAX(1, AMDGFReadInt(pb, plen, lay.advWiggleQuant, 2)));
+
+    p.period = powf(0.93423808f, p.glitchSpeed) * 90.0f;
+    float tScaled = p.timeSec / fmaxf(p.period, 0.001f);
+    p.frameIdx = (uint32_t)fmaxf(floorf(tScaled), 0.0f);
+    p.framePhase = tScaled - floorf(tScaled);
+
+    // 7 Transform Wiggle values (0x1800683c0)
+    float gAmt = p.glitchAmount * 0.01f;
+    float wPosX = AMGlitchWiggleCPU(10.0f, 10.0f, wQuant, tfSpeed, p.timeSec, p) * tfPosWiggle * gAmt;
+    float wPosY = AMGlitchWiggleCPU(40.0f, 10.0f, wQuant, tfSpeed, p.timeSec, p) * tfPosWiggle * gAmt;
+    float wSc   = AMGlitchWiggleCPU(70.0f, 10.0f, wQuant, tfSpeed, p.timeSec, p) * tfScaleWig * gAmt;
+    float wCrL  = AMGlitchWiggleCPU(100.0f, 10.0f, wQuant, tfSpeed, p.timeSec, p) * tfCropWig * gAmt;
+    float wCrT  = AMGlitchWiggleCPU(130.0f, 10.0f, wQuant, tfSpeed, p.timeSec, p) * tfCropWig * gAmt;
+    float wCrR  = AMGlitchWiggleCPU(160.0f, 10.0f, wQuant, tfSpeed, p.timeSec, p) * tfCropWig * gAmt;
+    float wCrB  = AMGlitchWiggleCPU(190.0f, 10.0f, wQuant, tfSpeed, p.timeSec, p) * tfCropWig * gAmt;
+
+    p.tfPosX  = (tfPosX + wPosX) * 0.01f;
+    p.tfPosY  = (tfPosY + wPosY) * 0.01f;
+    p.tfScale = (tfScale + wSc) * 0.01f;
+    p.tfCropL = fminf(fmaxf((cropLX + wCrL) * 0.01f, 0.0f), 1.0f);
+    p.tfCropT = fminf(fmaxf((cropTY + wCrT) * 0.01f, 0.0f), 1.0f);
+    p.tfCropR = fminf(fmaxf((cropRX + wCrR) * 0.01f, 0.0f), 1.0f);
+    p.tfCropB = fminf(fmaxf((cropBY + wCrB) * 0.01f, 0.0f), 1.0f);
+
+    id<MTLDevice> dev = cb.device;
+    AMGlitchifyDevicePipelines *bank = AMGlitchifyGetPipelinesForDevice(dev);
+    if (!bank) return;
+    id<MTLRenderPipelineState> renderPSO = AMGlitchifyGetRenderPSO(bank, dstTex.pixelFormat, state.blendEnabled);
+    if (!renderPSO) return;
+    AMGlitchifyTexPool *pool = AMGlitchifyCheckoutPool(dev, W, H);
+    if (!pool) return;
+
+    id<MTLTexture> curIn = srcTex;
+    id<MTLTexture> curOut = pool.texA;
+    auto advance = [&]() {
+        curIn = curOut;
+        curOut = (curOut == pool.texA) ? pool.texB : pool.texA;
+    };
+
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (ce) {
+        if (advShowNoise) {
+            [ce setTexture:curIn atIndex:0];
+            [ce setTexture:curOut atIndex:1];
+            [ce setBytes:&p length:sizeof(p) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsShowNoise, W, H);
+            advance();
+        } else {
+            // 1. Transform Glitch (only if non-identity)
+            BOOL needTf = (fabsf(p.tfPosX - 0.5f) > 1e-4f || fabsf(p.tfPosY - 0.5f) > 1e-4f ||
+                           fabsf(p.tfScale - 1.0f) > 1e-4f || p.tfCropL > 1e-4f || p.tfCropT > 1e-4f ||
+                           p.tfCropR < 0.9999f || p.tfCropB < 0.9999f || p.tfOpacity < 0.9999f);
+            if (needTf) {
+                [ce setTexture:curIn atIndex:0];
+                [ce setTexture:curOut atIndex:1];
+                [ce setBytes:&p length:sizeof(p) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsTransform, W, H);
+                advance();
+            }
+
+            // 2. Channel Glitch
+            if (chEnable && p.glitchAmount > 0.0f) {
+                if (fabsf(p.chSplitH) > 0.01f || fabsf(p.chSplitV) > 0.01f) {
+                    [ce setTexture:curIn atIndex:0];
+                    [ce setTexture:curOut atIndex:1];
+                    [ce setBytes:&p length:sizeof(p) atIndex:0];
+                    AMDGFDispatch2D(ce, bank.cpsChannelSplit, W, H);
+                    advance();
+                }
+                if (fabsf(p.chScaleAmt) > 0.01f) {
+                    [ce setTexture:curIn atIndex:0];
+                    [ce setTexture:curOut atIndex:1];
+                    [ce setBytes:&p length:sizeof(p) atIndex:0];
+                    AMDGFDispatch2D(ce, bank.cpsChannelScale, W, H);
+                    advance();
+                }
+            }
+
+            // 3. Color Glitch
+            if (colEnable && p.glitchAmount > 0.0f && p.colAmount > 0.01f && p.colOpacity > 0.001f) {
+                [ce setTexture:curIn atIndex:0];
+                [ce setTexture:curOut atIndex:1];
+                [ce setBytes:&p length:sizeof(p) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsColorGlitch, W, H);
+                advance();
+            }
+
+            // 4. Image Glitch (Pixel Sort -> Slice -> Block)
+            if (imgEnable && p.glitchAmount > 0.0f) {
+                if (p.pxStreak > 0.01f) {
+                    [ce setTexture:curIn atIndex:0];
+                    [ce setTexture:curOut atIndex:1];
+                    [ce setBytes:&p length:sizeof(p) atIndex:0];
+                    AMDGFDispatch2D(ce, bank.cpsPixelSort, W, H);
+                    advance();
+                }
+                if (p.slAmount > 0.01f && p.slOpacity > 0.001f) {
+                    [ce setTexture:curIn atIndex:0];
+                    [ce setTexture:curOut atIndex:1];
+                    [ce setBytes:&p length:sizeof(p) atIndex:0];
+                    AMDGFDispatch2D(ce, bank.cpsSlice, W, H);
+                    advance();
+                }
+                if (p.blkAmount > 0.01f) {
+                    [ce setTexture:curIn atIndex:0];
+                    [ce setTexture:curOut atIndex:1];
+                    [ce setBytes:&p length:sizeof(p) atIndex:0];
+                    AMDGFDispatch2D(ce, bank.cpsBlock, W, H);
+                    advance();
+                }
+            }
+
+            // 5. Compression Glitch (Dither -> JPEG 8x8 DCT)
+            if (compEnable && p.glitchAmount > 0.0f && p.compMult > 0.01f) {
+                if (p.compDither > 0.01f) {
+                    [ce setTexture:curIn atIndex:0];
+                    [ce setTexture:curOut atIndex:1];
+                    [ce setBytes:&p length:sizeof(p) atIndex:0];
+                    AMDGFDispatch2D(ce, bank.cpsDither, W, H);
+                    advance();
+                }
+                if (p.compJpeg > 0.01f) {
+                    [ce setComputePipelineState:bank.cpsJpegDct];
+                    [ce setTexture:curIn atIndex:0];
+                    [ce setTexture:curOut atIndex:1];
+                    [ce setBytes:&p length:sizeof(p) atIndex:0];
+                    MTLSize tg = MTLSizeMake(8, 8, 1);
+                    MTLSize grid = MTLSizeMake((W + 7) / 8 * 8, (H + 7) / 8 * 8, 1);
+                    [ce dispatchThreads:grid threadsPerThreadgroup:tg];
+                    advance();
+                }
+            }
+
+            // 6. Transition
+            if (p.trCompletion > 0.01f) {
+                [ce setTexture:curIn atIndex:0];
+                [ce setTexture:curOut atIndex:1];
+                [ce setBytes:&p length:sizeof(p) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsTransition, W, H);
+                advance();
+            }
+        }
+        [ce endEncoding];
+    }
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = dstTex;
+    rpd.colorAttachments[0].loadAction = state.blendEnabled ? MTLLoadActionLoad : MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (re) {
+        [re setRenderPipelineState:renderPSO];
+        [re setFragmentTexture:curIn atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+    }
+
+    AMGlitchifyReturnPool(pool);
+}
+
 static void AMInstallDeepGlowMetalHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -37582,7 +38295,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.12-2";
+                static NSString *const kAMModBuildVersion = @"2026.12.12-3";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
