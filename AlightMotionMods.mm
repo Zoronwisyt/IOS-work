@@ -3299,12 +3299,138 @@ static NSDictionary *AMRuntimeCategoryForCell(UICollectionViewCell *cell, NSInde
     return nil;
 }
 
+static const void *kAMPersistTitleKey = &kAMPersistTitleKey;
+
+static UICollectionView *AMPersistCollectionViewOfMainVC(id vc) {
+    if (!vc) return nil;
+    SEL sel = NSSelectorFromString(@"persistCollectionView");
+    if ([vc respondsToSelector:sel]) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(vc, sel);
+        if ([obj isKindOfClass:[UICollectionView class]]) return (UICollectionView *)obj;
+    }
+    return nil;
+}
+
+static void AMStylePersistEffectCell(UICollectionViewCell *cell) {
+    if (!cell) return;
+    @try {
+        UIImageView *thumb = AMMainCellThumbnailImageView(cell);
+        if (!thumb) return;
+
+        thumb.layer.cornerRadius = 8.0;
+        if (@available(iOS 13.0, *)) {
+            thumb.layer.cornerCurve = kCACornerCurveContinuous;
+        }
+        thumb.clipsToBounds = YES;
+        thumb.layer.borderWidth = 0.5;
+        thumb.layer.borderColor = AMBorderColor().CGColor;
+        thumb.contentMode = UIViewContentModeScaleAspectFill;
+
+        UILabel *nativeLbl = nil;
+        @try {
+            id lblObj = [cell valueForKey:@"titleLabel"];
+            if ([lblObj isKindOfClass:[UILabel class]]) {
+                nativeLbl = (UILabel *)lblObj;
+            }
+        } @catch (NSException *ex) { (void)ex; }
+        if (!nativeLbl) {
+            nativeLbl = AMFindFirstLabelInView(cell.contentView);
+        }
+
+        UILabel *overlay = objc_getAssociatedObject(cell, kAMPersistTitleKey);
+        if (![thumb isDescendantOfView:cell.contentView]) {
+            if (overlay) overlay.hidden = YES;
+            if (nativeLbl) nativeLbl.alpha = 1.0;
+            return;
+        }
+
+        NSString *rawTitle = nativeLbl ? (nativeLbl.text ?: nativeLbl.attributedText.string) : nil;
+        if (rawTitle.length > 0) {
+            rawTitle = [rawTitle stringByReplacingOccurrencesOfString:@"\u00AD" withString:@""];
+            rawTitle = [rawTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        if (rawTitle.length == 0) {
+            if (overlay) overlay.hidden = YES;
+            if (nativeLbl) nativeLbl.alpha = 1.0;
+            return;
+        }
+
+        if (nativeLbl) {
+            nativeLbl.alpha = 0.0;
+        }
+
+        UIFont *font = AMThemeFont(10.0, UIFontWeightMedium);
+        UIColor *color = [UIColor colorWithWhite:1.0 alpha:0.88];
+        if (!overlay) {
+            overlay = [[UILabel alloc] init];
+            overlay.translatesAutoresizingMaskIntoConstraints = NO;
+            overlay.numberOfLines = 2;
+            overlay.textAlignment = NSTextAlignmentCenter;
+            overlay.lineBreakMode = NSLineBreakByTruncatingTail;
+            overlay.font = font;
+            overlay.textColor = color;
+            overlay.adjustsFontSizeToFitWidth = YES;
+            overlay.minimumScaleFactor = 0.85;
+            overlay.userInteractionEnabled = NO;
+            overlay.isAccessibilityElement = NO;
+            [overlay setContentCompressionResistancePriority:250.0f forAxis:UILayoutConstraintAxisVertical];
+            [cell.contentView addSubview:overlay];
+            [NSLayoutConstraint activateConstraints:@[
+                [overlay.topAnchor constraintEqualToAnchor:thumb.bottomAnchor constant:5.0],
+                [overlay.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:2.0],
+                [overlay.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-2.0],
+                [overlay.bottomAnchor constraintLessThanOrEqualToAnchor:cell.contentView.bottomAnchor],
+            ]];
+            objc_setAssociatedObject(cell, kAMPersistTitleKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        ps.lineBreakMode = NSLineBreakByTruncatingTail;
+        ps.hyphenationFactor = 0.0f;
+
+        overlay.attributedText = [[NSAttributedString alloc] initWithString:rawTitle attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: color,
+            NSParagraphStyleAttributeName: ps,
+        }];
+        overlay.hidden = NO;
+    } @catch (NSException *ex) { (void)ex; }
+}
+
+static IMP gOrigEffectMainViewWillAppear = NULL;
+
+static void AMHook_effectMainViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigEffectMainViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigEffectMainViewWillAppear)(self, _cmd, animated);
+    }
+    __weak id weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UICollectionView *p = AMPersistCollectionViewOfMainVC(strongSelf);
+        for (UICollectionViewCell *c in p.visibleCells) {
+            AMStylePersistEffectCell(c);
+        }
+    });
+}
+
 static void AMHook_effectMainWillDisplayCell(id self, SEL _cmd, UICollectionView *cv, UICollectionViewCell *cell, NSIndexPath *indexPath) {
     AMInstallCustomEffectCategoryIfNeeded();
     if (gOrigEffectMainWillDisplayCell) {
         ((void (*)(id, SEL, UICollectionView *, UICollectionViewCell *, NSIndexPath *))gOrigEffectMainWillDisplayCell)(self, _cmd, cv, cell, indexPath);
     }
     if (!cell) return;
+    UICollectionView *persistCV = AMPersistCollectionViewOfMainVC(self);
+    if (persistCV && cv == persistCV) {
+        AMStylePersistEffectCell(cell);
+        __weak UICollectionViewCell *wc = cell;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UICollectionViewCell *c = wc;
+            if (c) AMStylePersistEffectCell(c);
+        });
+        return;
+    }
     UICollectionView *catCV = AMCategoriesCollectionViewOfMainVC(self);
     if (catCV && cv != catCV) return;
 
@@ -31946,6 +32072,11 @@ static void AlightMotionModsInit(void) {
                     &gOrigEffectMainWillDisplayCell);
 
     AMSwizzleMethod(@"_TtC12AlightMotion18EffectPickerMainVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_effectMainViewWillAppear,
+                    &gOrigEffectMainViewWillAppear);
+
+    AMSwizzleMethod(@"_TtC12AlightMotion18EffectPickerMainVC",
                     @"collectionView:didSelectItemAtIndexPath:",
                     (IMP)AMHook_effectMainDidSelectItem,
                     &gOrigEffectMainDidSelectItem);
@@ -32217,7 +32348,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.11-7";
+                static NSString *const kAMModBuildVersion = @"2026.12.11-8";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
