@@ -2888,7 +2888,7 @@ static NSArray<NSDictionary *> *AMBuiltinCategoryCatalog(void) {
         @{@"id": @109, @"name": @"Opacity/Visibility", @"slug": @"opacity",    @"thumb": @"ic_category_thumbnail_opacity.png"},
         @{@"id": @101, @"name": @"Text",               @"slug": @"text",       @"thumb": @"ic_category_thumbnail_text.png"},
         @{@"id": @0,   @"name": @"Other",              @"slug": @"other",      @"thumb": @""},
-        @{@"id": @114, @"name": @"AE Plugins",         @"slug": @"aeplugins",  @"thumb": @""},
+        @{@"id": @114, @"name": @"AE Plugins",         @"slug": @"aeplugins",  @"thumb": @"ic_category_thumbnail_aeplugins.png"},
         @{@"id": @113, @"name": @"Custom",             @"slug": @"custom",     @"thumb": @""},
     ];
 }
@@ -3328,6 +3328,16 @@ static void AMHook_effectMainWillDisplayCell(id self, SEL _cmd, UICollectionView
     }
 
     UIImage *customBg = (!isEditAction && imgFile.length > 0) ? AMLoadCategoryThumbImage(imgFile) : nil;
+    if (!customBg && !isEditAction && [catInfo[@"isAEPlugins"] boolValue]) {
+        static UIImage *sAEBuiltinThumb = nil;
+        static dispatch_once_t sAEThumbOnce;
+        dispatch_once(&sAEThumbOnce, ^{
+            NSString *p = [[[NSBundle mainBundle] resourcePath]
+                           stringByAppendingPathComponent:@"BuiltinCategory/thumb/ic_category_thumbnail_aeplugins.png"];
+            sAEBuiltinThumb = [UIImage imageWithContentsOfFile:p];
+        });
+        customBg = sAEBuiltinThumb;
+    }
     BOOL isUserOrCustom = [catInfo[@"isUser"] boolValue];
     UIImageView *thumbIV = AMMainCellThumbnailImageView(cell);
     CAGradientLayer *grad = objc_getAssociatedObject(cell, kAMCustomCatGradKey);
@@ -32207,7 +32217,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.11-3";
+                static NSString *const kAMModBuildVersion = @"2026.12.11-7";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
