@@ -182,6 +182,8 @@ static IMP gOrigMTLNewComputePipelineSync = NULL;
 static IMP gOrigMTLNewSamplerState = NULL;
 static IMP gOrigMTLNewCommandQueue = NULL;
 static IMP gOrigMTLNewTextureWithDesc = NULL;
+static IMP gOrigMTLNewBufferWithBytes = NULL;
+static IMP gOrigMTLNewBufferWithLength = NULL;
 static IMP gOrigMTKNewTexCGImage = NULL;
 
 static os_unfair_lock gAMSwizzledLibLock = OS_UNFAIR_LOCK_INIT;
@@ -808,6 +810,26 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
         : nil;
 }
 
+typedef id<MTLBuffer> (*AMOrigMTLNewBufferWithBytesFn)(id, SEL, const void *, NSUInteger, MTLResourceOptions) NS_RETURNS_RETAINED;
+static id<MTLBuffer> AMHook_mtlNewBufferWithBytes(id self, SEL _cmd, const void *pointer, NSUInteger length, MTLResourceOptions options) NS_RETURNS_RETAINED {
+    if (pointer != NULL && length > 0 && length <= (4U * 1024U * 1024U) && options == MTLResourceStorageModeShared) {
+        options = (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined);
+    }
+    return gOrigMTLNewBufferWithBytes
+        ? ((AMOrigMTLNewBufferWithBytesFn)gOrigMTLNewBufferWithBytes)(self, _cmd, pointer, length, options)
+        : nil;
+}
+
+typedef id<MTLBuffer> (*AMOrigMTLNewBufferWithLengthFn)(id, SEL, NSUInteger, MTLResourceOptions) NS_RETURNS_RETAINED;
+static id<MTLBuffer> AMHook_mtlNewBufferWithLength(id self, SEL _cmd, NSUInteger length, MTLResourceOptions options) NS_RETURNS_RETAINED {
+    if (length > 0 && length <= (4U * 1024U * 1024U) && options == MTLResourceStorageModeShared) {
+        options = (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined);
+    }
+    return gOrigMTLNewBufferWithLength
+        ? ((AMOrigMTLNewBufferWithLengthFn)gOrigMTLNewBufferWithLength)(self, _cmd, length, options)
+        : nil;
+}
+
 typedef id<MTLTexture> (*AMOrigMTKNewTexCGImageFn)(id, SEL, CGImageRef, NSDictionary *, NSError **) NS_RETURNS_RETAINED;
 static id<MTLTexture> AMHook_mtkNewTexWithCGImage(id self, SEL _cmd, CGImageRef cgImage, NSDictionary *options, NSError **error) NS_RETURNS_RETAINED {
     static NSString *sStorageModeKey = nil;
@@ -1085,6 +1107,14 @@ static void AMInstallPreviewEngineOptimizer(void) {
                 Method mTex = class_getInstanceMethod(devCls, @selector(newTextureWithDescriptor:));
                 if (mTex) {
                     gOrigMTLNewTextureWithDesc = method_setImplementation(mTex, (IMP)AMHook_mtlNewTextureWithDesc);
+                }
+                Method mBufBytes = class_getInstanceMethod(devCls, @selector(newBufferWithBytes:length:options:));
+                if (mBufBytes) {
+                    gOrigMTLNewBufferWithBytes = method_setImplementation(mBufBytes, (IMP)AMHook_mtlNewBufferWithBytes);
+                }
+                Method mBufLen = class_getInstanceMethod(devCls, @selector(newBufferWithLength:options:));
+                if (mBufLen) {
+                    gOrigMTLNewBufferWithLength = method_setImplementation(mBufLen, (IMP)AMHook_mtlNewBufferWithLength);
                 }
             }
         } @catch (__unused NSException *ex) {}
@@ -29975,7 +30005,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.10-1";
+                static NSString *const kAMModBuildVersion = @"2026.12.11-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
