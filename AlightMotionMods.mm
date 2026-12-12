@@ -35405,9 +35405,9 @@ static NSString *MBLFormatParamValue(const MBLParamDef &pd, float val) {
     BOOL col = _catCollapsed[indexPath.section] && _searchText.length == 0;
     hdr.chevronLabel.text = col ? @"\xE2\x96\xB6" : @"\xE2\x96\xBC";
     NSInteger sec = indexPath.section;
-    __weak typeof(self) weakSelf = self;
+    __weak AMMBLooksBuilderVC *weakSelf = self;
     hdr.onTap = ^{
-        typeof(self) s = weakSelf;
+        AMMBLooksBuilderVC *s = weakSelf;
         if (!s) return;
         s->_catCollapsed[sec] = !s->_catCollapsed[sec];
         [s->_toolsCollection reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)sec]];
