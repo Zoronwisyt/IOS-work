@@ -649,7 +649,6 @@ static id<MTLComputePipelineState> AMHook_mtlNewComputePipelineSync(id self, SEL
                     os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
                 }
                 if (cached) {
-                    AMDeepGlowRegisterRenderPSO(desc, cached);
                     return cached;
                 }
             }
