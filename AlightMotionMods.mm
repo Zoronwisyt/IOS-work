@@ -425,6 +425,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
         if ([source containsString:@"amDeepGlowFastMagic"]) customKind = 1;
         else if ([source containsString:@"amTimeSliceFastMagic"]) customKind = 2;
         else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
+        else if ([source containsString:@"amRSMBMagic"]) customKind = 4;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -482,6 +483,7 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
         if ([source containsString:@"amDeepGlowFastMagic"]) customKind = 1;
         else if ([source containsString:@"amTimeSliceFastMagic"]) customKind = 2;
         else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
+        else if ([source containsString:@"amRSMBMagic"]) customKind = 4;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -29841,6 +29843,7 @@ static const void *const kAMDeepGlowFuncTagKey   = &kAMDeepGlowFuncTagKey;
 static constexpr float kAMDeepGlowMagicFloat     = 246810.25f;
 static constexpr float kAMTimeSliceFastMagicFloat = 246820.25f;
 static constexpr float kAMMBLooksMagicFloat       = 246830.25f;
+static constexpr float kAMRSMBMagicFloat          = 246840.25f;
 static constexpr float kAMDGFSigmaScale          = 0.2449489742783178f; // sqrt(0.06)
 static constexpr float kAMDGFGammaToLin          = 2.222222f;
 static constexpr float kAMDGFlinToGamma          = 0.45454545f;
@@ -29907,6 +29910,15 @@ struct AMMBLooksUniformLayout {
     AMDGFFieldSpec linearGamma;
 };
 
+struct AMRSMBUniformLayout {
+    BOOL valid = NO;
+    AMDGFFieldSpec magic;
+    AMDGFFieldSpec blurAmount;
+    AMDGFFieldSpec motionSensitivity;
+    AMDGFFieldSpec video360;
+    AMDGFFieldSpec quality;
+};
+
 struct AMDGFPSORecord {
     const void *psoPtr;
     BOOL blendEnabled;
@@ -29917,6 +29929,7 @@ static os_unfair_lock gAMDeepGlowLock = OS_UNFAIR_LOCK_INIT;
 static AMDGFUniformLayout gAMDeepGlowLayout;
 static AMTSFUniformLayout gAMTimeSliceLayout;
 static AMMBLooksUniformLayout gAMMBLooksLayout;
+static AMRSMBUniformLayout gAMRSMBLayout;
 static AMDGFPSORecord gAMDeepGlowPSOs[32];
 static int gAMDeepGlowPSOCount = 0;
 
@@ -30078,6 +30091,26 @@ static void AMCustomShaderRegisterSource(NSString *source, uint8_t kind) {
             parsed.valid = YES;
             os_unfair_lock_lock(&gAMDeepGlowLock);
             gAMMBLooksLayout = parsed;
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+        }
+    } else if (kind == 4) {
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        BOOL alreadyValid = gAMRSMBLayout.valid;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+        if (alreadyValid) return;
+
+        __block AMRSMBUniformLayout parsed;
+        AMParseACShaderParams(source, ^(NSString *nameStr, AMDGFFieldSpec spec) {
+            if      ([nameStr isEqualToString:@"amRSMBMagic"])       parsed.magic = spec;
+            else if ([nameStr isEqualToString:@"blurAmount"])        parsed.blurAmount = spec;
+            else if ([nameStr isEqualToString:@"motionSensitivity"]) parsed.motionSensitivity = spec;
+            else if ([nameStr isEqualToString:@"video360"])          parsed.video360 = spec;
+            else if ([nameStr isEqualToString:@"quality"])           parsed.quality = spec;
+        });
+        if (parsed.magic.offset >= 0 && parsed.blurAmount.offset >= 0) {
+            parsed.valid = YES;
+            os_unfair_lock_lock(&gAMDeepGlowLock);
+            gAMRSMBLayout = parsed;
             os_unfair_lock_unlock(&gAMDeepGlowLock);
         }
     }
@@ -30710,6 +30743,7 @@ static uint64_t gAMDGFStampCounter = 0;
 
 static void AMTimeSlicePurgeCaches(void);
 static void AMMBLooksPurgeCaches(void);
+static void AMRSMBPurgeCaches(void);
 
 static void AMCustomShaderPurgeCaches(void) {
     os_unfair_lock_lock(&gAMDeepGlowLock);
@@ -30717,6 +30751,7 @@ static void AMCustomShaderPurgeCaches(void) {
     os_unfair_lock_unlock(&gAMDeepGlowLock);
     AMTimeSlicePurgeCaches();
     AMMBLooksPurgeCaches();
+    AMRSMBPurgeCaches();
 }
 
 static id<MTLTexture> AMDGFMakePrivateRGBA16F(id<MTLDevice> dev, uint32_t w, uint32_t h) {
@@ -30983,6 +31018,15 @@ static BOOL AMMBLooksHasValidMagic(const uint8_t *buf, NSUInteger len) {
     if (!lay.valid) return NO;
     float m = AMDGFReadFloat(buf, len, lay.magic, 0.0f);
     return fabsf(m - kAMMBLooksMagicFloat) < 0.5f;
+}
+
+static BOOL AMRSMBHasValidMagic(const uint8_t *buf, NSUInteger len) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    AMRSMBUniformLayout lay = gAMRSMBLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return NO;
+    float m = AMDGFReadFloat(buf, len, lay.magic, 0.0f);
+    return fabsf(m - kAMRSMBMagicFloat) < 0.5f;
 }
 
 static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
@@ -35648,6 +35692,8 @@ static void AMHook_mtlEncSetFragmentTexture(id self, SEL _cmd, id<MTLTexture> te
     }
 }
 
+static void AMRSMBExecuteOnCommandBuffer(const AMDeepGlowPendingState &state);
+
 static BOOL AMDGFShouldInterceptDraw(id enc) {
     if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) == 0, 1)) return NO;
     if (gAMDeepGlowEncState.enc != enc || gAMDeepGlowEncState.effectKind == 0) return NO;
@@ -35658,6 +35704,8 @@ static BOOL AMDGFShouldInterceptDraw(id enc) {
         if (!AMTimeSliceHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
     } else if (gAMDeepGlowEncState.effectKind == 3) {
         if (!AMMBLooksHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
+    } else if (gAMDeepGlowEncState.effectKind == 4) {
+        if (!AMRSMBHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
     } else {
         return NO;
     }
@@ -35707,8 +35755,749 @@ static void AMHook_mtlEncEndEncoding(id self, SEL _cmd) {
             AMTimeSliceFastExecuteOnCommandBuffer(captured);
         } else if (captured.effectKind == 3) {
             AMMBLooksExecuteOnCommandBuffer(captured);
+        } else if (captured.effectKind == 4) {
+            AMRSMBExecuteOnCommandBuffer(captured);
         }
     }
+}
+
+// ============================================================================
+// Module 30: ReelSmart Motion Blur (RSMB) Native Metal Optical Flow Engine
+// ============================================================================
+
+static NSString *const kAMRSMBMSLSource =
+    @"#include <metal_stdlib>\n"
+    @"using namespace metal;\n"
+    @"\n"
+    @"struct RSMBRefineParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    uint video360;\n"
+    @"    float flowScale;\n"
+    @"    float reg;\n"
+    @"    float lvlWeight;\n"
+    @"    float stepClamp;\n"
+    @"    float pad0;\n"
+    @"};\n"
+    @"\n"
+    @"struct RSMBSmoothParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    uint video360;\n"
+    @"    float sigmaColorSq;\n"
+    @"};\n"
+    @"\n"
+    @"struct RSMBBlurParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    uint video360;\n"
+    @"    uint hasPrev;\n"
+    @"    uint maxHalfSteps;\n"
+    @"    float blurAmount;\n"
+    @"    float effBlurScale;\n"
+    @"    float maxBlurPx;\n"
+    @"    float flowToPxX;\n"
+    @"    float flowToPxY;\n"
+    @"};\n"
+    @"\n"
+    @"inline float2 rsmb_wrap_uv(float2 uv, uint video360) {\n"
+    @"    if (video360 != 0u) {\n"
+    @"        uv.x = fract(uv.x);\n"
+    @"    } else {\n"
+    @"        uv.x = clamp(uv.x, 0.0f, 1.0f);\n"
+    @"    }\n"
+    @"    uv.y = clamp(uv.y, 0.0f, 1.0f);\n"
+    @"    return uv;\n"
+    @"}\n"
+    @"\n"
+    @"kernel void rsmb_build_base(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(1)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint w = dstTex.get_width();\n"
+    @"    uint h = dstTex.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));\n"
+    @"    dstTex.write(srcTex.sample(sampLin, uv), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void rsmb_downsample2x(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(1)]],\n"
+    @"    constant uint& video360 [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint dw = dstTex.get_width();\n"
+    @"    uint dh = dstTex.get_height();\n"
+    @"    if (gid.x >= dw || gid.y >= dh) return;\n"
+    @"    float2 invSrc = 1.0f / float2(float(srcTex.get_width()), float(srcTex.get_height()));\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 base = (float2(gid) * 2.0f + 0.5f) * invSrc;\n"
+    @"    float4 c = 0.25f * (\n"
+    @"        srcTex.sample(sampLin, rsmb_wrap_uv(base + float2(0.0f, 0.0f), video360)) +\n"
+    @"        srcTex.sample(sampLin, rsmb_wrap_uv(base + float2(invSrc.x, 0.0f), video360)) +\n"
+    @"        srcTex.sample(sampLin, rsmb_wrap_uv(base + float2(0.0f, invSrc.y), video360)) +\n"
+    @"        srcTex.sample(sampLin, rsmb_wrap_uv(base + float2(invSrc.x, invSrc.y), video360))\n"
+    @"    );\n"
+    @"    dstTex.write(c, gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void rsmb_flow_refine(\n"
+    @"    texture2d<float, access::sample> prevTex [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> currTex [[texture(1)]],\n"
+    @"    texture2d<float, access::sample> inFlow  [[texture(2)]],\n"
+    @"    texture2d<float, access::write>  outFlow [[texture(3)]],\n"
+    @"    constant RSMBRefineParams& p [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 invSz = 1.0f / float2(float(p.width), float(p.height));\n"
+    @"    float2 uv0 = (float2(gid) + 0.5f) * invSz;\n"
+    @"\n"
+    @"    float2 u0 = float2(0.0f);\n"
+    @"    if (p.flowScale > 0.0f) {\n"
+    @"        u0 = inFlow.sample(sampLin, rsmb_wrap_uv(uv0, p.video360)).xy * p.flowScale;\n"
+    @"    }\n"
+    @"\n"
+    @"    float3 cCenter = currTex.sample(sampLin, uv0).rgb;\n"
+    @"    float gxx = 0.0f, gxy = 0.0f, gyy = 0.0f;\n"
+    @"    float bx = 0.0f, by = 0.0f;\n"
+    @"    float errSum = 0.0f;\n"
+    @"    float wSum = 0.0f;\n"
+    @"\n"
+    @"    for (int dy = -1; dy <= 1; ++dy) {\n"
+    @"        for (int dx = -1; dx <= 1; ++dx) {\n"
+    @"            float2 qUV = rsmb_wrap_uv(uv0 + float2(float(dx), float(dy)) * invSz, p.video360);\n"
+    @"            float3 cQ = currTex.sample(sampLin, qUV).rgb;\n"
+    @"            float3 dc = cQ - cCenter;\n"
+    @"            float w = exp(-dot(dc, dc) * 12.0f);\n"
+    @"\n"
+    @"            float3 cR = currTex.sample(sampLin, rsmb_wrap_uv(qUV + float2(invSz.x, 0.0f), p.video360)).rgb;\n"
+    @"            float3 cL = currTex.sample(sampLin, rsmb_wrap_uv(qUV - float2(invSz.x, 0.0f), p.video360)).rgb;\n"
+    @"            float3 cD = currTex.sample(sampLin, rsmb_wrap_uv(qUV + float2(0.0f, invSz.y), p.video360)).rgb;\n"
+    @"            float3 cU = currTex.sample(sampLin, rsmb_wrap_uv(qUV - float2(0.0f, invSz.y), p.video360)).rgb;\n"
+    @"\n"
+    @"            float3 Ix = 0.5f * (cR - cL);\n"
+    @"            float3 Iy = 0.5f * (cD - cU);\n"
+    @"\n"
+    @"            float2 warpUV = rsmb_wrap_uv(qUV - u0 * invSz, p.video360);\n"
+    @"            float3 pWarp = prevTex.sample(sampLin, warpUV).rgb;\n"
+    @"            float3 It = pWarp - cQ;\n"
+    @"\n"
+    @"            gxx += w * dot(Ix, Ix);\n"
+    @"            gxy += w * dot(Ix, Iy);\n"
+    @"            gyy += w * dot(Iy, Iy);\n"
+    @"            bx  += w * dot(Ix, It);\n"
+    @"            by  += w * dot(Iy, It);\n"
+    @"            errSum += w * (fabs(It.r) + fabs(It.g) + fabs(It.b)) * 0.3333333f;\n"
+    @"            wSum += w;\n"
+    @"        }\n"
+    @"    }\n"
+    @"\n"
+    @"    float reg = p.reg * max(wSum, 1.0f);\n"
+    @"    float a = gxx + reg;\n"
+    @"    float b = gxy;\n"
+    @"    float d = gyy + reg;\n"
+    @"    float det = a * d - b * b;\n"
+    @"\n"
+    @"    float2 dv = float2(0.0f);\n"
+    @"    if (det > 1e-7f) {\n"
+    @"        float invDet = 1.0f / det;\n"
+    @"        dv.x = ( d * bx - b * by) * invDet;\n"
+    @"        dv.y = (-b * bx + a * by) * invDet;\n"
+    @"    }\n"
+    @"\n"
+    @"    float meanErr = errSum / max(wSum, 1e-5f);\n"
+    @"    float occDamp = clamp(1.0f - (meanErr - 0.35f) * 2.0f, 0.0f, 1.0f);\n"
+    @"    dv *= occDamp * p.lvlWeight;\n"
+    @"\n"
+    @"    float dvLen = length(dv);\n"
+    @"    if (dvLen > p.stepClamp) {\n"
+    @"        dv *= (p.stepClamp / dvLen);\n"
+    @"    }\n"
+    @"\n"
+    @"    float2 uNew = clamp(u0 + dv, float2(-64.0f), float2(64.0f));\n"
+    @"    outFlow.write(float4(uNew, 0.0f, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void rsmb_flow_smooth(\n"
+    @"    texture2d<float, access::sample> currTex [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> inFlow  [[texture(1)]],\n"
+    @"    texture2d<float, access::write>  outFlow [[texture(2)]],\n"
+    @"    constant RSMBSmoothParams& p [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= p.width || gid.y >= p.height) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 invSz = 1.0f / float2(float(p.width), float(p.height));\n"
+    @"    float2 uv0 = (float2(gid) + 0.5f) * invSz;\n"
+    @"\n"
+    @"    float3 c0 = currTex.sample(sampLin, uv0).rgb;\n"
+    @"    float2 acc = float2(0.0f);\n"
+    @"    float wSum = 0.0f;\n"
+    @"\n"
+    @"    for (int dy = -1; dy <= 1; ++dy) {\n"
+    @"        for (int dx = -1; dx <= 1; ++dx) {\n"
+    @"            float2 qUV = rsmb_wrap_uv(uv0 + float2(float(dx), float(dy)) * invSz, p.video360);\n"
+    @"            float3 dc = currTex.sample(sampLin, qUV).rgb - c0;\n"
+    @"            float spW = (dx == 0 && dy == 0) ? 1.0f : ((dx == 0 || dy == 0) ? 0.75f : 0.5f);\n"
+    @"            float w = spW * exp(-dot(dc, dc) / max(p.sigmaColorSq, 1e-5f));\n"
+    @"            acc += inFlow.sample(sampLin, qUV).xy * w;\n"
+    @"            wSum += w;\n"
+    @"        }\n"
+    @"    }\n"
+    @"    outFlow.write(float4(acc / max(wSum, 1e-5f), 0.0f, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"struct RSMBVertOut {\n"
+    @"    float4 pos [[position]];\n"
+    @"};\n"
+    @"\n"
+    @"vertex RSMBVertOut rsmb_blur_vert(uint vid [[vertex_id]]) {\n"
+    @"    float2 pos[3] = {\n"
+    @"        float2(-1.0f,  1.0f),\n"
+    @"        float2( 3.0f,  1.0f),\n"
+    @"        float2(-1.0f, -3.0f)\n"
+    @"    };\n"
+    @"    RSMBVertOut out;\n"
+    @"    out.pos = float4(pos[vid], 0.0f, 1.0f);\n"
+    @"    return out;\n"
+    @"}\n"
+    @"\n"
+    @"fragment float4 rsmb_blur_frag(\n"
+    @"    RSMBVertOut in [[stage_in]],\n"
+    @"    texture2d<float, access::sample> srcTex  [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> flowTex [[texture(1)]],\n"
+    @"    constant RSMBBlurParams& p [[buffer(0)]])\n"
+    @"{\n"
+    @"    constexpr sampler sampEdge(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 invRes = 1.0f / float2(float(p.width), float(p.height));\n"
+    @"    float2 uv = in.pos.xy * invRes;\n"
+    @"    float4 orig = srcTex.sample(sampEdge, uv);\n"
+    @"\n"
+    @"    if (p.hasPrev == 0u || fabs(p.blurAmount) < 1e-4f) {\n"
+    @"        return orig;\n"
+    @"    }\n"
+    @"\n"
+    @"    float2 flowVec = flowTex.sample(sampEdge, uv).xy;\n"
+    @"    float2 flowPx = flowVec * float2(p.flowToPxX, p.flowToPxY);\n"
+    @"    float2 halfVec = flowPx * (0.5f * p.effBlurScale);\n"
+    @"\n"
+    @"    float lenSq = dot(halfVec, halfVec);\n"
+    @"    if (lenSq < 1e-6f) {\n"
+    @"        return orig;\n"
+    @"    }\n"
+    @"\n"
+    @"    float lenPx = sqrt(lenSq);\n"
+    @"    if (lenPx > p.maxBlurPx) {\n"
+    @"        halfVec *= (p.maxBlurPx / lenPx);\n"
+    @"        lenPx = p.maxBlurPx;\n"
+    @"    }\n"
+    @"\n"
+    @"    int halfSteps = clamp(int(lenPx + 1.0f), 2, int(p.maxHalfSteps));\n"
+    @"    float2 stepUV = (halfVec / float(halfSteps - 1)) * invRes;\n"
+    @"\n"
+    @"    float4 accum = float4(0.0f);\n"
+    @"    int validCount = 0;\n"
+    @"\n"
+    @"    float2 fUV = uv;\n"
+    @"    for (int i = 0; i < halfSteps; ++i) {\n"
+    @"        if (p.video360 != 0u) {\n"
+    @"            float2 wUV = float2(fract(fUV.x), clamp(fUV.y, 0.0f, 1.0f));\n"
+    @"            accum += srcTex.sample(sampEdge, wUV);\n"
+    @"            validCount++;\n"
+    @"        } else if (fUV.x >= 0.0f && fUV.x <= 1.0f && fUV.y >= 0.0f && fUV.y <= 1.0f) {\n"
+    @"            accum += srcTex.sample(sampEdge, fUV);\n"
+    @"            validCount++;\n"
+    @"        }\n"
+    @"        fUV += stepUV;\n"
+    @"    }\n"
+    @"\n"
+    @"    float2 bUV = uv - stepUV;\n"
+    @"    for (int i = 1; i < halfSteps; ++i) {\n"
+    @"        if (p.video360 != 0u) {\n"
+    @"            float2 wUV = float2(fract(bUV.x), clamp(bUV.y, 0.0f, 1.0f));\n"
+    @"            accum += srcTex.sample(sampEdge, wUV);\n"
+    @"            validCount++;\n"
+    @"        } else if (bUV.x >= 0.0f && bUV.x <= 1.0f && bUV.y >= 0.0f && bUV.y <= 1.0f) {\n"
+    @"            accum += srcTex.sample(sampEdge, bUV);\n"
+    @"            validCount++;\n"
+    @"        }\n"
+    @"        bUV -= stepUV;\n"
+    @"    }\n"
+    @"\n"
+    @"    float4 blurred = accum / float(max(validCount, 1));\n"
+    @"    if (p.blurAmount < 0.0f) {\n"
+    @"        float4 res = orig + (blurred - orig) * p.blurAmount;\n"
+    @"        if (res.a <= 0.0f) return float4(0.0f);\n"
+    @"        if (res.a > 1.0f) {\n"
+    @"            res.rgb /= res.a;\n"
+    @"            res.a = 1.0f;\n"
+    @"        }\n"
+    @"        res.rgb = max(res.rgb, float3(0.0f));\n"
+    @"        return res;\n"
+    @"    }\n"
+    @"    return blurred;\n"
+    @"}\n";
+
+struct RSMBRefineParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t video360;
+    float flowScale;
+    float reg;
+    float lvlWeight;
+    float stepClamp;
+    float pad0;
+};
+
+struct RSMBSmoothParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t video360;
+    float sigmaColorSq;
+};
+
+struct RSMBBlurParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t video360;
+    uint32_t hasPrev;
+    uint32_t maxHalfSteps;
+    float blurAmount;
+    float effBlurScale;
+    float maxBlurPx;
+    float flowToPxX;
+    float flowToPxY;
+};
+
+@interface AMRSMBDevicePipelines : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLLibrary> library;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsBuildBase;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsDownsample;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsFlowRefine;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsFlowSmooth;
+@property (nonatomic, strong) id<MTLFunction> vertFunc;
+@property (nonatomic, strong) id<MTLFunction> fragFunc;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *renderPSOs;
+@end
+
+@implementation AMRSMBDevicePipelines
+@end
+
+@interface AMRSMBState : NSObject {
+@public
+    id<MTLDevice> device;
+    uint32_t srcW;
+    uint32_t srcH;
+    uint32_t flowW;
+    uint32_t flowH;
+    int numLevels;
+    uint32_t lvlW[5];
+    uint32_t lvlH[5];
+    id<MTLTexture> prevPyr[5];
+    id<MTLTexture> currPyr[5];
+    id<MTLTexture> flowA[5];
+    id<MTLTexture> flowB[5];
+    float fps;
+    float lastTimeSec;
+    int64_t currFrameIdx;
+    float lastFrameDelta;
+    BOOL hasTime;
+    BOOL hasPrev;
+    uint64_t stamp;
+}
+@end
+
+@implementation AMRSMBState
+@end
+
+static NSMutableArray<AMRSMBDevicePipelines *> *gAMRSMBPipelineBanks = nil;
+static NSMutableArray<AMRSMBState *> *gAMRSMBStates = nil;
+static uint64_t gAMRSMBStamp = 0;
+
+static void AMRSMBPurgeCaches(void) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    [gAMRSMBStates removeAllObjects];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
+static AMRSMBDevicePipelines *AMRSMBGetPipelinesForDevice(id<MTLDevice> dev) {
+    if (!dev) return nil;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    for (AMRSMBDevicePipelines *b in gAMRSMBPipelineBanks) {
+        if (b.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return b;
+        }
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    NSError *err = nil;
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.fastMathEnabled = YES;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kAMRSMBMSLSource options:opts error:&err];
+    if (!lib) return nil;
+
+    auto mkCPS = [&](NSString *name) -> id<MTLComputePipelineState> {
+        id<MTLFunction> f = [lib newFunctionWithName:name];
+        return f ? [dev newComputePipelineStateWithFunction:f error:nil] : nil;
+    };
+
+    AMRSMBDevicePipelines *bank = [[AMRSMBDevicePipelines alloc] init];
+    bank.device = dev;
+    bank.library = lib;
+    bank.cpsBuildBase = mkCPS(@"rsmb_build_base");
+    bank.cpsDownsample = mkCPS(@"rsmb_downsample2x");
+    bank.cpsFlowRefine = mkCPS(@"rsmb_flow_refine");
+    bank.cpsFlowSmooth = mkCPS(@"rsmb_flow_smooth");
+    bank.vertFunc = [lib newFunctionWithName:@"rsmb_blur_vert"];
+    bank.fragFunc = [lib newFunctionWithName:@"rsmb_blur_frag"];
+    bank.renderPSOs = [NSMutableDictionary dictionary];
+    if (!bank.cpsBuildBase || !bank.cpsDownsample || !bank.cpsFlowRefine || !bank.cpsFlowSmooth ||
+        !bank.vertFunc || !bank.fragFunc) {
+        return nil;
+    }
+
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMRSMBPipelineBanks) gAMRSMBPipelineBanks = [NSMutableArray array];
+    for (AMRSMBDevicePipelines *existing in gAMRSMBPipelineBanks) {
+        if (existing.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return existing;
+        }
+    }
+    [gAMRSMBPipelineBanks addObject:bank];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    return bank;
+}
+
+static id<MTLRenderPipelineState> AMRSMBGetRenderPSO(AMRSMBDevicePipelines *bank, MTLPixelFormat fmt, BOOL blendEnabled) {
+    NSNumber *key = @(((uint64_t)fmt << 1) | (blendEnabled ? 1ULL : 0ULL));
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    id<MTLRenderPipelineState> cached = bank.renderPSOs[key];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (cached) return cached;
+
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = bank.vertFunc;
+    rpd.fragmentFunction = bank.fragFunc;
+    MTLRenderPipelineColorAttachmentDescriptor *att = rpd.colorAttachments[0];
+    att.pixelFormat = fmt;
+    if (blendEnabled) {
+        att.blendingEnabled = YES;
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorOne;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    } else {
+        att.blendingEnabled = NO;
+    }
+    id<MTLRenderPipelineState> pso = [bank.device newRenderPipelineStateWithDescriptor:rpd error:nil];
+    if (pso) {
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        bank.renderPSOs[key] = pso;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+    }
+    return pso;
+}
+
+static id<MTLTexture> AMRSMBMakePrivateTex(id<MTLDevice> dev, MTLPixelFormat fmt, uint32_t w, uint32_t h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:(w > 0 ? w : 1)
+                                                                                 height:(h > 0 ? h : 1)
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    return [dev newTextureWithDescriptor:td];
+}
+
+static AMRSMBState *AMRSMBCheckoutState(id<MTLDevice> dev, uint32_t srcW, uint32_t srcH, uint32_t maxDim) {
+    uint32_t fw = srcW;
+    uint32_t fh = srcH;
+    uint32_t maxSrc = (srcW > srcH) ? srcW : srcH;
+    if (maxSrc > maxDim && maxSrc > 0) {
+        double sc = (double)maxDim / (double)maxSrc;
+        fw = (uint32_t)fmax(16.0, floor((double)srcW * sc));
+        fh = (uint32_t)fmax(16.0, floor((double)srcH * sc));
+    }
+
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMRSMBStates) gAMRSMBStates = [NSMutableArray array];
+    AMRSMBState *found = nil;
+    for (NSInteger i = 0; i < (NSInteger)gAMRSMBStates.count; ++i) {
+        AMRSMBState *s = gAMRSMBStates[i];
+        if (s->device == dev && s->srcW == srcW && s->srcH == srcH && s->flowW == fw && s->flowH == fh) {
+            found = s;
+            [gAMRSMBStates removeObjectAtIndex:i];
+            break;
+        }
+    }
+    if (!found && gAMRSMBStates.count >= 2) {
+        NSInteger oldestIdx = 0;
+        uint64_t oldestStamp = UINT64_MAX;
+        for (NSInteger i = 0; i < (NSInteger)gAMRSMBStates.count; ++i) {
+            AMRSMBState *s = gAMRSMBStates[i];
+            if (s->stamp < oldestStamp) {
+                oldestStamp = s->stamp;
+                oldestIdx = i;
+            }
+        }
+        [gAMRSMBStates removeObjectAtIndex:oldestIdx];
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    if (!found) {
+        found = [[AMRSMBState alloc] init];
+        found->device = dev;
+        found->srcW = srcW;
+        found->srcH = srcH;
+        found->flowW = fw;
+        found->flowH = fh;
+        found->fps = 30.0f;
+        found->lastTimeSec = -1e9f;
+        found->currFrameIdx = 0;
+        found->lastFrameDelta = 1.0f;
+        found->hasTime = NO;
+        found->hasPrev = NO;
+
+        int levels = 0;
+        uint32_t cw = fw, ch = fh;
+        while (levels < 5 && cw >= 16 && ch >= 16) {
+            found->lvlW[levels] = cw;
+            found->lvlH[levels] = ch;
+            found->prevPyr[levels] = AMRSMBMakePrivateTex(dev, MTLPixelFormatRGBA8Unorm, cw, ch);
+            found->currPyr[levels] = AMRSMBMakePrivateTex(dev, MTLPixelFormatRGBA8Unorm, cw, ch);
+            found->flowA[levels] = AMRSMBMakePrivateTex(dev, MTLPixelFormatRG16Float, cw, ch);
+            found->flowB[levels] = AMRSMBMakePrivateTex(dev, MTLPixelFormatRG16Float, cw, ch);
+            if (!found->prevPyr[levels] || !found->currPyr[levels] ||
+                !found->flowA[levels] || !found->flowB[levels]) {
+                return nil;
+            }
+            levels++;
+            cw /= 2;
+            ch /= 2;
+        }
+        if (levels == 0) return nil;
+        found->numLevels = levels;
+    }
+    return found;
+}
+
+static void AMRSMBReturnState(AMRSMBState *st) {
+    if (!st) return;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMRSMBStates) gAMRSMBStates = [NSMutableArray array];
+    st->stamp = ++gAMRSMBStamp;
+    if (gAMRSMBStates.count >= 2) {
+        NSInteger oldestIdx = 0;
+        uint64_t oldestStamp = UINT64_MAX;
+        for (NSInteger i = 0; i < (NSInteger)gAMRSMBStates.count; ++i) {
+            AMRSMBState *s = gAMRSMBStates[i];
+            if (s->stamp < oldestStamp) {
+                oldestStamp = s->stamp;
+                oldestIdx = i;
+            }
+        }
+        [gAMRSMBStates removeObjectAtIndex:oldestIdx];
+    }
+    [gAMRSMBStates addObject:st];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
+static void AMRSMBExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
+    id<MTLCommandBuffer> cb = state.cmdBuf;
+    id<MTLTexture> srcTex = state.srcTex;
+    id<MTLTexture> dstTex = state.dstTex;
+    if (!cb || !srcTex || !dstTex) return;
+
+    uint32_t W = (uint32_t)dstTex.width;
+    uint32_t H = (uint32_t)dstTex.height;
+    if (W == 0 || H == 0) return;
+
+    AMRSMBUniformLayout lay;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    lay = gAMRSMBLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return;
+
+    const uint8_t *pb = state.paramsBuf;
+    NSUInteger plen = state.paramsLen;
+
+    float blurAmount        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.blurAmount, 0.5f), -2.0f), 10.0f);
+    float motionSensitivity = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.motionSensitivity, 70.0f), 0.0f), 100.0f);
+    BOOL video360           = AMDGFReadBool(pb, plen, lay.video360, NO);
+    int quality             = AMDGFReadInt(pb, plen, lay.quality, 1);
+    if (quality < 0) quality = 0;
+    if (quality > 1) quality = 1;
+
+    id<MTLDevice> dev = cb.device;
+    AMRSMBDevicePipelines *bank = AMRSMBGetPipelinesForDevice(dev);
+    if (!bank) return;
+    id<MTLRenderPipelineState> renderPSO = AMRSMBGetRenderPSO(bank, dstTex.pixelFormat, state.blendEnabled);
+    if (!renderPSO) return;
+
+    uint32_t maxFlowDim = (quality == 0) ? 416u : 640u;
+    AMRSMBState *st = AMRSMBCheckoutState(dev, W, H, maxFlowDim);
+    if (!st) return;
+
+    float tSec = state.hasShaderIn ? state.shaderTimeSec : 0.0f;
+    if (st->hasTime) {
+        float dt = fabsf(tSec - st->lastTimeSec);
+        if (dt > 0.004f && dt < 0.25f) {
+            float est = 1.0f / dt;
+            static const float kStdFps[] = { 24.0f, 25.0f, 30.0f, 48.0f, 50.0f, 60.0f, 120.0f };
+            float best = est;
+            float bestDiff = 1e9f;
+            for (int i = 0; i < 7; ++i) {
+                float diff = fabsf(est - kStdFps[i]) / kStdFps[i];
+                if (diff < bestDiff) { bestDiff = diff; best = kStdFps[i]; }
+            }
+            if (bestDiff < 0.12f) {
+                st->fps = best;
+            }
+        }
+    }
+
+    int64_t currFrameIdx = (int64_t)llround((double)tSec * (double)st->fps);
+    if (st->hasTime) {
+        int64_t dIdx = currFrameIdx - st->currFrameIdx;
+        if (dIdx == 0) {
+            // Paused on same frame (e.g. live slider scrub): keep prevPyr intact
+        } else if (llabs(dIdx) <= 3) {
+            for (int l = 0; l < st->numLevels; ++l) {
+                id<MTLTexture> tmp = st->prevPyr[l];
+                st->prevPyr[l] = st->currPyr[l];
+                st->currPyr[l] = tmp;
+            }
+            st->hasPrev = YES;
+            st->lastFrameDelta = (float)dIdx;
+        } else {
+            st->hasPrev = NO;
+            st->lastFrameDelta = 1.0f;
+        }
+    } else {
+        st->hasPrev = NO;
+        st->lastFrameDelta = 1.0f;
+    }
+    st->lastTimeSec = tSec;
+    st->currFrameIdx = currFrameIdx;
+    st->hasTime = YES;
+
+    uint32_t v360 = video360 ? 1u : 0u;
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (ce) {
+        [ce setTexture:srcTex atIndex:0];
+        [ce setTexture:st->currPyr[0] atIndex:1];
+        AMDGFDispatch2D(ce, bank.cpsBuildBase, st->lvlW[0], st->lvlH[0]);
+
+        for (int l = 1; l < st->numLevels; ++l) {
+            [ce setTexture:st->currPyr[l - 1] atIndex:0];
+            [ce setTexture:st->currPyr[l] atIndex:1];
+            [ce setBytes:&v360 length:sizeof(v360) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsDownsample, st->lvlW[l], st->lvlH[l]);
+        }
+
+        if (st->hasPrev && fabsf(blurAmount) >= 1e-4f) {
+            float sens01 = fminf(fmaxf(motionSensitivity / 100.0f, 0.0f), 1.0f);
+            float sensLvl = (float)st->numLevels + 2.0f * log2f(fmaxf(sens01, 1e-4f));
+            float reg = 0.06f + (0.004f - 0.06f) * sens01;
+            float sigmaColor = 0.32f + (0.045f - 0.32f) * sens01;
+            int numIter = (quality == 0) ? 1 : 2;
+
+            for (int lvl = st->numLevels - 1; lvl >= 0; --lvl) {
+                float lvlWeight = fminf(fmaxf(sensLvl - (float)(st->numLevels - 1 - lvl), 0.0f), 1.0f);
+                uint32_t lw = st->lvlW[lvl];
+                uint32_t lh = st->lvlH[lvl];
+
+                RSMBRefineParams rp;
+                rp.width = lw;
+                rp.height = lh;
+                rp.video360 = v360;
+                rp.flowScale = (lvl == st->numLevels - 1) ? 0.0f : 2.0f;
+                rp.reg = reg;
+                rp.lvlWeight = lvlWeight;
+                rp.stepClamp = 2.5f;
+                rp.pad0 = 0.0f;
+
+                id<MTLTexture> coarseIn = (lvl == st->numLevels - 1) ? st->flowA[lvl] : st->flowA[lvl + 1];
+                [ce setTexture:st->prevPyr[lvl] atIndex:0];
+                [ce setTexture:st->currPyr[lvl] atIndex:1];
+                [ce setTexture:coarseIn atIndex:2];
+                [ce setTexture:st->flowB[lvl] atIndex:3];
+                [ce setBytes:&rp length:sizeof(rp) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsFlowRefine, lw, lh);
+
+                id<MTLTexture> flowBeforeSmooth = st->flowB[lvl];
+                id<MTLTexture> flowAfterSmooth = st->flowA[lvl];
+                if (numIter >= 2) {
+                    rp.flowScale = 1.0f;
+                    [ce setTexture:st->prevPyr[lvl] atIndex:0];
+                    [ce setTexture:st->currPyr[lvl] atIndex:1];
+                    [ce setTexture:st->flowB[lvl] atIndex:2];
+                    [ce setTexture:st->flowA[lvl] atIndex:3];
+                    [ce setBytes:&rp length:sizeof(rp) atIndex:0];
+                    AMDGFDispatch2D(ce, bank.cpsFlowRefine, lw, lh);
+                    flowBeforeSmooth = st->flowA[lvl];
+                    flowAfterSmooth = st->flowB[lvl];
+                }
+
+                RSMBSmoothParams sp;
+                sp.width = lw;
+                sp.height = lh;
+                sp.video360 = v360;
+                sp.sigmaColorSq = sigmaColor * sigmaColor;
+
+                [ce setTexture:st->currPyr[lvl] atIndex:0];
+                [ce setTexture:flowBeforeSmooth atIndex:1];
+                [ce setTexture:flowAfterSmooth atIndex:2];
+                [ce setBytes:&sp length:sizeof(sp) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsFlowSmooth, lw, lh);
+
+                if (flowAfterSmooth != st->flowA[lvl]) {
+                    id<MTLTexture> tmp = st->flowA[lvl];
+                    st->flowA[lvl] = st->flowB[lvl];
+                    st->flowB[lvl] = tmp;
+                }
+            }
+        }
+        [ce endEncoding];
+    }
+
+    float fDelta = (fabsf(st->lastFrameDelta) > 0.5f) ? st->lastFrameDelta : 1.0f;
+    RSMBBlurParams bp;
+    bp.width = W;
+    bp.height = H;
+    bp.video360 = v360;
+    bp.hasPrev = st->hasPrev ? 1u : 0u;
+    bp.maxHalfSteps = (quality == 0) ? 20u : 48u;
+    bp.blurAmount = blurAmount;
+    bp.effBlurScale = (blurAmount < 0.0f) ? 0.5f : blurAmount;
+    bp.maxBlurPx = (quality == 0) ? 96.0f : 192.0f;
+    bp.flowToPxX = ((float)W / (float)st->flowW) / fDelta;
+    bp.flowToPxY = ((float)H / (float)st->flowH) / fDelta;
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = dstTex;
+    rpd.colorAttachments[0].loadAction = state.blendEnabled ? MTLLoadActionLoad : MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (re) {
+        [re setRenderPipelineState:renderPSO];
+        [re setFragmentTexture:srcTex atIndex:0];
+        [re setFragmentTexture:st->flowA[0] atIndex:1];
+        [re setFragmentBytes:&bp length:sizeof(bp) atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+    }
+
+    AMRSMBReturnState(st);
 }
 
 static void AMInstallDeepGlowMetalHooks(void) {
@@ -36186,7 +36975,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.11-9";
+                static NSString *const kAMModBuildVersion = @"2026.12.12-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
