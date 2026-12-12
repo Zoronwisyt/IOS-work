@@ -468,9 +468,9 @@ inline float3 mbl_eval_point_tool(
             float3 t = clamp((x - bp) / (wp - bp), 0.0f, 1.0f);
             float k = max(p[0], 0.01f);
             float mp = clamp(p[1], 0.05f, 0.95f);
-            float3 curved = (t < mp)
-                ? (mp * pow(max(t / mp, 0.0f), float3(1.0f + k * 0.45f)))
-                : (1.0f - (1.0f - mp) * pow(max((1.0f - t) / (1.0f - mp), 0.0f), float3(1.0f + k * 0.45f)));
+            float3 lowC = mp * pow(max(t / mp, 0.0f), float3(1.0f + k * 0.45f));
+            float3 highC = 1.0f - (1.0f - mp) * pow(max((1.0f - t) / (1.0f - mp), 0.0f), float3(1.0f + k * 0.45f));
+            float3 curved = select(highC, lowC, t < mp);
             curved = curved + (p[2] - 0.5f) * 0.5f;
             if (p[5] > 0.5f) curved = (exp2(max(curved, 0.0f) / 0.23f) - 1.0f) / 16.0f;
             return max(curved, float3(0.0f));
