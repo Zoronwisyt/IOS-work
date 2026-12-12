@@ -224,7 +224,16 @@ static void AMCaptureCVMetalTextureCacheFromCompImpl(void *compImplPtr) {
     } @catch (__unused NSException *ex) {}
 }
 
+static void AMDeepGlowPurgeCaches(void);
+static void AMDeepGlowRegisterShaderSource(NSString *source);
+static void AMDeepGlowTagLibrary(id<MTLLibrary> lib);
+static void AMDeepGlowPropagateFunctionTag(id<MTLLibrary> lib, id<MTLFunction> fn);
+static void AMDeepGlowRegisterRenderPSO(MTLRenderPipelineDescriptor *desc, id<MTLRenderPipelineState> rps);
+static void AMDeepGlowCaptureFragmentBytes(id encoder, const void *bytes, NSUInteger length, NSUInteger index);
+static void AMInstallDeepGlowMetalHooks(void);
+
 static void AMPurgeMetalEngineCaches(BOOL releaseHeap, BOOL clearPipelines) {
+    AMDeepGlowPurgeCaches();
     if (releaseHeap) {
         id<MTLHeap> oldHeap = nil;
         os_unfair_lock_lock(&gAMPrivateHeapLock);
@@ -368,6 +377,7 @@ static id<MTLFunction> AMHook_mtlNewFunctionWithName(id self, SEL _cmd, NSString
                 ? [NSString stringWithFormat:@"%@:%@", libTag, name]
                 : [NSString stringWithFormat:@"def:%lx:%@", (unsigned long)(uintptr_t)(__bridge void *)self, name];
             objc_setAssociatedObject(fn, kAMShaderFuncTagKey, fnTag, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            AMDeepGlowPropagateFunctionTag(self, fn);
 
             os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
             @try {
@@ -410,6 +420,10 @@ static void AMEnsureMTLLibraryClassHooked(id<MTLLibrary> lib) {
 typedef id<MTLLibrary> (*AMOrigMTLNewLibSyncFn)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
 static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, NSError **error) NS_RETURNS_RETAINED {
     NSString *key = nil;
+    BOOL isDeepGlowSource = (source.length > 0 && [source containsString:@"amDeepGlowFastMagic"]);
+    if (isDeepGlowSource) {
+        AMDeepGlowRegisterShaderSource(source);
+    }
     if (gAMPreviewShaderLibCache && source.length > 0) {
         @try {
             key = AMPreviewShaderCacheKey(self, source, options);
@@ -426,6 +440,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
                     os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
                 }
                 if (cached) {
+                    if (isDeepGlowSource) AMDeepGlowTagLibrary(cached);
                     return cached;
                 }
             }
@@ -436,6 +451,9 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
     id<MTLLibrary> lib = nil;
     if (gOrigMTLNewLibSync) {
         lib = ((AMOrigMTLNewLibSyncFn)gOrigMTLNewLibSync)(self, _cmd, source, options, error);
+    }
+    if (lib && isDeepGlowSource) {
+        AMDeepGlowTagLibrary(lib);
     }
     if (lib && key && gAMPreviewShaderLibCache && [lib respondsToSelector:@selector(newFunctionWithName:)]) {
         @try {
@@ -454,6 +472,10 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
 
 static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, MTLNewLibraryCompletionHandler completionHandler) {
     NSString *key = nil;
+    BOOL isDeepGlowSource = (source.length > 0 && [source containsString:@"amDeepGlowFastMagic"]);
+    if (isDeepGlowSource) {
+        AMDeepGlowRegisterShaderSource(source);
+    }
     if (gAMPreviewShaderLibCache && source.length > 0) {
         @try {
             key = AMPreviewShaderCacheKey(self, source, options);
@@ -484,6 +506,9 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
     if (key && gAMPreviewShaderLibCache) {
         NSString *capturedKey = [key copy];
         wrapped = ^(id<MTLLibrary> lib, NSError *err) {
+            if (lib && !err && isDeepGlowSource) {
+                AMDeepGlowTagLibrary(lib);
+            }
             if (lib && !err && [lib respondsToSelector:@selector(newFunctionWithName:)]) {
                 @try {
                     AMEnsureMTLLibraryClassHooked(lib);
@@ -581,6 +606,7 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
                     os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
                 }
                 if (cached) {
+                    AMDeepGlowRegisterRenderPSO(desc, cached);
                     return cached;
                 }
             }
@@ -591,6 +617,9 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
     id<MTLRenderPipelineState> rps = gOrigMTLNewRenderPipelineSync
         ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, desc, error)
         : nil;
+    if (rps && desc) {
+        AMDeepGlowRegisterRenderPSO(desc, rps);
+    }
     if (rps && key && gAMPreviewPipelineCache) {
         @try {
             os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
@@ -620,6 +649,7 @@ static id<MTLComputePipelineState> AMHook_mtlNewComputePipelineSync(id self, SEL
                     os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
                 }
                 if (cached) {
+                    AMDeepGlowRegisterRenderPSO(desc, cached);
                     return cached;
                 }
             }
@@ -13115,7 +13145,12 @@ static thread_local AMPuppetPendingEncoder gAMPendingPuppetEnc = { nil, 0, -1, 0
 static volatile BOOL gAMPuppetAnySlotActive = NO;
 static IMP gOrigMTLSetFragmentBytes = NULL;
 
+static volatile int gAMDeepGlowAnyPSOActive = 0;
+
 static void AMHook_mtlSetFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
+    if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) != 0, 0)) {
+        AMDeepGlowCaptureFragmentBytes(self, bytes, length, index);
+    }
     if (__builtin_expect(!__atomic_load_n(&gAMPuppetAnySlotActive, __ATOMIC_RELAXED) && !gAMPuppetPanelVisible, 1)) {
         if (gOrigMTLSetFragmentBytes) {
             ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))gOrigMTLSetFragmentBytes)(self, _cmd, bytes, length, index);
@@ -29600,6 +29635,1540 @@ static void AMMultiplayerNotifySelectedLayer(uint64_t layerId) {
     [[AMMultiplayerClient shared] acquireLockForLayer:layerId];
 }
 
+// ============================================================================
+// Module 27: DeepGlowFast Native Metal Engine (1:1 AE DeepGlowFast Port)
+// ============================================================================
+
+static const void *const kAMDeepGlowLibTagKey  = &kAMDeepGlowLibTagKey;
+static const void *const kAMDeepGlowFuncTagKey = &kAMDeepGlowFuncTagKey;
+static constexpr float kAMDeepGlowMagicFloat   = 246810.25f;
+static constexpr float kAMDGFSigmaScale        = 0.2449489742783178f; // sqrt(0.06)
+static constexpr float kAMDGFGammaToLin        = 2.222222f;
+static constexpr float kAMDGFlinToGamma        = 0.45454545f;
+static constexpr float kAMDGFPi                = 3.14159265358979323846f;
+
+enum AMDGFParamFieldType : uint8_t {
+    AMDGF_FT_NONE   = 0,
+    AMDGF_FT_FLOAT  = 1,
+    AMDGF_FT_INT32  = 2,
+    AMDGF_FT_BOOL   = 3,
+    AMDGF_FT_FLOAT4 = 4
+};
+
+struct AMDGFFieldSpec {
+    int32_t offset = -1;
+    uint8_t type   = AMDGF_FT_NONE;
+};
+
+struct AMDGFUniformLayout {
+    BOOL valid = NO;
+    AMDGFFieldSpec magic;
+    AMDGFFieldSpec radius;
+    AMDGFFieldSpec exposure;
+    AMDGFFieldSpec threshold;
+    AMDGFFieldSpec thresholdSmooth;
+    AMDGFFieldSpec blendMode;
+    AMDGFFieldSpec gammaCorrect;
+    AMDGFFieldSpec aspectRatio;
+    AMDGFFieldSpec enableAngle;
+    AMDGFFieldSpec aspectAngle;
+    AMDGFFieldSpec caEnable;
+    AMDGFFieldSpec caChannels;
+    AMDGFFieldSpec caAmount;
+    AMDGFFieldSpec tintEnable;
+    AMDGFFieldSpec tintColor;
+    AMDGFFieldSpec tintMode;
+    AMDGFFieldSpec tintMix;
+    AMDGFFieldSpec autoIterations;
+    AMDGFFieldSpec glowIterations;
+    AMDGFFieldSpec ditherEnable;
+    AMDGFFieldSpec ditherMono;
+    AMDGFFieldSpec ditherAmount;
+    AMDGFFieldSpec viewMode;
+    AMDGFFieldSpec sourceOpacity;
+    AMDGFFieldSpec unmult;
+    AMDGFFieldSpec edgeMode;
+};
+
+struct AMDGFPSORecord {
+    const void *psoPtr;
+    BOOL blendEnabled;
+};
+
+static os_unfair_lock gAMDeepGlowLock = OS_UNFAIR_LOCK_INIT;
+static AMDGFUniformLayout gAMDeepGlowLayout;
+static AMDGFPSORecord gAMDeepGlowPSOs[24];
+static int gAMDeepGlowPSOCount = 0;
+
+static void AMDeepGlowRegisterShaderSource(NSString *source) {
+    if (source.length == 0) return;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    BOOL alreadyValid = gAMDeepGlowLayout.valid;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (alreadyValid) return;
+
+    NSString *body = nil;
+    NSRange sRange = [source rangeOfString:@"struct AC_ShaderParams"];
+    if (sRange.location != NSNotFound) {
+        NSRange braceOpen = [source rangeOfString:@"{" options:0 range:NSMakeRange(sRange.location, source.length - sRange.location)];
+        if (braceOpen.location != NSNotFound) {
+            NSRange braceClose = [source rangeOfString:@"}" options:0 range:NSMakeRange(braceOpen.location, source.length - braceOpen.location)];
+            if (braceClose.location != NSNotFound && braceClose.location > braceOpen.location) {
+                body = [source substringWithRange:NSMakeRange(braceOpen.location + 1, braceClose.location - braceOpen.location - 1)];
+            }
+        }
+    }
+    if (!body) {
+        NSRange endTypedef = [source rangeOfString:@"} AC_ShaderParams;"];
+        if (endTypedef.location != NSNotFound) {
+            NSRange openBrace = [source rangeOfString:@"{" options:NSBackwardsSearch range:NSMakeRange(0, endTypedef.location)];
+            if (openBrace.location != NSNotFound) {
+                body = [source substringWithRange:NSMakeRange(openBrace.location + 1, endTypedef.location - openBrace.location - 1)];
+            }
+        }
+    }
+    if (!body.length) return;
+
+    AMDGFUniformLayout parsed;
+    int32_t offset = 0;
+    NSArray<NSString *> *decls = [body componentsSeparatedByString:@";"];
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+
+    for (NSString *rawDecl in decls) {
+        NSString *decl = [rawDecl stringByTrimmingCharactersInSet:ws];
+        if (decl.length == 0) continue;
+        if ([decl hasPrefix:@"//"]) continue;
+
+        NSArray<NSString *> *parts = [decl componentsSeparatedByCharactersInSet:ws];
+        NSMutableArray<NSString *> *tokens = [NSMutableArray arrayWithCapacity:parts.count];
+        for (NSString *p in parts) {
+            if (p.length > 0) [tokens addObject:p];
+        }
+        if (tokens.count < 2) continue;
+
+        NSString *typeStr = tokens[0];
+        NSString *nameStr = tokens[tokens.count - 1];
+
+        int32_t sz = 0, align = 0;
+        uint8_t ftype = AMDGF_FT_NONE;
+
+        if ([typeStr isEqualToString:@"bool"]) {
+            sz = 1; align = 1; ftype = AMDGF_FT_BOOL;
+        } else if ([typeStr isEqualToString:@"float"]) {
+            sz = 4; align = 4; ftype = AMDGF_FT_FLOAT;
+        } else if ([typeStr isEqualToString:@"int"] || [typeStr isEqualToString:@"int32_t"] ||
+                   [typeStr isEqualToString:@"uint"] || [typeStr isEqualToString:@"uint32_t"]) {
+            sz = 4; align = 4; ftype = AMDGF_FT_INT32;
+        } else if ([typeStr isEqualToString:@"float2"] || [typeStr isEqualToString:@"vec2"]) {
+            sz = 8; align = 8;
+        } else if ([typeStr isEqualToString:@"float3"] || [typeStr isEqualToString:@"vec3"] ||
+                   [typeStr isEqualToString:@"float4"] || [typeStr isEqualToString:@"vec4"]) {
+            sz = 16; align = 16; ftype = AMDGF_FT_FLOAT4;
+        } else if ([typeStr isEqualToString:@"half"]) {
+            sz = 2; align = 2;
+        } else if ([typeStr isEqualToString:@"half2"]) {
+            sz = 4; align = 4;
+        } else if ([typeStr isEqualToString:@"half3"] || [typeStr isEqualToString:@"half4"]) {
+            sz = 8; align = 8;
+        } else if ([typeStr isEqualToString:@"float4x4"] || [typeStr isEqualToString:@"mat4"]) {
+            sz = 64; align = 16;
+        } else if ([typeStr isEqualToString:@"float2x2"] || [typeStr isEqualToString:@"mat2"]) {
+            sz = 16; align = 8;
+        } else {
+            continue;
+        }
+
+        offset = (offset + align - 1) & ~(align - 1);
+        AMDGFFieldSpec spec = { offset, ftype };
+
+        if      ([nameStr isEqualToString:@"amDeepGlowFastMagic"]) parsed.magic = spec;
+        else if ([nameStr isEqualToString:@"radius"])              parsed.radius = spec;
+        else if ([nameStr isEqualToString:@"exposure"])            parsed.exposure = spec;
+        else if ([nameStr isEqualToString:@"threshold"])           parsed.threshold = spec;
+        else if ([nameStr isEqualToString:@"thresholdSmooth"])     parsed.thresholdSmooth = spec;
+        else if ([nameStr isEqualToString:@"blendMode"])           parsed.blendMode = spec;
+        else if ([nameStr isEqualToString:@"gammaCorrect"])        parsed.gammaCorrect = spec;
+        else if ([nameStr isEqualToString:@"aspectRatio"])         parsed.aspectRatio = spec;
+        else if ([nameStr isEqualToString:@"enableAngle"])         parsed.enableAngle = spec;
+        else if ([nameStr isEqualToString:@"aspectAngle"])         parsed.aspectAngle = spec;
+        else if ([nameStr isEqualToString:@"caEnable"])            parsed.caEnable = spec;
+        else if ([nameStr isEqualToString:@"caChannels"])          parsed.caChannels = spec;
+        else if ([nameStr isEqualToString:@"caAmount"])            parsed.caAmount = spec;
+        else if ([nameStr isEqualToString:@"tintEnable"])          parsed.tintEnable = spec;
+        else if ([nameStr isEqualToString:@"tintColor"])           parsed.tintColor = spec;
+        else if ([nameStr isEqualToString:@"tintMode"])            parsed.tintMode = spec;
+        else if ([nameStr isEqualToString:@"tintMix"])             parsed.tintMix = spec;
+        else if ([nameStr isEqualToString:@"autoIterations"])      parsed.autoIterations = spec;
+        else if ([nameStr isEqualToString:@"glowIterations"])      parsed.glowIterations = spec;
+        else if ([nameStr isEqualToString:@"ditherEnable"])        parsed.ditherEnable = spec;
+        else if ([nameStr isEqualToString:@"ditherMono"])          parsed.ditherMono = spec;
+        else if ([nameStr isEqualToString:@"ditherAmount"])        parsed.ditherAmount = spec;
+        else if ([nameStr isEqualToString:@"viewMode"])            parsed.viewMode = spec;
+        else if ([nameStr isEqualToString:@"sourceOpacity"])       parsed.sourceOpacity = spec;
+        else if ([nameStr isEqualToString:@"unmult"])              parsed.unmult = spec;
+        else if ([nameStr isEqualToString:@"edgeMode"])            parsed.edgeMode = spec;
+
+        offset += sz;
+    }
+
+    if (parsed.magic.offset >= 0 && parsed.radius.offset >= 0 && parsed.exposure.offset >= 0) {
+        parsed.valid = YES;
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        gAMDeepGlowLayout = parsed;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+    }
+}
+
+static void AMDeepGlowTagLibrary(id<MTLLibrary> lib) {
+    if (!lib) return;
+    objc_setAssociatedObject(lib, kAMDeepGlowLibTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void AMDeepGlowPropagateFunctionTag(id<MTLLibrary> lib, id<MTLFunction> fn) {
+    if (!lib || !fn) return;
+    if (objc_getAssociatedObject(lib, kAMDeepGlowLibTagKey) != nil) {
+        objc_setAssociatedObject(fn, kAMDeepGlowFuncTagKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void AMDeepGlowRegisterRenderPSO(MTLRenderPipelineDescriptor *desc, id<MTLRenderPipelineState> rps) {
+    if (!desc || !rps) return;
+    id<MTLFunction> ff = desc.fragmentFunction;
+    if (!ff || objc_getAssociatedObject(ff, kAMDeepGlowFuncTagKey) == nil) return;
+
+    const void *ptr = (__bridge const void *)rps;
+    BOOL blendEnabled = NO;
+    MTLRenderPipelineColorAttachmentDescriptor *att0 = desc.colorAttachments[0];
+    if (att0 && att0.blendingEnabled) {
+        blendEnabled = YES;
+    }
+
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    BOOL found = NO;
+    for (int i = 0; i < gAMDeepGlowPSOCount; ++i) {
+        if (gAMDeepGlowPSOs[i].psoPtr == ptr) {
+            gAMDeepGlowPSOs[i].blendEnabled = blendEnabled;
+            found = YES;
+            break;
+        }
+    }
+    if (!found && gAMDeepGlowPSOCount < 24) {
+        gAMDeepGlowPSOs[gAMDeepGlowPSOCount++] = { ptr, blendEnabled };
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    __atomic_store_n(&gAMDeepGlowAnyPSOActive, 1, __ATOMIC_RELEASE);
+}
+
+static BOOL AMDeepGlowLookupPSO(id<MTLRenderPipelineState> rps, BOOL *outBlend) {
+    if (!rps) return NO;
+    const void *ptr = (__bridge const void *)rps;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    for (int i = 0; i < gAMDeepGlowPSOCount; ++i) {
+        if (gAMDeepGlowPSOs[i].psoPtr == ptr) {
+            if (outBlend) *outBlend = gAMDeepGlowPSOs[i].blendEnabled;
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return YES;
+        }
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    return NO;
+}
+
+static inline float AMDGFReadFloat(const uint8_t *buf, NSUInteger len, AMDGFFieldSpec f, float defVal) {
+    if (f.offset < 0 || f.type == AMDGF_FT_NONE) return defVal;
+    NSUInteger off = (NSUInteger)f.offset;
+    if (f.type == AMDGF_FT_FLOAT && off + 4 <= len) {
+        float v = 0.0f;
+        memcpy(&v, buf + off, 4);
+        return v;
+    }
+    if (f.type == AMDGF_FT_INT32 && off + 4 <= len) {
+        int32_t v = 0;
+        memcpy(&v, buf + off, 4);
+        return (float)v;
+    }
+    if (f.type == AMDGF_FT_BOOL && off + 1 <= len) {
+        return buf[off] ? 1.0f : 0.0f;
+    }
+    return defVal;
+}
+
+static inline int AMDGFReadInt(const uint8_t *buf, NSUInteger len, AMDGFFieldSpec f, int defVal) {
+    if (f.offset < 0 || f.type == AMDGF_FT_NONE) return defVal;
+    NSUInteger off = (NSUInteger)f.offset;
+    if (f.type == AMDGF_FT_INT32 && off + 4 <= len) {
+        int32_t v = 0;
+        memcpy(&v, buf + off, 4);
+        return (int)v;
+    }
+    if (f.type == AMDGF_FT_FLOAT && off + 4 <= len) {
+        float v = 0.0f;
+        memcpy(&v, buf + off, 4);
+        return (int)llroundf(v);
+    }
+    if (f.type == AMDGF_FT_BOOL && off + 1 <= len) {
+        return buf[off] ? 1 : 0;
+    }
+    return defVal;
+}
+
+static inline BOOL AMDGFReadBool(const uint8_t *buf, NSUInteger len, AMDGFFieldSpec f, BOOL defVal) {
+    if (f.offset < 0 || f.type == AMDGF_FT_NONE) return defVal;
+    NSUInteger off = (NSUInteger)f.offset;
+    if (f.type == AMDGF_FT_BOOL && off + 1 <= len) {
+        return buf[off] != 0;
+    }
+    if (f.type == AMDGF_FT_INT32 && off + 4 <= len) {
+        int32_t v = 0;
+        memcpy(&v, buf + off, 4);
+        return v != 0;
+    }
+    if (f.type == AMDGF_FT_FLOAT && off + 4 <= len) {
+        float v = 0.0f;
+        memcpy(&v, buf + off, 4);
+        return fabsf(v) > 0.5f;
+    }
+    return defVal;
+}
+
+static inline void AMDGFReadColor(const uint8_t *buf, NSUInteger len, AMDGFFieldSpec f, float *r, float *g, float *b) {
+    if (f.offset >= 0 && f.type == AMDGF_FT_FLOAT4 && (NSUInteger)f.offset + 16 <= len) {
+        float rgba[4] = {1.0f, 0.5f, 0.2f, 1.0f};
+        memcpy(rgba, buf + f.offset, 16);
+        *r = rgba[0];
+        *g = rgba[1];
+        *b = rgba[2];
+    } else {
+        *r = 1.0f; *g = 0.5f; *b = 0.2f;
+    }
+}
+
+static NSString *const kAMDeepGlowMSLSource =
+    @"#include <metal_stdlib>\n"
+    @"using namespace metal;\n"
+    @"\n"
+    @"struct DGFPreParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    float threshold;\n"
+    @"    float invThreshold;\n"
+    @"    float thresholdSmooth;\n"
+    @"    float exposure;\n"
+    @"    float caOffRx;\n"
+    @"    float caOffRy;\n"
+    @"    float caOffGx;\n"
+    @"    float caOffGy;\n"
+    @"    float caOffBx;\n"
+    @"    float caOffBy;\n"
+    @"    uint caEnable;\n"
+    @"    uint gammaCorrect;\n"
+    @"    uint isScreen;\n"
+    @"    uint viewSource;\n"
+    @"};\n"
+    @"\n"
+    @"struct DGFBlurParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    int rad;\n"
+    @"    int edgeMode;\n"
+    @"    uint isScreen;\n"
+    @"    uint firstAtLevel;\n"
+    @"    float dirX;\n"
+    @"    float dirY;\n"
+    @"    float weights[65];\n"
+    @"};\n"
+    @"\n"
+    @"struct DGFUpsampleParams {\n"
+    @"    uint dstW;\n"
+    @"    uint dstH;\n"
+    @"    uint isScreen;\n"
+    @"    uint firstDst;\n"
+    @"};\n"
+    @"\n"
+    @"struct DGFPostParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    uint mode;\n"
+    @"    uint isScreen;\n"
+    @"    uint gammaCorrect;\n"
+    @"    uint ditherEnable;\n"
+    @"    uint ditherMono;\n"
+    @"    uint tintEnable;\n"
+    @"    uint tintMode;\n"
+    @"    uint unmult;\n"
+    @"    float exposure;\n"
+    @"    float ditherAmount;\n"
+    @"    float tintMix;\n"
+    @"    float sourceOpacity;\n"
+    @"    float tintR;\n"
+    @"    float tintG;\n"
+    @"    float tintB;\n"
+    @"};\n"
+    @"\n"
+    @"inline int dgf_map_coord(int c, int size, int mode, thread bool& oob) {\n"
+    @"    if (c >= 0 && c < size) {\n"
+    @"        oob = false;\n"
+    @"        return c;\n"
+    @"    }\n"
+    @"    if (mode == 2) {\n" // ClampToEdge
+    @"        oob = false;\n"
+    @"        return (c < 0) ? 0 : (size - 1);\n"
+    @"    } else if (mode == 0) {\n" // Repeat
+    @"        oob = false;\n"
+    @"        int m = c % size;\n"
+    @"        return (m < 0) ? (m + size) : m;\n"
+    @"    } else if (mode == 1) {\n" // MirrorRepeat
+    @"        oob = false;\n"
+    @"        if (size <= 1) return 0;\n"
+    @"        int period = 2 * size;\n"
+    @"        int m = c % period;\n"
+    @"        if (m < 0) m += period;\n"
+    @"        return (m < size) ? m : (period - 1 - m);\n"
+    @"    }\n"
+    @"    oob = true;\n" // None
+    @"    return 0;\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 dgf_sample_bilin(texture2d<float, access::read> tex, float fx, float fy, int w, int h, int mode) {\n"
+    @"    int x0 = int(floor(fx));\n"
+    @"    int y0 = int(floor(fy));\n"
+    @"    float tx = fx - float(x0);\n"
+    @"    float ty = fy - float(y0);\n"
+    @"    bool ox0, ox1, oy0, oy1;\n"
+    @"    int ix0 = dgf_map_coord(x0, w, mode, ox0);\n"
+    @"    int ix1 = dgf_map_coord(x0 + 1, w, mode, ox1);\n"
+    @"    int iy0 = dgf_map_coord(y0, h, mode, oy0);\n"
+    @"    int iy1 = dgf_map_coord(y0 + 1, h, mode, oy1);\n"
+    @"    float3 v00 = (ox0 || oy0) ? float3(0.0f) : tex.read(uint2(ix0, iy0)).rgb;\n"
+    @"    float3 v10 = (ox1 || oy0) ? float3(0.0f) : tex.read(uint2(ix1, iy0)).rgb;\n"
+    @"    float3 v01 = (ox0 || oy1) ? float3(0.0f) : tex.read(uint2(ix0, iy1)).rgb;\n"
+    @"    float3 v11 = (ox1 || oy1) ? float3(0.0f) : tex.read(uint2(ix1, iy1)).rgb;\n"
+    @"    return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void dgf_preprocess(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  preTex [[texture(1)]],\n"
+    @"    constant DGFPreParams& u [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= u.width || gid.y >= u.height) return;\n"
+    @"    constexpr sampler sampZero(coord::normalized, address::clamp_to_zero, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));\n"
+    @"    float3 rgb;\n"
+    @"    if (u.caEnable != 0u) {\n"
+    @"        float r = srcTex.sample(sampZero, uv + float2(u.caOffRx, u.caOffRy)).r;\n"
+    @"        float g = srcTex.sample(sampZero, uv + float2(u.caOffGx, u.caOffGy)).g;\n"
+    @"        float b = srcTex.sample(sampZero, uv + float2(u.caOffBx, u.caOffBy)).b;\n"
+    @"        rgb = float3(r, g, b);\n"
+    @"    } else {\n"
+    @"        rgb = srcTex.sample(sampZero, uv).rgb;\n"
+    @"    }\n"
+    @"    rgb = max(rgb, float3(0.0f));\n"
+    @"    if (u.threshold > 0.0f) {\n"
+    @"        if (rgb.r < u.threshold) rgb.r = (rgb.r * u.invThreshold) * rgb.r * u.thresholdSmooth;\n"
+    @"        if (rgb.g < u.threshold) rgb.g = (rgb.g * u.invThreshold) * rgb.g * u.thresholdSmooth;\n"
+    @"        if (rgb.b < u.threshold) rgb.b = (rgb.b * u.invThreshold) * rgb.b * u.thresholdSmooth;\n"
+    @"    }\n"
+    @"    if (u.viewSource == 0u) {\n"
+    @"        if (u.gammaCorrect != 0u) {\n"
+    @"            rgb = pow(max(rgb, float3(0.0f)), float3(2.222222f));\n"
+    @"        }\n"
+    @"        if (u.isScreen != 0u) {\n"
+    @"            rgb = min(rgb, float3(1.0f));\n"
+    @"        } else {\n"
+    @"            rgb *= u.exposure;\n"
+    @"        }\n"
+    @"    }\n"
+    @"    preTex.write(float4(rgb, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void dgf_downsample2x(\n"
+    @"    texture2d<float, access::read>  srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write> dstTex [[texture(1)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint dw = dstTex.get_width();\n"
+    @"    uint dh = dstTex.get_height();\n"
+    @"    if (gid.x >= dw || gid.y >= dh) return;\n"
+    @"    uint sw = srcTex.get_width();\n"
+    @"    uint sh = srcTex.get_height();\n"
+    @"    uint sx0 = gid.x * 2u;\n"
+    @"    uint sy0 = gid.y * 2u;\n"
+    @"    uint sx1 = min(sx0 + 1u, sw - 1u);\n"
+    @"    uint sy1 = min(sy0 + 1u, sh - 1u);\n"
+    @"    float3 s = 0.25f * (\n"
+    @"        srcTex.read(uint2(sx0, sy0)).rgb +\n"
+    @"        srcTex.read(uint2(sx1, sy0)).rgb +\n"
+    @"        srcTex.read(uint2(sx0, sy1)).rgb +\n"
+    @"        srcTex.read(uint2(sx1, sy1)).rgb);\n"
+    @"    dstTex.write(float4(s, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void dgf_blur_h(\n"
+    @"    texture2d<float, access::read>  srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write> dstTex [[texture(1)]],\n"
+    @"    constant DGFBlurParams& u [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= u.width || gid.y >= u.height) return;\n"
+    @"    int x = int(gid.x);\n"
+    @"    int y = int(gid.y);\n"
+    @"    int w = int(u.width);\n"
+    @"    int rad = u.rad;\n"
+    @"    float3 acc = srcTex.read(gid).rgb * u.weights[0];\n"
+    @"    if (x >= rad && x + rad < w) {\n"
+    @"        for (int k = 1; k <= rad; ++k) {\n"
+    @"            float3 l = srcTex.read(uint2(x - k, y)).rgb;\n"
+    @"            float3 r = srcTex.read(uint2(x + k, y)).rgb;\n"
+    @"            acc += u.weights[k] * (l + r);\n"
+    @"        }\n"
+    @"    } else {\n"
+    @"        for (int k = 1; k <= rad; ++k) {\n"
+    @"            bool oobL = false, oobR = false;\n"
+    @"            int xl = dgf_map_coord(x - k, w, u.edgeMode, oobL);\n"
+    @"            int xr = dgf_map_coord(x + k, w, u.edgeMode, oobR);\n"
+    @"            float3 vl = oobL ? float3(0.0f) : srcTex.read(uint2(xl, y)).rgb;\n"
+    @"            float3 vr = oobR ? float3(0.0f) : srcTex.read(uint2(xr, y)).rgb;\n"
+    @"            acc += u.weights[k] * (vl + vr);\n"
+    @"        }\n"
+    @"    }\n"
+    @"    dstTex.write(float4(acc, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void dgf_blur_dir(\n"
+    @"    texture2d<float, access::read>  srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write> dstTex [[texture(1)]],\n"
+    @"    constant DGFBlurParams& u [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= u.width || gid.y >= u.height) return;\n"
+    @"    int w = int(u.width);\n"
+    @"    int h = int(u.height);\n"
+    @"    int rad = u.rad;\n"
+    @"    float fx = float(gid.x);\n"
+    @"    float fy = float(gid.y);\n"
+    @"    float3 acc = srcTex.read(gid).rgb * u.weights[0];\n"
+    @"    for (int k = 1; k <= rad; ++k) {\n"
+    @"        float ox = float(k) * u.dirX;\n"
+    @"        float oy = float(k) * u.dirY;\n"
+    @"        float3 vl = dgf_sample_bilin(srcTex, fx - ox, fy - oy, w, h, u.edgeMode);\n"
+    @"        float3 vr = dgf_sample_bilin(srcTex, fx + ox, fy + oy, w, h, u.edgeMode);\n"
+    @"        acc += u.weights[k] * (vl + vr);\n"
+    @"    }\n"
+    @"    dstTex.write(float4(acc, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void dgf_blur_v_accum(\n"
+    @"    texture2d<float, access::read>  srcTex     [[texture(0)]],\n"
+    @"    texture2d<float, access::read>  accumInTex [[texture(1)]],\n"
+    @"    texture2d<float, access::write> accumOutTex [[texture(2)]],\n"
+    @"    constant DGFBlurParams& u [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= u.width || gid.y >= u.height) return;\n"
+    @"    int x = int(gid.x);\n"
+    @"    int y = int(gid.y);\n"
+    @"    int h = int(u.height);\n"
+    @"    int rad = u.rad;\n"
+    @"    float3 acc = srcTex.read(gid).rgb * u.weights[0];\n"
+    @"    if (y >= rad && y + rad < h) {\n"
+    @"        for (int k = 1; k <= rad; ++k) {\n"
+    @"            float3 vu = srcTex.read(uint2(x, y - k)).rgb;\n"
+    @"            float3 vd = srcTex.read(uint2(x, y + k)).rgb;\n"
+    @"            acc += u.weights[k] * (vu + vd);\n"
+    @"        }\n"
+    @"    } else {\n"
+    @"        for (int k = 1; k <= rad; ++k) {\n"
+    @"            bool oobU = false, oobD = false;\n"
+    @"            int yu = dgf_map_coord(y - k, h, u.edgeMode, oobU);\n"
+    @"            int yd = dgf_map_coord(y + k, h, u.edgeMode, oobD);\n"
+    @"            float3 vu = oobU ? float3(0.0f) : srcTex.read(uint2(x, yu)).rgb;\n"
+    @"            float3 vd = oobD ? float3(0.0f) : srcTex.read(uint2(x, yd)).rgb;\n"
+    @"            acc += u.weights[k] * (vu + vd);\n"
+    @"        }\n"
+    @"    }\n"
+    @"    float3 outRgb = acc;\n"
+    @"    if (u.firstAtLevel == 0u) {\n"
+    @"        float3 prev = accumInTex.read(gid).rgb;\n"
+    @"        outRgb = (u.isScreen != 0u) ? (acc + prev * (1.0f - acc)) : (prev + acc);\n"
+    @"    }\n"
+    @"    accumOutTex.write(float4(outRgb, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void dgf_blur_dir_accum(\n"
+    @"    texture2d<float, access::read>  srcTex     [[texture(0)]],\n"
+    @"    texture2d<float, access::read>  accumInTex [[texture(1)]],\n"
+    @"    texture2d<float, access::write> accumOutTex [[texture(2)]],\n"
+    @"    constant DGFBlurParams& u [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= u.width || gid.y >= u.height) return;\n"
+    @"    int w = int(u.width);\n"
+    @"    int h = int(u.height);\n"
+    @"    int rad = u.rad;\n"
+    @"    float fx = float(gid.x);\n"
+    @"    float fy = float(gid.y);\n"
+    @"    float3 acc = srcTex.read(gid).rgb * u.weights[0];\n"
+    @"    for (int k = 1; k <= rad; ++k) {\n"
+    @"        float ox = float(k) * u.dirX;\n"
+    @"        float oy = float(k) * u.dirY;\n"
+    @"        float3 vl = dgf_sample_bilin(srcTex, fx - ox, fy - oy, w, h, u.edgeMode);\n"
+    @"        float3 vr = dgf_sample_bilin(srcTex, fx + ox, fy + oy, w, h, u.edgeMode);\n"
+    @"        acc += u.weights[k] * (vl + vr);\n"
+    @"    }\n"
+    @"    float3 outRgb = acc;\n"
+    @"    if (u.firstAtLevel == 0u) {\n"
+    @"        float3 prev = accumInTex.read(gid).rgb;\n"
+    @"        outRgb = (u.isScreen != 0u) ? (acc + prev * (1.0f - acc)) : (prev + acc);\n"
+    @"    }\n"
+    @"    accumOutTex.write(float4(outRgb, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void dgf_upsample_accum(\n"
+    @"    texture2d<float, access::sample> coarseTex   [[texture(0)]],\n"
+    @"    texture2d<float, access::read>   fineInTex   [[texture(1)]],\n"
+    @"    texture2d<float, access::write>  fineOutTex  [[texture(2)]],\n"
+    @"    constant DGFUpsampleParams& u [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= u.dstW || gid.y >= u.dstH) return;\n"
+    @"    constexpr sampler sampEdge(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(u.dstW), float(u.dstH));\n"
+    @"    float3 sv = coarseTex.sample(sampEdge, uv).rgb;\n"
+    @"    float3 outRgb = sv;\n"
+    @"    if (u.firstDst == 0u) {\n"
+    @"        float3 dv = fineInTex.read(gid).rgb;\n"
+    @"        outRgb = (u.isScreen != 0u) ? (sv + dv * (1.0f - sv)) : (dv + sv);\n"
+    @"    }\n"
+    @"    fineOutTex.write(float4(outRgb, 1.0f), gid);\n"
+    @"}\n"
+    @"\n"
+    @"struct DGFVertOut {\n"
+    @"    float4 pos [[position]];\n"
+    @"};\n"
+    @"\n"
+    @"vertex DGFVertOut dgf_postprocess_vert(uint vid [[vertex_id]]) {\n"
+    @"    float2 pos[3] = {\n"
+    @"        float2(-1.0f,  1.0f),\n"
+    @"        float2( 3.0f,  1.0f),\n"
+    @"        float2(-1.0f, -3.0f)\n"
+    @"    };\n"
+    @"    DGFVertOut out;\n"
+    @"    out.pos = float4(pos[vid], 0.0f, 1.0f);\n"
+    @"    return out;\n"
+    @"}\n"
+    @"\n"
+    @"inline float dgf_dither_rand(float u, float v) {\n"
+    @"    float dt = u * 12.9898f + v * 78.233f;\n"
+    @"    float s = sin(dt) * 43758.5453f;\n"
+    @"    return (s - floor(s)) * 0.0035f;\n"
+    @"}\n"
+    @"\n"
+    @"inline float dgf_overlay(float bg, float fg) {\n"
+    @"    return (bg < 0.5f) ? (2.0f * bg * fg) : (1.0f - 2.0f * (1.0f - bg) * (1.0f - fg));\n"
+    @"}\n"
+    @"\n"
+    @"inline float dgf_softlight(float a, float b) {\n"
+    @"    return ((1.0f - 2.0f * b) * (a * a)) + (2.0f * b * a);\n"
+    @"}\n"
+    @"\n"
+    @"fragment float4 dgf_postprocess_frag(\n"
+    @"    DGFVertOut in [[stage_in]],\n"
+    @"    texture2d<float, access::sample> srcTex   [[texture(0)]],\n"
+    @"    texture2d<float, access::read>   preTex   [[texture(1)]],\n"
+    @"    texture2d<float, access::read>   accumTex [[texture(2)]],\n"
+    @"    constant DGFPostParams& p [[buffer(0)]])\n"
+    @"{\n"
+    @"    constexpr sampler sampZero(coord::normalized, address::clamp_to_zero, filter::linear);\n"
+    @"    float2 uv = in.pos.xy / float2(float(p.width), float(p.height));\n"
+    @"    uint2 gid = uint2(clamp(int2(in.pos.xy), int2(0), int2(int(p.width) - 1, int(p.height) - 1)));\n"
+    @"    if (p.mode == 0u) {\n"
+    @"        return srcTex.sample(sampZero, uv);\n"
+    @"    }\n"
+    @"    if (p.mode == 1u) {\n"
+    @"        float3 c = preTex.read(gid).rgb;\n"
+    @"        return float4(c, 1.0f);\n"
+    @"    }\n"
+    @"    float3 rgb = accumTex.read(gid).rgb;\n"
+    @"    if (p.isScreen != 0u) {\n"
+    @"        rgb *= p.exposure;\n"
+    @"    }\n"
+    @"    if (p.gammaCorrect != 0u) {\n"
+    @"        rgb = pow(max(rgb, float3(0.0f)), float3(0.45454545f));\n"
+    @"    }\n"
+    @"    if (p.ditherEnable != 0u && p.ditherAmount > 0.0f) {\n"
+    @"        float uCoord = uv.x;\n"
+    @"        float vCoord = uv.y;\n"
+    @"        float3 t;\n"
+    @"        if (p.ditherMono == 0u) {\n"
+    @"            t.r = rgb.r + dgf_dither_rand(uCoord,         vCoord);\n"
+    @"            t.g = rgb.g + dgf_dither_rand(uCoord + 0.33f, vCoord + 0.33f);\n"
+    @"            t.b = rgb.b + dgf_dither_rand(uCoord + 0.66f, vCoord + 0.66f);\n"
+    @"        } else {\n"
+    @"            float n = dgf_dither_rand(uCoord, vCoord);\n"
+    @"            t = rgb + n;\n"
+    @"        }\n"
+    @"        float dAlpha = min((rgb.r + rgb.g + rgb.b) * 0.3333f, 1.0f);\n"
+    @"        float mixAmt = p.ditherAmount * dAlpha;\n"
+    @"        rgb += (t - rgb) * mixAmt;\n"
+    @"    }\n"
+    @"    if (p.tintEnable != 0u && p.tintMix > 0.0f) {\n"
+    @"        float3 t;\n"
+    @"        if (p.tintMode == 0u) {\n"
+    @"            t = rgb * float3(p.tintR, p.tintG, p.tintB);\n"
+    @"        } else if (p.tintMode == 1u) {\n"
+    @"            float3 cr = max(rgb, float3(0.0f));\n"
+    @"            t.r = dgf_overlay(cr.r, p.tintR);\n"
+    @"            t.g = dgf_overlay(cr.g, p.tintG);\n"
+    @"            t.b = dgf_overlay(cr.b, p.tintB);\n"
+    @"        } else {\n"
+    @"            rgb = min(rgb, float3(1.0f));\n"
+    @"            t.r = dgf_softlight(rgb.r, p.tintR);\n"
+    @"            t.g = dgf_softlight(rgb.g, p.tintG);\n"
+    @"            t.b = dgf_softlight(rgb.b, p.tintB);\n"
+    @"        }\n"
+    @"        rgb += (t - rgb) * p.tintMix;\n"
+    @"    }\n"
+    @"    float a = 1.0f;\n"
+    @"    if (p.unmult != 0u) {\n"
+    @"        float brightest = min(max(rgb.r, max(rgb.g, rgb.b)), 1.0f);\n"
+    @"        if (brightest > 0.0f) {\n"
+    @"            rgb /= brightest;\n"
+    @"            a = brightest;\n"
+    @"        } else {\n"
+    @"            rgb = float3(0.0f);\n"
+    @"            a = 0.0f;\n"
+    @"        }\n"
+    @"    }\n"
+    @"    if (p.isScreen != 0u) {\n"
+    @"        rgb = min(rgb, float3(1.0f));\n"
+    @"    }\n"
+    @"    if (p.sourceOpacity > 0.0f) {\n"
+    @"        float4 sp = srcTex.sample(sampZero, uv);\n"
+    @"        float sa = clamp(sp.a * p.sourceOpacity, 0.0f, 1.0f);\n"
+    @"        if (sa > 0.0f) {\n"
+    @"            float3 sPre = max(sp.rgb, float3(0.0f)) * p.sourceOpacity;\n"
+    @"            if (p.isScreen != 0u) {\n"
+    @"                float3 gr = clamp(rgb, float3(0.0f), float3(1.0f));\n"
+    @"                float3 cr = min(sPre, float3(1.0f));\n"
+    @"                rgb = gr + cr - gr * cr;\n"
+    @"            } else {\n"
+    @"                rgb += sPre;\n"
+    @"            }\n"
+    @"            if (p.unmult != 0u) {\n"
+    @"                a = min(1.0f, a + sa * (1.0f - a));\n"
+    @"            } else {\n"
+    @"                a = 1.0f;\n"
+    @"            }\n"
+    @"        }\n"
+    @"    }\n"
+    @"    if (p.unmult != 0u) {\n"
+    @"        rgb *= a;\n"
+    @"    }\n"
+    @"    return float4(max(rgb, float3(0.0f)), clamp(a, 0.0f, 1.0f));\n"
+    @"}\n";
+
+struct DGFPreParams {
+    uint32_t width, height;
+    float threshold, invThreshold, thresholdSmooth, exposure;
+    float caOffRx, caOffRy, caOffGx, caOffGy, caOffBx, caOffBy;
+    uint32_t caEnable, gammaCorrect, isScreen, viewSource;
+};
+
+struct DGFBlurParams {
+    uint32_t width, height;
+    int32_t rad, edgeMode;
+    uint32_t isScreen, firstAtLevel;
+    float dirX, dirY;
+    float weights[65];
+};
+
+struct DGFUpsampleParams {
+    uint32_t dstW, dstH;
+    uint32_t isScreen, firstDst;
+};
+
+struct DGFPostParams {
+    uint32_t width, height, mode;
+    uint32_t isScreen, gammaCorrect;
+    uint32_t ditherEnable, ditherMono;
+    uint32_t tintEnable, tintMode, unmult;
+    float exposure, ditherAmount, tintMix, sourceOpacity;
+    float tintR, tintG, tintB;
+};
+
+@interface AMDGFDevicePipelines : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLLibrary> library;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsPre;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsDown;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsBlurH;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsBlurDir;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsBlurVAccum;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsBlurDirAccum;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsUpsampleAccum;
+@property (nonatomic, strong) id<MTLFunction> vertFunc;
+@property (nonatomic, strong) id<MTLFunction> fragFunc;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *renderPSOs;
+@end
+
+@implementation AMDGFDevicePipelines
+@end
+
+@interface AMDGFPyramidSet : NSObject {
+@public
+    id<MTLDevice> device;
+    uint32_t width;
+    uint32_t height;
+    id<MTLTexture> preBuf;
+    id<MTLTexture> pyramid[8];
+    id<MTLTexture> levelAccum[8];
+    id<MTLTexture> scratchA[8];
+    id<MTLTexture> scratchB[8];
+    uint64_t stamp;
+}
+@end
+
+@implementation AMDGFPyramidSet
+@end
+
+static NSMutableArray<AMDGFDevicePipelines *> *gAMDGFPipelineBanks = nil;
+static NSMutableArray<AMDGFPyramidSet *> *gAMDGFPyramidPool = nil;
+static uint64_t gAMDGFStampCounter = 0;
+
+static void AMDeepGlowPurgeCaches(void) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    [gAMDGFPyramidPool removeAllObjects];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
+static id<MTLTexture> AMDGFMakePrivateRGBA16F(id<MTLDevice> dev, uint32_t w, uint32_t h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                  width:(w > 0 ? w : 1)
+                                                                                 height:(h > 0 ? h : 1)
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    return [dev newTextureWithDescriptor:td];
+}
+
+static AMDGFDevicePipelines *AMDGFGetPipelinesForDevice(id<MTLDevice> dev) {
+    if (!dev) return nil;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    for (AMDGFDevicePipelines *b in gAMDGFPipelineBanks) {
+        if (b.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return b;
+        }
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    NSError *err = nil;
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.fastMathEnabled = YES;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kAMDeepGlowMSLSource options:opts error:&err];
+    if (!lib) return nil;
+
+    auto mkCPS = [&](NSString *name) -> id<MTLComputePipelineState> {
+        id<MTLFunction> f = [lib newFunctionWithName:name];
+        if (!f) return nil;
+        return [dev newComputePipelineStateWithFunction:f error:nil];
+    };
+
+    AMDGFDevicePipelines *bank = [[AMDGFDevicePipelines alloc] init];
+    bank.device = dev;
+    bank.library = lib;
+    bank.cpsPre = mkCPS(@"dgf_preprocess");
+    bank.cpsDown = mkCPS(@"dgf_downsample2x");
+    bank.cpsBlurH = mkCPS(@"dgf_blur_h");
+    bank.cpsBlurDir = mkCPS(@"dgf_blur_dir");
+    bank.cpsBlurVAccum = mkCPS(@"dgf_blur_v_accum");
+    bank.cpsBlurDirAccum = mkCPS(@"dgf_blur_dir_accum");
+    bank.cpsUpsampleAccum = mkCPS(@"dgf_upsample_accum");
+    bank.vertFunc = [lib newFunctionWithName:@"dgf_postprocess_vert"];
+    bank.fragFunc = [lib newFunctionWithName:@"dgf_postprocess_frag"];
+    bank.renderPSOs = [NSMutableDictionary dictionary];
+
+    if (!bank.cpsPre || !bank.cpsDown || !bank.cpsBlurH || !bank.cpsBlurDir ||
+        !bank.cpsBlurVAccum || !bank.cpsBlurDirAccum || !bank.cpsUpsampleAccum ||
+        !bank.vertFunc || !bank.fragFunc) {
+        return nil;
+    }
+
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMDGFPipelineBanks) gAMDGFPipelineBanks = [NSMutableArray array];
+    for (AMDGFDevicePipelines *existing in gAMDGFPipelineBanks) {
+        if (existing.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return existing;
+        }
+    }
+    [gAMDGFPipelineBanks addObject:bank];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    return bank;
+}
+
+static id<MTLRenderPipelineState> AMDGFGetRenderPSO(AMDGFDevicePipelines *bank, MTLPixelFormat fmt, BOOL blendEnabled) {
+    NSNumber *key = @(((uint64_t)fmt << 1) | (blendEnabled ? 1ULL : 0ULL));
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    id<MTLRenderPipelineState> cached = bank.renderPSOs[key];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (cached) return cached;
+
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = bank.vertFunc;
+    rpd.fragmentFunction = bank.fragFunc;
+    MTLRenderPipelineColorAttachmentDescriptor *att = rpd.colorAttachments[0];
+    att.pixelFormat = fmt;
+    if (blendEnabled) {
+        att.blendingEnabled = YES;
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorOne;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    } else {
+        att.blendingEnabled = NO;
+    }
+    id<MTLRenderPipelineState> pso = [bank.device newRenderPipelineStateWithDescriptor:rpd error:nil];
+    if (pso) {
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        bank.renderPSOs[key] = pso;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+    }
+    return pso;
+}
+
+static AMDGFPyramidSet *AMDGFCheckoutPyramid(id<MTLDevice> dev, uint32_t w, uint32_t h) {
+    AMDGFPyramidSet *found = nil;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMDGFPyramidPool) gAMDGFPyramidPool = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)gAMDGFPyramidPool.count; ++i) {
+        AMDGFPyramidSet *s = gAMDGFPyramidPool[i];
+        if (s->device == dev && s->width == w && s->height == h) {
+            found = s;
+            [gAMDGFPyramidPool removeObjectAtIndex:i];
+            break;
+        }
+    }
+    if (!found && gAMDGFPyramidPool.count >= 2) {
+        NSInteger oldestIdx = 0;
+        uint64_t oldestStamp = UINT64_MAX;
+        for (NSInteger i = 0; i < (NSInteger)gAMDGFPyramidPool.count; ++i) {
+            AMDGFPyramidSet *s = gAMDGFPyramidPool[i];
+            if (s->stamp < oldestStamp) {
+                oldestStamp = s->stamp;
+                oldestIdx = i;
+            }
+        }
+        [gAMDGFPyramidPool removeObjectAtIndex:oldestIdx];
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    if (!found) {
+        found = [[AMDGFPyramidSet alloc] init];
+        found->device = dev;
+        found->width = w;
+        found->height = h;
+        found->preBuf = AMDGFMakePrivateRGBA16F(dev, w, h);
+        if (!found->preBuf) return nil;
+    }
+    return found;
+}
+
+static void AMDGFReturnPyramid(AMDGFPyramidSet *set) {
+    if (!set) return;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMDGFPyramidPool) gAMDGFPyramidPool = [NSMutableArray array];
+    set->stamp = ++gAMDGFStampCounter;
+    if (gAMDGFPyramidPool.count >= 2) {
+        NSInteger oldestIdx = 0;
+        uint64_t oldestStamp = UINT64_MAX;
+        for (NSInteger i = 0; i < (NSInteger)gAMDGFPyramidPool.count; ++i) {
+            AMDGFPyramidSet *s = gAMDGFPyramidPool[i];
+            if (s->stamp < oldestStamp) {
+                oldestStamp = s->stamp;
+                oldestIdx = i;
+            }
+        }
+        [gAMDGFPyramidPool removeObjectAtIndex:oldestIdx];
+    }
+    [gAMDGFPyramidPool addObject:set];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
+static void AMDGFBuildGaussianKernel(float sigma, float outWeights[65], int32_t *outRad) {
+    memset(outWeights, 0, sizeof(float) * 65);
+    if (sigma <= 0.15f) {
+        outWeights[0] = 1.0f;
+        *outRad = 0;
+        return;
+    }
+    int rad = (int)ceilf(sigma * 3.0f);
+    if (rad < 1) rad = 1;
+    if (rad > 64) rad = 64;
+    float inv2Sig2 = 1.0f / (2.0f * sigma * sigma);
+    float sum = 1.0f;
+    outWeights[0] = 1.0f;
+    for (int i = 1; i <= rad; ++i) {
+        float w = expf(-((float)(i * i)) * inv2Sig2);
+        outWeights[i] = w;
+        sum += 2.0f * w;
+    }
+    float invSum = 1.0f / sum;
+    for (int i = 0; i <= rad; ++i) outWeights[i] *= invSum;
+    *outRad = (int32_t)rad;
+}
+
+static inline void AMDGFDispatch2D(id<MTLComputeCommandEncoder> ce, id<MTLComputePipelineState> cps, uint32_t w, uint32_t h) {
+    NSUInteger tw = cps.threadExecutionWidth;
+    if (tw == 0) tw = 16;
+    if (tw > 16) tw = 16;
+    NSUInteger maxT = cps.maxTotalThreadsPerThreadgroup;
+    NSUInteger th = (maxT >= tw) ? (maxT / tw) : 1;
+    if (th > 16) th = 16;
+    if (th == 0) th = 1;
+    [ce setComputePipelineState:cps];
+    [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+}
+
+struct AMDeepGlowPendingState {
+    __strong id enc = nil;
+    __strong id<MTLCommandBuffer> cmdBuf = nil;
+    __strong id<MTLTexture> dstTex = nil;
+    __strong id<MTLTexture> srcTex = nil;
+    BOOL isDeepGlow = NO;
+    BOOL blendEnabled = NO;
+    BOOL hasParams = NO;
+    BOOL hasShaderIn = NO;
+    BOOL shouldExecute = NO;
+    NSUInteger paramsLen = 0;
+    uint8_t paramsBuf[512] = {0};
+    float screenSize[2] = {0.0f, 0.0f};
+    float previewSize[2] = {0.0f, 0.0f};
+
+    void reset() {
+        enc = nil;
+        cmdBuf = nil;
+        dstTex = nil;
+        srcTex = nil;
+        isDeepGlow = NO;
+        blendEnabled = NO;
+        hasParams = NO;
+        hasShaderIn = NO;
+        shouldExecute = NO;
+        paramsLen = 0;
+    }
+};
+
+static thread_local AMDeepGlowPendingState gAMDeepGlowEncState;
+
+static void AMDeepGlowCaptureFragmentBytes(id encoder, const void *bytes, NSUInteger length, NSUInteger index) {
+    if (!encoder || !bytes || gAMDeepGlowEncState.enc != encoder) return;
+    if (index == 0 && length > 0 && length <= sizeof(gAMDeepGlowEncState.paramsBuf)) {
+        memcpy(gAMDeepGlowEncState.paramsBuf, bytes, length);
+        gAMDeepGlowEncState.paramsLen = length;
+        gAMDeepGlowEncState.hasParams = YES;
+    } else if (index == 1 && length == 0x140) {
+        const uint8_t *inBytes = (const uint8_t *)bytes;
+        memcpy(gAMDeepGlowEncState.screenSize, inBytes + 0xD0, 8);
+        memcpy(gAMDeepGlowEncState.previewSize, inBytes + 0xD8, 8);
+        gAMDeepGlowEncState.hasShaderIn = YES;
+    }
+}
+
+static BOOL AMDeepGlowHasValidMagic(const uint8_t *buf, NSUInteger len) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    AMDGFUniformLayout lay = gAMDeepGlowLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return NO;
+    float m = AMDGFReadFloat(buf, len, lay.magic, 0.0f);
+    return fabsf(m - kAMDeepGlowMagicFloat) < 0.5f;
+}
+
+static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
+    id<MTLCommandBuffer> cb = state.cmdBuf;
+    id<MTLTexture> srcTex = state.srcTex;
+    id<MTLTexture> dstTex = state.dstTex;
+    if (!cb || !srcTex || !dstTex) return;
+
+    uint32_t W = (uint32_t)dstTex.width;
+    uint32_t H = (uint32_t)dstTex.height;
+    if (W == 0 || H == 0) return;
+
+    AMDGFUniformLayout lay;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    lay = gAMDeepGlowLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return;
+
+    const uint8_t *pb = state.paramsBuf;
+    NSUInteger plen = state.paramsLen;
+
+    float radius         = fmaxf(0.0f, AMDGFReadFloat(pb, plen, lay.radius, 500.0f));
+    float exposure       = fmaxf(0.0f, AMDGFReadFloat(pb, plen, lay.exposure, 1.0f));
+    float threshold      = fmaxf(0.0f, AMDGFReadFloat(pb, plen, lay.threshold, 0.0f));
+    float thresholdSmooth= fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.thresholdSmooth, 0.0f), 0.0f), 1.0f);
+    int blendMode        = AMDGFReadInt(pb, plen, lay.blendMode, 0); // 0=Screen, 1=Add
+    BOOL gammaCorrect    = AMDGFReadBool(pb, plen, lay.gammaCorrect, YES);
+    float aspectRatio    = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.aspectRatio, 1.0f), 0.0f), 2.0f);
+    BOOL enableAngle     = AMDGFReadBool(pb, plen, lay.enableAngle, NO);
+    float aspectAngleDeg = AMDGFReadFloat(pb, plen, lay.aspectAngle, 0.0f);
+    BOOL caEnable        = AMDGFReadBool(pb, plen, lay.caEnable, NO);
+    int caChannels       = AMDGFReadInt(pb, plen, lay.caChannels, 1); // 0=RG, 1=RB, 2=GB
+    float caAmount       = AMDGFReadFloat(pb, plen, lay.caAmount, 0.25f) * 0.01f;
+    BOOL tintEnable      = AMDGFReadBool(pb, plen, lay.tintEnable, NO);
+    float tintR = 1.0f, tintG = 0.5f, tintB = 0.2f;
+    AMDGFReadColor(pb, plen, lay.tintColor, &tintR, &tintG, &tintB);
+    int tintMode         = AMDGFReadInt(pb, plen, lay.tintMode, 0); // 0=Mult, 1=Overlay, 2=SoftLight
+    float tintMix        = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.tintMix, 1.0f), 0.0f), 1.0f);
+    BOOL autoIterations  = AMDGFReadBool(pb, plen, lay.autoIterations, YES);
+    int glowIterations   = AMDGFReadInt(pb, plen, lay.glowIterations, 6);
+    BOOL ditherEnable    = AMDGFReadBool(pb, plen, lay.ditherEnable, YES);
+    BOOL ditherMono      = AMDGFReadBool(pb, plen, lay.ditherMono, NO);
+    float ditherAmount   = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.ditherAmount, 0.5f), 0.0f), 1.0f);
+    int viewMode         = AMDGFReadInt(pb, plen, lay.viewMode, 1); // 0=GlowInput, 1=FinalRender
+    float sourceOpacity  = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.sourceOpacity, 1.0f), 0.0f), 1.0f);
+    BOOL unmult          = AMDGFReadBool(pb, plen, lay.unmult, NO);
+    int edgeMode         = AMDGFReadInt(pb, plen, lay.edgeMode, 3); // 0=Repeat, 1=Mirror, 2=Clamp, 3=None
+
+    float downsampleScale = 1.0f;
+    if (state.hasShaderIn && state.previewSize[0] > 1.0f && state.screenSize[0] > 1.0f) {
+        downsampleScale = state.screenSize[0] / state.previewSize[0];
+        if (downsampleScale < 0.05f) downsampleScale = 0.05f;
+        if (downsampleScale > 4.0f)  downsampleScale = 4.0f;
+    }
+
+    id<MTLDevice> dev = cb.device;
+    AMDGFDevicePipelines *bank = AMDGFGetPipelinesForDevice(dev);
+    if (!bank) return;
+
+    id<MTLRenderPipelineState> renderPSO = AMDGFGetRenderPSO(bank, dstTex.pixelFormat, state.blendEnabled);
+    if (!renderPSO) return;
+
+    BOOL isScreen = (blendMode == 0);
+    BOOL viewSource = (viewMode == 0);
+    float effRadius = radius * downsampleScale * 0.5f;
+
+    auto encodePostPass = [&](uint32_t mode, id<MTLTexture> preTex, id<MTLTexture> accumTex) {
+        DGFPostParams pp;
+        pp.width = W;
+        pp.height = H;
+        pp.mode = mode;
+        pp.isScreen = isScreen ? 1u : 0u;
+        pp.gammaCorrect = gammaCorrect ? 1u : 0u;
+        pp.ditherEnable = ditherEnable ? 1u : 0u;
+        pp.ditherMono = ditherMono ? 1u : 0u;
+        pp.tintEnable = tintEnable ? 1u : 0u;
+        pp.tintMode = (uint32_t)(tintMode < 0 ? 0 : (tintMode > 2 ? 2 : tintMode));
+        pp.unmult = unmult ? 1u : 0u;
+        pp.exposure = exposure;
+        pp.ditherAmount = ditherAmount;
+        pp.tintMix = tintMix;
+        pp.sourceOpacity = sourceOpacity;
+        pp.tintR = tintR;
+        pp.tintG = tintG;
+        pp.tintB = tintB;
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = dstTex;
+        rpd.colorAttachments[0].loadAction = state.blendEnabled ? MTLLoadActionLoad : MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!re) return;
+        [re setRenderPipelineState:renderPSO];
+        [re setFragmentTexture:srcTex atIndex:0];
+        [re setFragmentTexture:(preTex ? preTex : srcTex) atIndex:1];
+        [re setFragmentTexture:(accumTex ? accumTex : srcTex) atIndex:2];
+        [re setFragmentBytes:&pp length:sizeof(pp) atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+    };
+
+    // Fast path: radius <= 0 and Final Render -> direct copy
+    if (effRadius <= 0.0f && !viewSource) {
+        encodePostPass(0u, nil, nil);
+        return;
+    }
+
+    AMDGFPyramidSet *pool = AMDGFCheckoutPyramid(dev, W, H);
+    if (!pool) return;
+
+    // -------------------------------------------------------------------------
+    // PASS 1: PreProcess (CA, Premult, Threshold, Gamma, Exposure)
+    // -------------------------------------------------------------------------
+    float redOffPx = 0.0f, greenOffPx = 0.0f, blueOffPx = 0.0f;
+    if (caEnable) {
+        if (caChannels == 0)      { redOffPx =  caAmount; greenOffPx = -caAmount; }
+        else if (caChannels == 2) { greenOffPx = caAmount; blueOffPx = -caAmount; }
+        else                      { redOffPx =  caAmount; blueOffPx  = -caAmount; }
+    }
+
+    DGFPreParams preP;
+    preP.width = W;
+    preP.height = H;
+    preP.threshold = threshold;
+    preP.invThreshold = (threshold > 0.0f) ? (1.0f / threshold) : 0.0f;
+    preP.thresholdSmooth = thresholdSmooth;
+    preP.exposure = exposure;
+    preP.caOffRx = redOffPx;
+    preP.caOffRy = redOffPx;
+    preP.caOffGx = greenOffPx;
+    preP.caOffGy = greenOffPx;
+    preP.caOffBx = blueOffPx;
+    preP.caOffBy = blueOffPx;
+    preP.caEnable = caEnable ? 1u : 0u;
+    preP.gammaCorrect = gammaCorrect ? 1u : 0u;
+    preP.isScreen = isScreen ? 1u : 0u;
+    preP.viewSource = viewSource ? 1u : 0u;
+
+    {
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) { AMDGFReturnPyramid(pool); return; }
+        [ce setTexture:srcTex atIndex:0];
+        [ce setTexture:pool->preBuf atIndex:1];
+        [ce setBytes:&preP length:sizeof(preP) atIndex:0];
+        AMDGFDispatch2D(ce, bank.cpsPre, W, H);
+
+        if (viewSource) {
+            [ce endEncoding];
+            encodePostPass(1u, pool->preBuf, nil);
+            AMDGFReturnPyramid(pool);
+            return;
+        }
+
+        // ---------------------------------------------------------------------
+        // PASS 2: Exact Deep Glow Octaves & Multi-Scale Mip Pyramid
+        // ---------------------------------------------------------------------
+        int numIter = glowIterations;
+        if (autoIterations) {
+            if      (effRadius <= 125.0f) numIter = 6;
+            else if (effRadius <= 250.0f) numIter = 7;
+            else if (effRadius <= 400.0f) numIter = 8;
+            else if (effRadius <= 600.0f) numIter = 9;
+            else                          numIter = 10;
+        }
+        if (numIter < 6)  numIter = 6;
+        if (numIter > 10) numIter = 10;
+
+        struct OctDesc { float sw, sh; int lvl; };
+        OctDesc octaves[10];
+        const float aspectW = aspectRatio;
+        const float aspectH = fabsf(2.0f - aspectRatio);
+        int maxPyrLevel = 0;
+
+        float rCur = effRadius;
+        for (int i = 0; i < numIter - 1; ++i) rCur *= 0.5f;
+
+        for (int k = 0; k < numIter; ++k) {
+            float rk = (k == 0) ? fmaxf(rCur, 2.0f) : rCur;
+            float sw = kAMDGFSigmaScale * rk * aspectW;
+            float sh = kAMDGFSigmaScale * rk * aspectH;
+            float refSigma = (sw > 0.25f && sh > 0.25f) ? fminf(sw, sh) : fmaxf(sw, sh);
+
+            int lvl = 0;
+            while (lvl < 7 && (refSigma / (float)(1 << (lvl + 1))) >= 1.8f) {
+                uint32_t nw = W >> (lvl + 1);
+                uint32_t nh = H >> (lvl + 1);
+                if (nw < 8 || nh < 8) break;
+                ++lvl;
+            }
+            octaves[k] = { sw, sh, lvl };
+            if (lvl > maxPyrLevel) maxPyrLevel = lvl;
+            rCur *= 2.0f;
+        }
+
+        // Build pyramid levels 1..maxPyrLevel once
+        uint32_t lvlW[8] = { W };
+        uint32_t lvlH[8] = { H };
+        for (int lvl = 1; lvl <= maxPyrLevel; ++lvl) {
+            uint32_t nw = lvlW[lvl - 1] / 2; if (nw < 1) nw = 1;
+            uint32_t nh = lvlH[lvl - 1] / 2; if (nh < 1) nh = 1;
+            lvlW[lvl] = nw;
+            lvlH[lvl] = nh;
+            if (!pool->pyramid[lvl]) {
+                pool->pyramid[lvl] = AMDGFMakePrivateRGBA16F(dev, nw, nh);
+                if (!pool->pyramid[lvl]) { [ce endEncoding]; AMDGFReturnPyramid(pool); return; }
+            }
+            id<MTLTexture> prevTex = (lvl == 1) ? pool->preBuf : pool->pyramid[lvl - 1];
+            [ce setTexture:prevTex atIndex:0];
+            [ce setTexture:pool->pyramid[lvl] atIndex:1];
+            AMDGFDispatch2D(ce, bank.cpsDown, nw, nh);
+        }
+
+        BOOL levelHasData[8] = { NO, NO, NO, NO, NO, NO, NO, NO };
+        const float angleRad = -aspectAngleDeg * (kAMDGFPi / 180.0f);
+        const float rotCos = cosf(angleRad);
+        const float rotSin = sinf(angleRad);
+        const BOOL useRotated = enableAngle && (fabsf(aspectAngleDeg) > 0.01f);
+
+        auto ensureLevelWorkTextures = [&](int lvl) -> BOOL {
+            uint32_t lw = lvlW[lvl], lh = lvlH[lvl];
+            if (!pool->levelAccum[lvl]) pool->levelAccum[lvl] = AMDGFMakePrivateRGBA16F(dev, lw, lh);
+            if (!pool->scratchA[lvl])   pool->scratchA[lvl]   = AMDGFMakePrivateRGBA16F(dev, lw, lh);
+            if (!pool->scratchB[lvl])   pool->scratchB[lvl]   = AMDGFMakePrivateRGBA16F(dev, lw, lh);
+            return (pool->levelAccum[lvl] && pool->scratchA[lvl] && pool->scratchB[lvl]);
+        };
+
+        // Process each octave at its optimal pyramid level (fused V-blur + accumulate)
+        for (int k = 0; k < numIter; ++k) {
+            int lvl = octaves[k].lvl;
+            if (!ensureLevelWorkTextures(lvl)) {
+                [ce endEncoding]; AMDGFReturnPyramid(pool); return;
+            }
+            uint32_t lw = lvlW[lvl];
+            uint32_t lh = lvlH[lvl];
+            id<MTLTexture> lvlSrc = (lvl == 0) ? pool->preBuf : pool->pyramid[lvl];
+            float invScale = 1.0f / (float)(1 << lvl);
+            float downVar = (lvl > 0) ? ((1.0f - powf(0.25f, (float)lvl)) / 3.0f) : 0.0f;
+            float sW = octaves[k].sw * invScale;
+            float sH = octaves[k].sh * invScale;
+            float adjSW = (sW * sW > downVar) ? sqrtf(sW * sW - downVar) : 0.0f;
+            float adjSH = (sH * sH > downVar) ? sqrtf(sH * sH - downVar) : 0.0f;
+
+            DGFBlurParams bpH;
+            bpH.width = lw;
+            bpH.height = lh;
+            bpH.edgeMode = edgeMode;
+            bpH.isScreen = isScreen ? 1u : 0u;
+            bpH.firstAtLevel = 1u;
+            bpH.dirX = rotCos;
+            bpH.dirY = rotSin;
+            AMDGFBuildGaussianKernel(adjSW, bpH.weights, &bpH.rad);
+
+            [ce setTexture:lvlSrc atIndex:0];
+            [ce setTexture:pool->scratchA[lvl] atIndex:1];
+            [ce setBytes:&bpH length:sizeof(bpH) atIndex:0];
+            AMDGFDispatch2D(ce, useRotated ? bank.cpsBlurDir : bank.cpsBlurH, lw, lh);
+
+            BOOL firstAtLvl = !levelHasData[lvl];
+            id<MTLTexture> accumIn = pool->levelAccum[lvl];
+            id<MTLTexture> accumOut = firstAtLvl ? pool->levelAccum[lvl] : pool->scratchB[lvl];
+
+            DGFBlurParams bpV;
+            bpV.width = lw;
+            bpV.height = lh;
+            bpV.edgeMode = edgeMode;
+            bpV.isScreen = isScreen ? 1u : 0u;
+            bpV.firstAtLevel = firstAtLvl ? 1u : 0u;
+            bpV.dirX = -rotSin;
+            bpV.dirY = rotCos;
+            AMDGFBuildGaussianKernel(adjSH, bpV.weights, &bpV.rad);
+
+            [ce setTexture:pool->scratchA[lvl] atIndex:0];
+            [ce setTexture:accumIn atIndex:1];
+            [ce setTexture:accumOut atIndex:2];
+            [ce setBytes:&bpV length:sizeof(bpV) atIndex:0];
+            AMDGFDispatch2D(ce, useRotated ? bank.cpsBlurDirAccum : bank.cpsBlurVAccum, lw, lh);
+
+            if (!firstAtLvl) {
+                id<MTLTexture> tmp = pool->levelAccum[lvl];
+                pool->levelAccum[lvl] = pool->scratchB[lvl];
+                pool->scratchB[lvl] = tmp;
+            }
+            levelHasData[lvl] = YES;
+        }
+
+        // Collapse coarse-to-fine: maxPyrLevel -> ... -> 0
+        for (int lvl = maxPyrLevel; lvl >= 1; --lvl) {
+            if (!levelHasData[lvl]) continue;
+            if (!ensureLevelWorkTextures(lvl - 1)) {
+                [ce endEncoding]; AMDGFReturnPyramid(pool); return;
+            }
+            BOOL firstDst = !levelHasData[lvl - 1];
+            uint32_t dw = lvlW[lvl - 1];
+            uint32_t dh = lvlH[lvl - 1];
+            id<MTLTexture> fineIn = pool->levelAccum[lvl - 1];
+            id<MTLTexture> fineOut = firstDst ? pool->levelAccum[lvl - 1] : pool->scratchB[lvl - 1];
+
+            DGFUpsampleParams up;
+            up.dstW = dw;
+            up.dstH = dh;
+            up.isScreen = isScreen ? 1u : 0u;
+            up.firstDst = firstDst ? 1u : 0u;
+
+            [ce setTexture:pool->levelAccum[lvl] atIndex:0];
+            [ce setTexture:fineIn atIndex:1];
+            [ce setTexture:fineOut atIndex:2];
+            [ce setBytes:&up length:sizeof(up) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsUpsampleAccum, dw, dh);
+
+            if (!firstDst) {
+                id<MTLTexture> tmp = pool->levelAccum[lvl - 1];
+                pool->levelAccum[lvl - 1] = pool->scratchB[lvl - 1];
+                pool->scratchB[lvl - 1] = tmp;
+            }
+            levelHasData[lvl - 1] = YES;
+        }
+
+        [ce endEncoding];
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 3: PostProcess (Exposure, Gamma, Dither, Tint, Unmult, Composite)
+    // -------------------------------------------------------------------------
+    encodePostPass(2u, pool->preBuf, pool->levelAccum[0]);
+    AMDGFReturnPyramid(pool);
+}
+
+// --- Metal CommandBuffer / RenderCommandEncoder Hooks for DeepGlowFast ---
+
+static IMP gOrigMTLCmdBufRenderEncoderWithDesc = NULL;
+static IMP gOrigMTLEncSetRenderPipelineState = NULL;
+static IMP gOrigMTLEncSetFragmentTexture = NULL;
+static IMP gOrigMTLEncDrawPrimitives = NULL;
+static IMP gOrigMTLEncDrawPrimitivesInst = NULL;
+static IMP gOrigMTLEncDrawIndexedPrimitives = NULL;
+static IMP gOrigMTLEncEndEncoding = NULL;
+
+static id<MTLRenderCommandEncoder> AMHook_mtlCmdBufRenderEncoderWithDesc(id self, SEL _cmd, MTLRenderPassDescriptor *desc) {
+    id<MTLRenderCommandEncoder> enc = gOrigMTLCmdBufRenderEncoderWithDesc
+        ? ((id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *))gOrigMTLCmdBufRenderEncoderWithDesc)(self, _cmd, desc)
+        : nil;
+    if (!enc) return nil;
+    if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) == 0, 1)) {
+        return enc;
+    }
+    id<MTLTexture> dstTex = desc ? desc.colorAttachments[0].texture : nil;
+    if (dstTex) {
+        gAMDeepGlowEncState.reset();
+        gAMDeepGlowEncState.enc = enc;
+        gAMDeepGlowEncState.cmdBuf = (id<MTLCommandBuffer>)self;
+        gAMDeepGlowEncState.dstTex = dstTex;
+    } else if (gAMDeepGlowEncState.enc != nil) {
+        gAMDeepGlowEncState.reset();
+    }
+    return enc;
+}
+
+static void AMHook_mtlEncSetRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> pso) {
+    if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) != 0, 0) &&
+        gAMDeepGlowEncState.enc == self) {
+        BOOL blend = NO;
+        if (AMDeepGlowLookupPSO(pso, &blend)) {
+            gAMDeepGlowEncState.isDeepGlow = YES;
+            gAMDeepGlowEncState.blendEnabled = blend;
+        } else {
+            gAMDeepGlowEncState.isDeepGlow = NO;
+        }
+    }
+    if (gOrigMTLEncSetRenderPipelineState) {
+        ((void (*)(id, SEL, id<MTLRenderPipelineState>))gOrigMTLEncSetRenderPipelineState)(self, _cmd, pso);
+    }
+}
+
+static void AMHook_mtlEncSetFragmentTexture(id self, SEL _cmd, id<MTLTexture> tex, NSUInteger index) {
+    if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) != 0, 0) &&
+        gAMDeepGlowEncState.enc == self && index == 0) {
+        gAMDeepGlowEncState.srcTex = tex;
+    }
+    if (gOrigMTLEncSetFragmentTexture) {
+        ((void (*)(id, SEL, id<MTLTexture>, NSUInteger))gOrigMTLEncSetFragmentTexture)(self, _cmd, tex, index);
+    }
+}
+
+static BOOL AMDGFShouldInterceptDraw(id enc) {
+    if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) == 0, 1)) return NO;
+    if (gAMDeepGlowEncState.enc != enc || !gAMDeepGlowEncState.isDeepGlow) return NO;
+    if (!gAMDeepGlowEncState.srcTex || !gAMDeepGlowEncState.dstTex || !gAMDeepGlowEncState.hasParams) return NO;
+    if (!AMDeepGlowHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
+    gAMDeepGlowEncState.shouldExecute = YES;
+    return YES;
+}
+
+static void AMHook_mtlEncDrawPrimitives(id self, SEL _cmd, MTLPrimitiveType pt, NSUInteger vStart, NSUInteger vCount) {
+    if (AMDGFShouldInterceptDraw(self)) return;
+    if (gOrigMTLEncDrawPrimitives) {
+        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger))gOrigMTLEncDrawPrimitives)(self, _cmd, pt, vStart, vCount);
+    }
+}
+
+static void AMHook_mtlEncDrawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType pt, NSUInteger vStart, NSUInteger vCount, NSUInteger instCount) {
+    if (AMDGFShouldInterceptDraw(self)) return;
+    if (gOrigMTLEncDrawPrimitivesInst) {
+        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger))gOrigMTLEncDrawPrimitivesInst)(self, _cmd, pt, vStart, vCount, instCount);
+    }
+}
+
+static void AMHook_mtlEncDrawIndexedPrimitives(id self, SEL _cmd, MTLPrimitiveType pt, NSUInteger iCount, MTLIndexType iType, id<MTLBuffer> iBuf, NSUInteger iOff) {
+    if (AMDGFShouldInterceptDraw(self)) return;
+    if (gOrigMTLEncDrawIndexedPrimitives) {
+        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger))gOrigMTLEncDrawIndexedPrimitives)(self, _cmd, pt, iCount, iType, iBuf, iOff);
+    }
+}
+
+static void AMHook_mtlEncEndEncoding(id self, SEL _cmd) {
+    BOOL runDGF = NO;
+    AMDeepGlowPendingState captured;
+    if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) != 0, 0) &&
+        gAMDeepGlowEncState.enc == self) {
+        runDGF = gAMDeepGlowEncState.shouldExecute;
+        if (runDGF) {
+            captured = gAMDeepGlowEncState;
+        }
+        gAMDeepGlowEncState.reset();
+    }
+    if (gOrigMTLEncEndEncoding) {
+        ((void (*)(id, SEL))gOrigMTLEncEndEncoding)(self, _cmd);
+    }
+    if (runDGF) {
+        AMDeepGlowFastExecuteOnCommandBuffer(captured);
+    }
+}
+
+static void AMInstallDeepGlowMetalHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) return;
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:4
+                                                                                     height:4
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        if (!tex) return;
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        if (!cb) return;
+        Class cbCls = object_getClass(cb);
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) return;
+        Class encCls = object_getClass(enc);
+        [enc endEncoding];
+
+        auto hookCls = [](Class cls, SEL sel, IMP newImp, IMP *outOrig) {
+            if (!cls || !sel) return;
+            Method m = class_getInstanceMethod(cls, sel);
+            if (m) {
+                IMP cur = method_getImplementation(m);
+                if (cur != newImp) {
+                    *outOrig = method_setImplementation(m, newImp);
+                }
+            }
+        };
+
+        hookCls(cbCls, @selector(renderCommandEncoderWithDescriptor:), (IMP)AMHook_mtlCmdBufRenderEncoderWithDesc, &gOrigMTLCmdBufRenderEncoderWithDesc);
+        hookCls(encCls, @selector(setRenderPipelineState:), (IMP)AMHook_mtlEncSetRenderPipelineState, &gOrigMTLEncSetRenderPipelineState);
+        hookCls(encCls, @selector(setFragmentTexture:atIndex:), (IMP)AMHook_mtlEncSetFragmentTexture, &gOrigMTLEncSetFragmentTexture);
+        hookCls(encCls, @selector(drawPrimitives:vertexStart:vertexCount:), (IMP)AMHook_mtlEncDrawPrimitives, &gOrigMTLEncDrawPrimitives);
+        hookCls(encCls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:), (IMP)AMHook_mtlEncDrawPrimitivesInst, &gOrigMTLEncDrawPrimitivesInst);
+        hookCls(encCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:), (IMP)AMHook_mtlEncDrawIndexedPrimitives, &gOrigMTLEncDrawIndexedPrimitives);
+        hookCls(encCls, @selector(endEncoding), (IMP)AMHook_mtlEncEndEncoding, &gOrigMTLEncEndEncoding);
+    });
+}
+
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
     @autoreleasepool {
@@ -29872,6 +31441,7 @@ static void AlightMotionModsInit(void) {
     [AMPuppetStore shared];
     dispatch_async(dispatch_get_main_queue(), ^{
         AMInstallPuppetMetalHook();
+        AMInstallDeepGlowMetalHooks();
     });
     AMSwizzleMethod(@"_TtC12AlightMotion14EditingPanelVC",
                     @"collectionView:numberOfItemsInSection:",
@@ -30005,7 +31575,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.11-1";
+                static NSString *const kAMModBuildVersion = @"2026.12.11-2";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
