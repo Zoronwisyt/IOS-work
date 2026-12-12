@@ -424,6 +424,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
     if (source.length > 0) {
         if ([source containsString:@"amDeepGlowFastMagic"]) customKind = 1;
         else if ([source containsString:@"amTimeSliceFastMagic"]) customKind = 2;
+        else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -480,6 +481,7 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
     if (source.length > 0) {
         if ([source containsString:@"amDeepGlowFastMagic"]) customKind = 1;
         else if ([source containsString:@"amTimeSliceFastMagic"]) customKind = 2;
+        else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -533,6 +535,14 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
             if (completionHandler) {
                 completionHandler(lib, err);
             }
+        };
+    } else if (customKind != 0 && completionHandler) {
+        wrapped = ^(id<MTLLibrary> lib, NSError *err) {
+            if (lib && !err) {
+                AMEnsureMTLLibraryClassHooked(lib);
+                AMCustomShaderTagLibrary(lib, customKind);
+            }
+            completionHandler(lib, err);
         };
     }
     if (gOrigMTLNewLibAsync) {
@@ -29830,6 +29840,7 @@ static const void *const kAMDeepGlowLibTagKey    = &kAMDeepGlowLibTagKey;
 static const void *const kAMDeepGlowFuncTagKey   = &kAMDeepGlowFuncTagKey;
 static constexpr float kAMDeepGlowMagicFloat     = 246810.25f;
 static constexpr float kAMTimeSliceFastMagicFloat = 246820.25f;
+static constexpr float kAMMBLooksMagicFloat       = 246830.25f;
 static constexpr float kAMDGFSigmaScale          = 0.2449489742783178f; // sqrt(0.06)
 static constexpr float kAMDGFGammaToLin          = 2.222222f;
 static constexpr float kAMDGFlinToGamma          = 0.45454545f;
@@ -29888,15 +29899,24 @@ struct AMTSFUniformLayout {
     AMDGFFieldSpec opacityMode;
 };
 
+struct AMMBLooksUniformLayout {
+    BOOL valid = NO;
+    AMDGFFieldSpec magic;
+    AMDGFFieldSpec lookSlot;
+    AMDGFFieldSpec strength;
+    AMDGFFieldSpec linearGamma;
+};
+
 struct AMDGFPSORecord {
     const void *psoPtr;
     BOOL blendEnabled;
-    uint8_t effectKind; // 1 = DeepGlowFast, 2 = TimeSliceFast
+    uint8_t effectKind; // 1 = DeepGlowFast, 2 = TimeSliceFast, 3 = MBLooks
 };
 
 static os_unfair_lock gAMDeepGlowLock = OS_UNFAIR_LOCK_INIT;
 static AMDGFUniformLayout gAMDeepGlowLayout;
 static AMTSFUniformLayout gAMTimeSliceLayout;
+static AMMBLooksUniformLayout gAMMBLooksLayout;
 static AMDGFPSORecord gAMDeepGlowPSOs[32];
 static int gAMDeepGlowPSOCount = 0;
 
@@ -30039,6 +30059,25 @@ static void AMCustomShaderRegisterSource(NSString *source, uint8_t kind) {
             parsed.valid = YES;
             os_unfair_lock_lock(&gAMDeepGlowLock);
             gAMTimeSliceLayout = parsed;
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+        }
+    } else if (kind == 3) {
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        BOOL alreadyValid = gAMMBLooksLayout.valid;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+        if (alreadyValid) return;
+
+        __block AMMBLooksUniformLayout parsed;
+        AMParseACShaderParams(source, ^(NSString *nameStr, AMDGFFieldSpec spec) {
+            if      ([nameStr isEqualToString:@"amMBLooksMagic"]) parsed.magic = spec;
+            else if ([nameStr isEqualToString:@"lookSlot"])       parsed.lookSlot = spec;
+            else if ([nameStr isEqualToString:@"strength"])       parsed.strength = spec;
+            else if ([nameStr isEqualToString:@"linearGamma"])    parsed.linearGamma = spec;
+        });
+        if (parsed.magic.offset >= 0 && parsed.lookSlot.offset >= 0 && parsed.strength.offset >= 0) {
+            parsed.valid = YES;
+            os_unfair_lock_lock(&gAMDeepGlowLock);
+            gAMMBLooksLayout = parsed;
             os_unfair_lock_unlock(&gAMDeepGlowLock);
         }
     }
@@ -30670,12 +30709,14 @@ static NSMutableArray<AMDGFPyramidSet *> *gAMDGFPyramidPool = nil;
 static uint64_t gAMDGFStampCounter = 0;
 
 static void AMTimeSlicePurgeCaches(void);
+static void AMMBLooksPurgeCaches(void);
 
 static void AMCustomShaderPurgeCaches(void) {
     os_unfair_lock_lock(&gAMDeepGlowLock);
     [gAMDGFPyramidPool removeAllObjects];
     os_unfair_lock_unlock(&gAMDeepGlowLock);
     AMTimeSlicePurgeCaches();
+    AMMBLooksPurgeCaches();
 }
 
 static id<MTLTexture> AMDGFMakePrivateRGBA16F(id<MTLDevice> dev, uint32_t w, uint32_t h) {
@@ -30933,6 +30974,15 @@ static BOOL AMTimeSliceHasValidMagic(const uint8_t *buf, NSUInteger len) {
     if (!lay.valid) return NO;
     float m = AMDGFReadFloat(buf, len, lay.magic, 0.0f);
     return fabsf(m - kAMTimeSliceFastMagicFloat) < 0.5f;
+}
+
+static BOOL AMMBLooksHasValidMagic(const uint8_t *buf, NSUInteger len) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    AMMBLooksUniformLayout lay = gAMMBLooksLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return NO;
+    float m = AMDGFReadFloat(buf, len, lay.magic, 0.0f);
+    return fabsf(m - kAMMBLooksMagicFloat) < 0.5f;
 }
 
 static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
@@ -31772,6 +31822,3777 @@ static void AMTimeSliceFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &
     AMTSFReturnRing(ring);
 }
 
+// ============================================================================
+// Module 29: Magic Bullet Looks Builder & 39-Tool Metal Engine
+// ============================================================================
+
+enum MBLToolCategory : uint8_t {
+    MBLCatSelective = 0,
+    MBLCatCamera = 1,
+    MBLCatColorCorrection = 2,
+    MBLCatFilm = 3
+};
+
+enum MBLParamKind : uint8_t {
+    MBLParamFloat = 0,
+    MBLParamSwitch = 1,
+    MBLParamEnum = 2,
+    MBLParamColorR = 3, // Starts an RGB color triplet (R, G, B consecutive slots)
+    MBLParamColorChannel = 4 // Hidden individual G/B channel edited via swatch + sliders
+};
+
+struct MBLParamDef {
+    const char *name;
+    const char *heading;
+    MBLParamKind kind;
+    float minVal;
+    float maxVal;
+    float defVal;
+    float step;
+    const char *unit;
+    const char *choices; // '|' separated for enum
+};
+
+struct MBLToolDef {
+    uint32_t toolEnum;
+    const char *toolId;
+    const char *name;
+    const char *helpText;
+    MBLToolCategory category;
+    BOOL isSpatial;
+    uint8_t paramCount;
+    MBLParamDef params[16];
+};
+
+static const MBLToolDef kMBLTools[39] = {
+    // --- SELECTIVE (0..8) ---
+    { 0, "expo", "Exposure", "Brighten or darken the image in realistic camera stops.", MBLCatSelective, NO, 1, {
+        {"Stops", nil, MBLParamFloat, -8.0f, 8.0f, 0.0f, 0.05f, " EV", nil}
+    }},
+    { 1, "cont", "Contrast", "Adjust contrast around an adjustable middle-grey pivot.", MBLCatSelective, NO, 3, {
+        {"Contrast", nil, MBLParamFloat, -1.0f, 1.0f, 0.0f, 0.01f, "", nil},
+        {"Pivot", nil, MBLParamFloat, 0.01f, 1.0f, 0.18f, 0.01f, "", nil},
+        {"Exposure Compensation", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil}
+    }},
+    { 2, "mono", "Black & White", "Convert to monochrome with custom RGB channel weights.", MBLCatSelective, NO, 3, {
+        {"Red Component", "Component Balance", MBLParamFloat, -1.0f, 2.0f, 0.213f, 0.01f, "", nil},
+        {"Green Component", nil, MBLParamFloat, -1.0f, 2.0f, 0.715f, 0.01f, "", nil},
+        {"Blue Component", nil, MBLParamFloat, -1.0f, 2.0f, 0.072f, 0.01f, "", nil}
+    }},
+    { 3, "grad", "Gradient", "Simulate a tinted graduated lens filter with linear falloff.", MBLCatSelective, NO, 10, {
+        {"X1", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Y1", nil, MBLParamFloat, -100.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"X2", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Y2", nil, MBLParamFloat, -100.0f, 100.0f, -20.0f, 0.5f, "%", nil},
+        {"Falloff", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Amount", nil, MBLParamFloat, 0.0f, 100.0f, 75.0f, 1.0f, "%", nil},
+        {"Exposure Compensation", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Red", "Color", MBLParamColorR, 0.0f, 1.0f, 0.2f, 0.01f, "", nil},
+        {"Green", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.2f, 0.01f, "", nil},
+        {"Blue", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.2f, 0.01f, "", nil}
+    }},
+    { 4, "grex", "Grad Exposure", "Adjust exposure across a linear gradient matte.", MBLCatSelective, NO, 10, {
+        {"Stops", nil, MBLParamFloat, -8.0f, 8.0f, -1.5f, 0.05f, " EV", nil},
+        {"X1", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Y1", nil, MBLParamFloat, -100.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"X2", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Y2", nil, MBLParamFloat, -100.0f, 100.0f, -20.0f, 0.5f, "%", nil},
+        {"Falloff", nil, MBLParamFloat, 0.0f, 1.0f, 0.65f, 0.01f, "", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Red", "Color Balance", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Green", nil, MBLParamColorChannel, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Blue", nil, MBLParamColorChannel, 0.0f, 1.0f, 1.0f, 0.01f, "", nil}
+    }},
+    { 5, "spex", "Spot Exposure", "Control exposure inside a circular or elliptical region.", MBLCatSelective, NO, 12, {
+        {"Stops", nil, MBLParamFloat, -8.0f, 8.0f, 1.0f, 0.05f, " EV", nil},
+        {"Center X", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Center Y", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Radius", nil, MBLParamFloat, 0.05f, 2.5f, 0.85f, 0.01f, "", nil},
+        {"Spread", nil, MBLParamFloat, 0.01f, 1.5f, 0.75f, 0.01f, "", nil},
+        {"Falloff", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Red", "Color Balance", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Green", nil, MBLParamColorChannel, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Blue", nil, MBLParamColorChannel, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Aspect", nil, MBLParamFloat, 0.25f, 4.0f, 1.0f, 0.01f, "", nil},
+        {"Invert", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil}
+    }},
+    { 6, "shfl", "Fill Light", "Lighten and tint shadows to recover dark detail.", MBLCatSelective, NO, 4, {
+        {"Fill", nil, MBLParamFloat, 0.0f, 100.0f, 30.0f, 0.5f, "%", nil},
+        {"Red", "Light Color", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Green", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.98f, 0.01f, "", nil},
+        {"Blue", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.95f, 0.01f, "", nil}
+    }},
+    { 7, "ssfl", "Spot Fill", "Circular masked shadow fill light.", MBLCatSelective, NO, 11, {
+        {"Fill", nil, MBLParamFloat, 0.0f, 100.0f, 40.0f, 0.5f, "%", nil},
+        {"Center X", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Center Y", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Radius", nil, MBLParamFloat, 0.05f, 2.5f, 0.70f, 0.01f, "", nil},
+        {"Spread", nil, MBLParamFloat, 0.01f, 1.5f, 0.50f, 0.01f, "", nil},
+        {"Falloff", nil, MBLParamFloat, 0.0f, 1.0f, 0.50f, 0.01f, "", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Red", "Light Color", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Green", nil, MBLParamColorChannel, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Blue", nil, MBLParamColorChannel, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Aspect", nil, MBLParamFloat, 0.25f, 4.0f, 1.0f, 0.01f, "", nil}
+    }},
+    { 8, "shad", "Shadows/Highlights", "Region-based brightness control for shadows and highlights.", MBLCatSelective, NO, 2, {
+        {"Shadows", nil, MBLParamFloat, -1.0f, 1.0f, 0.0f, 0.01f, "", nil},
+        {"Highlights", nil, MBLParamFloat, -1.0f, 1.0f, 0.0f, 0.01f, "", nil}
+    }},
+
+    // --- CAMERA (9..18) ---
+    { 9, "odif", "Optical Diffusion", "Classic Pro-Mist optical glass diffusion and highlight bloom.", MBLCatCamera, YES, 12, {
+        {"Density", nil, MBLParamFloat, 0.0f, 100.0f, 35.0f, 0.5f, "%", nil},
+        {"Size", nil, MBLParamFloat, 0.0f, 100.0f, 30.0f, 0.5f, "%", nil},
+        {"Falloff", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Glow", nil, MBLParamFloat, 0.0f, 100.0f, 25.0f, 0.5f, "%", nil},
+        {"Highlights Only", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Luster", nil, MBLParamFloat, 0.0f, 100.0f, 25.0f, 0.5f, "%", nil},
+        {"Color R", "Color", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Color G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.96f, 0.01f, "", nil},
+        {"Color B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.92f, 0.01f, "", nil},
+        {"Filter", nil, MBLParamEnum, 0.0f, 1.0f, 1.0f, 1.0f, "", "Streak|Diffuse"},
+        {"Quality", nil, MBLParamEnum, 0.0f, 3.0f, 1.0f, 1.0f, "", "Fast|Production|Best|Extreme"},
+        {"Preview Highlights", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil}
+    }},
+    { 10, "star", "Star Filter", "4-point optical star streaks radiating from highlights.", MBLCatCamera, YES, 9, {
+        {"Size", nil, MBLParamFloat, 0.0f, 100.0f, 35.0f, 0.5f, "%", nil},
+        {"Threshold", nil, MBLParamFloat, 0.0f, 1.0f, 0.65f, 0.01f, "", nil},
+        {"Threshold Softness", nil, MBLParamFloat, 0.0f, 1.0f, 0.2f, 0.01f, "", nil},
+        {"Boost", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Angle", "Angle", MBLParamFloat, 0.0f, 360.0f, 45.0f, 1.0f, "\xC2\xB0", nil},
+        {"Color R", "Color", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Color G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.88f, 0.01f, "", nil},
+        {"Color B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.75f, 0.01f, "", nil},
+        {"Show Threshold", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil}
+    }},
+    { 11, "chab", "Chromatic Aberration", "Optical lens lateral color fringing.", MBLCatCamera, NO, 3, {
+        {"Red/Cyan", nil, MBLParamFloat, -5.0f, 5.0f, 0.5f, 0.05f, "", nil},
+        {"Green/Magenta", nil, MBLParamFloat, -5.0f, 5.0f, 0.0f, 0.05f, "", nil},
+        {"Blue/Yellow", nil, MBLParamFloat, -5.0f, 5.0f, -0.5f, 0.05f, "", nil}
+    }},
+    { 12, "lenv", "Lens Vignette", "Real-world optical falloff with highlight protection.", MBLCatCamera, NO, 7, {
+        {"Vignette", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Amount", nil, MBLParamFloat, -100.0f, 100.0f, 35.0f, 0.5f, "%", nil},
+        {"Highlights", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Center X", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Center Y", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Aspect", nil, MBLParamFloat, 0.25f, 4.0f, 1.0f, 0.01f, "", nil},
+        {"Anamorphic", nil, MBLParamFloat, 0.0f, 1.0f, 0.0f, 0.01f, "", nil}
+    }},
+    { 13, "lnsd", "Lens Distortion", "Barrel or pincushion optical lens distortion.", MBLCatCamera, NO, 2, {
+        {"Distortion", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "", nil},
+        {"Flatten", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil}
+    }},
+    { 14, "edgs", "Edge Softness", "Soften image edges around an adjustable focal spot.", MBLCatCamera, YES, 7, {
+        {"Blur Size", nil, MBLParamFloat, 0.0f, 25.0f, 2.5f, 0.1f, "", nil},
+        {"Quality", nil, MBLParamFloat, 1.0f, 4.0f, 3.0f, 1.0f, "", nil},
+        {"Center X", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Center Y", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Radius", nil, MBLParamFloat, 0.1f, 2.5f, 1.1f, 0.01f, "", nil},
+        {"Spread", nil, MBLParamFloat, 0.05f, 1.5f, 0.45f, 0.01f, "", nil},
+        {"Aspect", nil, MBLParamFloat, 0.25f, 4.0f, 1.0f, 0.01f, "", nil}
+    }},
+    { 15, "film", "Swing-Tilt", "Simulate linear tilt-shift lens plane defocus.", MBLCatCamera, YES, 7, {
+        {"Blur Size", nil, MBLParamFloat, 0.0f, 25.0f, 4.0f, 0.1f, "", nil},
+        {"Quality", nil, MBLParamFloat, 1.0f, 4.0f, 3.0f, 1.0f, "", nil},
+        {"X1", nil, MBLParamFloat, -100.0f, 100.0f, -40.0f, 0.5f, "%", nil},
+        {"Y1", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"X2", nil, MBLParamFloat, -100.0f, 100.0f, 40.0f, 0.5f, "%", nil},
+        {"Y2", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Center", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil}
+    }},
+    { 16, "haze", "Haze/Flare", "Let light bounce through your virtual lens in interesting and dramatic ways.", MBLCatCamera, YES, 11, {
+        {"Spillage", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Softness", nil, MBLParamFloat, 0.0f, 100.0f, 25.0f, 0.5f, "%", nil},
+        {"Reach", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Exposure", nil, MBLParamFloat, -6.0f, 6.0f, -1.0f, 0.05f, " EV", nil},
+        {"Reflection Exposure", nil, MBLParamFloat, -6.0f, 6.0f, 0.0f, 0.05f, " EV", nil},
+        {"Reflection", nil, MBLParamSwitch, 0.0f, 1.0f, 1.0f, 1.0f, "", nil},
+        {"Matte Box Size", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Matte Box Shade", nil, MBLParamFloat, 0.0f, 100.0f, 75.0f, 0.5f, "%", nil},
+        {"Tint Red", "Tint Color", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Tint Green", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.72f, 0.01f, "", nil},
+        {"Tint Blue", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.55f, 0.01f, "", nil}
+    }},
+    { 17, "anam", "Anamorphic Flare", "Signature horizontal streaking created by anamorphic lenses.", MBLCatCamera, YES, 10, {
+        {"Size", nil, MBLParamFloat, 10.0f, 500.0f, 220.0f, 1.0f, "", nil},
+        {"Threshold", nil, MBLParamFloat, 0.0f, 1.0f, 0.78f, 0.01f, "", nil},
+        {"Threshold Softness", nil, MBLParamFloat, 0.0f, 1.0f, 0.20f, 0.01f, "", nil},
+        {"Boost", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Reflection", nil, MBLParamSwitch, 0.0f, 1.0f, 1.0f, 1.0f, "", nil},
+        {"Reflection Boost", nil, MBLParamFloat, -4.0f, 4.0f, -1.5f, 0.05f, " EV", nil},
+        {"Color R", "Color", MBLParamColorR, 0.0f, 2.0f, 0.25f, 0.01f, "", nil},
+        {"Color G", nil, MBLParamColorChannel, 0.0f, 2.0f, 0.65f, 0.01f, "", nil},
+        {"Color B", nil, MBLParamColorChannel, 0.0f, 2.0f, 1.40f, 0.01f, "", nil},
+        {"Show Threshold", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil}
+    }},
+    { 18, "strk", "Shutter Streak", "Vertical shutter drag light leak at top and bottom of frame.", MBLCatCamera, YES, 3, {
+        {"Size", nil, MBLParamFloat, 10.0f, 300.0f, 120.0f, 1.0f, "", nil},
+        {"Boost", nil, MBLParamFloat, -4.0f, 4.0f, 0.5f, 0.05f, " EV", nil},
+        {"Falloff", nil, MBLParamFloat, 0.0f, 1.0f, 0.35f, 0.01f, "", nil}
+    }},
+
+    // --- COLOR CORRECTION (19..30) ---
+    { 19, "csta", "Colorista", "3-way color wheels, temperature/tint, highlight rolloff and saturation.", MBLCatColorCorrection, NO, 16, {
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Exposure", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Temperature", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Tint", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Contrast", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "%", nil},
+        {"Highlight Rolloff", nil, MBLParamFloat, 0.0f, 100.0f, 0.0f, 1.0f, "%", nil},
+        {"Saturation", nil, MBLParamFloat, 0.0f, 200.0f, 100.0f, 1.0f, "%", nil},
+        {"Hue", nil, MBLParamFloat, -180.0f, 180.0f, 0.0f, 1.0f, "\xC2\xB0", nil},
+        {"Red Shadow", "Shadows Wheel", MBLParamColorR, 0.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Green Shadow", nil, MBLParamColorChannel, 0.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Blue Shadow", nil, MBLParamColorChannel, 0.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Red Midtone", "Midtones Wheel", MBLParamColorR, 0.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Green Midtone", nil, MBLParamColorChannel, 0.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Blue Midtone", nil, MBLParamColorChannel, 0.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Highlight Gain", "Tone", MBLParamFloat, 0.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Shadows Lift", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil}
+    }},
+    { 20, "Clar", "Clarity", "Local micro-contrast enhancement across midtones.", MBLCatColorCorrection, YES, 1, {
+        {"Clarity", nil, MBLParamFloat, -100.0f, 100.0f, 25.0f, 0.5f, "%", nil}
+    }},
+    { 21, "4way", "4-Way Color", "Ranged color wheels for Shadows, Midtones and Highlights.", MBLCatColorCorrection, NO, 16, {
+        {"Exposure", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Contrast", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "%", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Shadow R", "Shadows", MBLParamColorR, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Shadow G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Shadow B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Shadow Sat", nil, MBLParamFloat, 0.0f, 200.0f, 100.0f, 1.0f, "%", nil},
+        {"Midtone R", "Midtones", MBLParamColorR, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Midtone G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Midtone B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Midtone Sat", nil, MBLParamFloat, 0.0f, 200.0f, 100.0f, 1.0f, "%", nil},
+        {"Highlight R", "Highlights", MBLParamColorR, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Highlight G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Highlight B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Highlight Sat", nil, MBLParamFloat, 0.0f, 200.0f, 100.0f, 1.0f, "%", nil},
+        {"Midpoint", "Ranges", MBLParamFloat, 0.1f, 0.9f, 0.5f, 0.01f, "", nil}
+    }},
+    { 22, "husa", "Hue/Saturation", "Global hue rotation and saturation with RGB balance.", MBLCatColorCorrection, NO, 5, {
+        {"Hue", nil, MBLParamFloat, -180.0f, 180.0f, 0.0f, 1.0f, "\xC2\xB0", nil},
+        {"Saturation", nil, MBLParamFloat, 0.0f, 200.0f, 100.0f, 1.0f, "%", nil},
+        {"Red Balance", "Component Balance", MBLParamFloat, 0.0f, 1.0f, 0.213f, 0.01f, "", nil},
+        {"Green Balance", nil, MBLParamFloat, 0.0f, 1.0f, 0.715f, 0.01f, "", nil},
+        {"Blue Balance", nil, MBLParamFloat, 0.0f, 1.0f, 0.072f, 0.01f, "", nil}
+    }},
+    { 23, "mjo2", "Mojo II", "Warm up skin tones while cooling backgrounds for a blockbuster look.", MBLCatColorCorrection, NO, 12, {
+        {"Mojo", nil, MBLParamFloat, 0.0f, 100.0f, 40.0f, 0.5f, "%", nil},
+        {"Tint", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Punch", nil, MBLParamFloat, -100.0f, 100.0f, 10.0f, 0.5f, "%", nil},
+        {"Bleach", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Fade", nil, MBLParamFloat, 0.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Blue Squeeze", nil, MBLParamFloat, 0.0f, 100.0f, 20.0f, 0.5f, "%", nil},
+        {"Skin Squeeze", nil, MBLParamFloat, 0.0f, 100.0f, 80.0f, 0.5f, "%", nil},
+        {"Exposure", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Cool/Warm", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Green/Magenta", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Skin Yellow/Pink", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil}
+    }},
+    { 24, "lutc", "LUT", "Curated cinematic film & grade LUT profiles.", MBLCatColorCorrection, NO, 3, {
+        {"LUT", nil, MBLParamEnum, 0.0f, 15.0f, 0.0f, 1.0f, "", "Kodak 2383 Print|Teal & Orange|Fuji Eterna Film|Blockbuster Steel|Golden Hour|Bleach Silver|Vintage 70s Fade|Noir Monochrome|Cyberpunk Neon|Pastel Matte|Fuji Velvia Vivid|Amber Shadows|Moonlight Night|Kodachrome 64|Sepia Archive|Crisp Rec.709"},
+        {"LUT Gamma", nil, MBLParamEnum, 0.0f, 8.0f, 0.0f, 1.0f, "", "Same As Input|sRGB|Linear|Log|Rec. 709|Gamma 2.2|AlexaV3LogC|Cineon|SLog3"},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil}
+    }},
+    { 25, "huey", "Huenity", "Isolate a hue/sat/lum range and unify colors smoothly.", MBLCatColorCorrection, NO, 14, {
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Unify Hue", nil, MBLParamFloat, 0.0f, 100.0f, 75.0f, 1.0f, "%", nil},
+        {"Unify Saturation", nil, MBLParamFloat, 0.0f, 100.0f, 25.0f, 1.0f, "%", nil},
+        {"Hue Center", "Hue/Saturation", MBLParamFloat, 0.0f, 1.0f, 0.07f, 0.005f, "", nil},
+        {"Hue Range +", nil, MBLParamFloat, 0.01f, 0.5f, 0.15f, 0.005f, "", nil},
+        {"Hue Soft +", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Sat Center", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Sat Range +", nil, MBLParamFloat, 0.01f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Sat Soft +", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Lum Center", "Hue/Lightness", MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Lum Range +", nil, MBLParamFloat, 0.01f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Lum Soft +", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Color Model", nil, MBLParamEnum, 0.0f, 3.0f, 0.0f, 1.0f, "", "HSL|HSY|HCL|HCJ"},
+        {"Select Colors By", nil, MBLParamEnum, 0.0f, 1.0f, 0.0f, 1.0f, "", "Hue/Saturation|Hue/Sat/Lightness"}
+    }},
+    { 26, "cmap", "Color Remap", "Remap any source color toward a destination color.", MBLCatColorCorrection, NO, 10, {
+        {"Color Model", nil, MBLParamEnum, 0.0f, 4.0f, 1.0f, 1.0f, "", "RGB|Lab|YUV|JzAzBz|IPT"},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Source R", "Source Color", MBLParamColorR, 0.0f, 1.0f, 0.2f, 0.01f, "", nil},
+        {"Source G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Source B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.8f, 0.01f, "", nil},
+        {"Dest R", "Dest Color", MBLParamColorR, 0.0f, 1.0f, 0.1f, 0.01f, "", nil},
+        {"Dest G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.65f, 0.01f, "", nil},
+        {"Dest B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.75f, 0.01f, "", nil},
+        {"Preserve Luminance", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Smooth", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 1.0f, "%", nil}
+    }},
+    { 27, "cmix", "Channel Mixer", "Mix R, G, and B channels freely or output custom monochrome.", MBLCatColorCorrection, NO, 15, {
+        {"Normalize", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Monochrome", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil},
+        {"RGB R", "Mono Mix", MBLParamFloat, -2.0f, 2.0f, 0.213f, 0.01f, "", nil},
+        {"RGB G", nil, MBLParamFloat, -2.0f, 2.0f, 0.715f, 0.01f, "", nil},
+        {"RGB B", nil, MBLParamFloat, -2.0f, 2.0f, 0.072f, 0.01f, "", nil},
+        {"Red R", "Red Out", MBLParamFloat, -2.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Red G", nil, MBLParamFloat, -2.0f, 2.0f, 0.0f, 0.01f, "", nil},
+        {"Red B", nil, MBLParamFloat, -2.0f, 2.0f, 0.0f, 0.01f, "", nil},
+        {"Green R", "Green Out", MBLParamFloat, -2.0f, 2.0f, 0.0f, 0.01f, "", nil},
+        {"Green G", nil, MBLParamFloat, -2.0f, 2.0f, 1.0f, 0.01f, "", nil},
+        {"Green B", nil, MBLParamFloat, -2.0f, 2.0f, 0.0f, 0.01f, "", nil},
+        {"Blue R", "Blue Out", MBLParamFloat, -2.0f, 2.0f, 0.0f, 0.01f, "", nil},
+        {"Blue G", nil, MBLParamFloat, -2.0f, 2.0f, 0.0f, 0.01f, "", nil},
+        {"Blue B", nil, MBLParamFloat, -2.0f, 2.0f, 1.0f, 0.01f, "", nil}
+    }},
+    { 28, "fltr", "Color Blend", "Simulate a tinted glass filter placed over the lens.", MBLCatColorCorrection, NO, 4, {
+        {"Red", "Color", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Green", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.7f, 0.01f, "", nil},
+        {"Blue", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.35f, 0.01f, "", nil},
+        {"Exposure Compensation", nil, MBLParamFloat, -4.0f, 4.0f, 0.5f, 0.05f, " EV", nil}
+    }},
+    { 29, "duto", "Duotone", "Tint highlights and shadows with two chosen colors.", MBLCatColorCorrection, NO, 9, {
+        {"Highlight R", "Highlight", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Highlight G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.78f, 0.01f, "", nil},
+        {"Highlight B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Highlight Tint", nil, MBLParamFloat, 0.0f, 100.0f, 35.0f, 1.0f, "%", nil},
+        {"Shadow R", "Shadow", MBLParamColorR, 0.0f, 1.0f, 0.28f, 0.01f, "", nil},
+        {"Shadow G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.55f, 0.01f, "", nil},
+        {"Shadow B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.88f, 0.01f, "", nil},
+        {"Shadow Tint", nil, MBLParamFloat, 0.0f, 100.0f, 45.0f, 1.0f, "%", nil},
+        {"Balance", nil, MBLParamFloat, 0.0f, 100.0f, 55.0f, 1.0f, "%", nil}
+    }},
+    { 30, "logc", "S Curve", "Smooth S-curve contrast with adjustable black/white points.", MBLCatColorCorrection, NO, 6, {
+        {"Contrast", nil, MBLParamFloat, 0.0f, 10.0f, 1.75f, 0.05f, "", nil},
+        {"Midpoint", nil, MBLParamFloat, 0.05f, 0.95f, 0.45f, 0.01f, "", nil},
+        {"Brightness", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Black Point", nil, MBLParamFloat, 0.0f, 0.5f, 0.0f, 0.005f, "", nil},
+        {"White Point", nil, MBLParamFloat, 0.5f, 1.5f, 1.0f, 0.01f, "", nil},
+        {"Log", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil}
+    }},
+
+    // --- FILM (31..38) ---
+    { 31, "filn", "Film Negative", "Emulate 22 motion picture negative film stocks.", MBLCatFilm, NO, 9, {
+        {"Film Stock", nil, MBLParamEnum, 0.0f, 21.0f, 3.0f, 1.0f, "", "Kodak 5201 Vision 50D|Kodak 5205 Vision2 250D|Kodak 5207 Vision3 250D|Kodak 5218 Vision2 500T|Kodak 5219 Vision3 500T|Kodak 5229 Vision2 500T|Kodak 5222 Double-X Push 3|Kodak 5231 Plus-X Push 2|Fujifilm 8543 Eterna Vivid 160|Fujifilm 8546 Eterna Vivid 250D|Fujifilm 8553 Eterna 250|Fujifilm Eterna 500T|Fujifilm Reala 500D|Fujifilm F64D|Fujifilm F125|Prolochrome P4300|Prolochrome P4350|Prolochrome P4400|Prolochrome P4450|Prolostia P2000|Prolostia P2050|Prolostia P2100"},
+        {"Color Temperature", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Tint", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Exposure", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Contrast", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "%", nil},
+        {"Saturation", nil, MBLParamFloat, 0.0f, 200.0f, 100.0f, 1.0f, "%", nil},
+        {"Vintage/Modern", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Grain", nil, MBLParamFloat, 0.0f, 150.0f, 35.0f, 1.0f, "%", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil}
+    }},
+    { 32, "hala", "Halation", "Red-orange film emulsion light scatter around bright edges.", MBLCatFilm, YES, 13, {
+        {"Amount", nil, MBLParamFloat, 0.0f, 100.0f, 45.0f, 0.5f, "%", nil},
+        {"Size", nil, MBLParamFloat, 0.0f, 100.0f, 30.0f, 0.5f, "%", nil},
+        {"Anamorphic", nil, MBLParamFloat, 0.0f, 100.0f, 0.0f, 0.5f, "%", nil},
+        {"Falloff", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 0.5f, "%", nil},
+        {"Highlights Only", nil, MBLParamFloat, 0.0f, 100.0f, 65.0f, 0.5f, "%", nil},
+        {"Radiate", nil, MBLParamFloat, 0.0f, 100.0f, 35.0f, 0.5f, "%", nil},
+        {"Color R", "Color", MBLParamColorR, 0.0f, 1.0f, 1.0f, 0.01f, "", nil},
+        {"Color G", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.24f, 0.01f, "", nil},
+        {"Color B", nil, MBLParamColorChannel, 0.0f, 1.0f, 0.08f, 0.01f, "", nil},
+        {"Spread R", "Emulsion Spread", MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil},
+        {"Spread G", nil, MBLParamFloat, 0.0f, 100.0f, 42.0f, 1.0f, "%", nil},
+        {"Spread B", nil, MBLParamFloat, 0.0f, 100.0f, 15.0f, 1.0f, "%", nil},
+        {"Preview Highlights", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil}
+    }},
+    { 33, "filp", "Film Print", "Print film emulation (Kodak 2383 / 2395 & Fujifilm stocks).", MBLCatFilm, NO, 10, {
+        {"Film Stock", nil, MBLParamEnum, 0.0f, 3.0f, 0.0f, 1.0f, "", "Kodak 2383|Kodak 2395|Fujifilm 3510|Fujifilm 3521XD"},
+        {"Color Temperature", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Tint", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Exposure", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil},
+        {"Contrast", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "%", nil},
+        {"Saturation", nil, MBLParamFloat, 0.0f, 200.0f, 100.0f, 1.0f, "%", nil},
+        {"Skin Tone", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Vintage/Modern", nil, MBLParamFloat, -100.0f, 100.0f, 0.0f, 1.0f, "", nil},
+        {"Grain", nil, MBLParamFloat, 0.0f, 150.0f, 25.0f, 1.0f, "%", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil}
+    }},
+    { 34, "reno", "Renoiser", "Organic RGB/tonal film grain & local sharpen.", MBLCatFilm, YES, 16, {
+        {"Sharpen", nil, MBLParamFloat, 0.0f, 100.0f, 0.0f, 1.0f, "%", nil},
+        {"Sharpen Edges Only", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 1.0f, "%", nil},
+        {"Grain Amount", nil, MBLParamFloat, 0.0f, 100.0f, 35.0f, 1.0f, "%", nil},
+        {"Size", nil, MBLParamFloat, 5.0f, 100.0f, 40.0f, 1.0f, "", nil},
+        {"Texture", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 1.0f, "%", nil},
+        {"Log Grain", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil},
+        {"Monochrome", nil, MBLParamSwitch, 0.0f, 1.0f, 0.0f, 1.0f, "", nil},
+        {"Red Amount", "Channel Grain", MBLParamFloat, 0.0f, 100.0f, 35.0f, 1.0f, "%", nil},
+        {"Green Amount", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 1.0f, "%", nil},
+        {"Blue Amount", nil, MBLParamFloat, 0.0f, 100.0f, 85.0f, 1.0f, "%", nil},
+        {"Red Size", nil, MBLParamFloat, 10.0f, 150.0f, 75.0f, 1.0f, "", nil},
+        {"Green Size", nil, MBLParamFloat, 10.0f, 150.0f, 85.0f, 1.0f, "", nil},
+        {"Blue Size", nil, MBLParamFloat, 10.0f, 150.0f, 100.0f, 1.0f, "", nil},
+        {"Highlight", "Tonal Response", MBLParamFloat, 0.0f, 100.0f, 55.0f, 1.0f, "%", nil},
+        {"Midtone", nil, MBLParamFloat, 0.0f, 100.0f, 75.0f, 1.0f, "%", nil},
+        {"Shadow", nil, MBLParamFloat, 0.0f, 100.0f, 45.0f, 1.0f, "%", nil}
+    }},
+    { 35, "blby", "Print Bleach Bypass", "Skip-bleach high-contrast desaturated silver print look.", MBLCatFilm, NO, 2, {
+        {"Silver Retention", nil, MBLParamFloat, 0.0f, 100.0f, 75.0f, 1.0f, "%", nil},
+        {"Exposure Compensation", nil, MBLParamFloat, -4.0f, 4.0f, 0.5f, 0.05f, " EV", nil}
+    }},
+    { 36, "2stp", "2-Strip Process", "Classic Technicolor 2-strip red/cyan color emulation.", MBLCatFilm, NO, 2, {
+        {"Green Sensitivity", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 1.0f, "%", nil},
+        {"Exposure Compensation", nil, MBLParamFloat, -4.0f, 4.0f, 0.0f, 0.05f, " EV", nil}
+    }},
+    { 37, "tele", "Telecine Net", "Diffusion that blooms shadows instead of highlights.", MBLCatFilm, YES, 3, {
+        {"Size", nil, MBLParamFloat, 0.5f, 20.0f, 5.0f, 0.1f, "", nil},
+        {"Density", nil, MBLParamFloat, 0.0f, 100.0f, 50.0f, 1.0f, "%", nil},
+        {"Exposure Compensation", nil, MBLParamFloat, -4.0f, 4.0f, 0.3f, 0.05f, " EV", nil}
+    }},
+    { 38, "shol", "Shoulder", "Smooth HDR highlight roll-off compression.", MBLCatFilm, NO, 3, {
+        {"Rolloff Start", nil, MBLParamFloat, 0.0f, 1.0f, 0.5f, 0.01f, "", nil},
+        {"Brightest Value", nil, MBLParamFloat, 0.5f, 4.0f, 1.0f, 0.05f, "", nil},
+        {"Strength", nil, MBLParamFloat, 0.0f, 100.0f, 100.0f, 1.0f, "%", nil}
+    }}
+};
+
+static const int kMBLToolCount = (int)(sizeof(kMBLTools) / sizeof(kMBLTools[0]));
+
+struct MBLToolGPU {
+    uint32_t toolEnum;
+    uint32_t bypassed;
+    uint32_t pad0;
+    uint32_t pad1;
+    float p[16];
+};
+
+struct MBLRunParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t startIdx;
+    uint32_t endIdx;
+    uint32_t linearGamma;
+    uint32_t isFinalPass;
+    float masterStrength;
+    float timeSec;
+    MBLToolGPU tools[16];
+};
+
+struct MBLSpatialParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t toolEnum;
+    uint32_t auxMode;
+    float downsampleScale;
+    float timeSec;
+    float invW;
+    float invH;
+    float p[16];
+};
+
+struct MBLSlotChain {
+    uint32_t count;
+    uint64_t revision;
+    MBLToolGPU tools[16];
+};
+
+static os_unfair_lock gAMMBLooksStoreLock = OS_UNFAIR_LOCK_INIT;
+static MBLSlotChain gAMMBLooksSlots[33]; // index 1..32
+static BOOL gAMMBLooksSlotsLoaded = NO;
+static volatile BOOL gAMMBLooksCompareBypass = NO;
+static NSInteger gAMMBLooksLastActiveSlot = 1;
+
+static const MBLToolDef *MBLFindToolByEnum(uint32_t toolEnum) {
+    if (toolEnum < (uint32_t)kMBLToolCount) return &kMBLTools[toolEnum];
+    return NULL;
+}
+
+static const MBLToolDef *MBLFindToolByIdOrName(NSString *str) {
+    if (!str.length) return NULL;
+    for (int i = 0; i < kMBLToolCount; ++i) {
+        if ([str caseInsensitiveCompare:[NSString stringWithUTF8String:kMBLTools[i].toolId]] == NSOrderedSame ||
+            [str caseInsensitiveCompare:[NSString stringWithUTF8String:kMBLTools[i].name]] == NSOrderedSame) {
+            return &kMBLTools[i];
+        }
+    }
+    return NULL;
+}
+
+static void MBLInitToolDefaults(MBLToolGPU *outTool, uint32_t toolEnum) {
+    memset(outTool, 0, sizeof(*outTool));
+    const MBLToolDef *def = MBLFindToolByEnum(toolEnum);
+    if (!def) return;
+    outTool->toolEnum = def->toolEnum;
+    outTool->bypassed = 0;
+    for (int i = 0; i < def->paramCount && i < 16; ++i) {
+        outTool->p[i] = def->params[i].defVal;
+    }
+}
+
+static NSString *MBLRootDir(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    NSString *dir = [docs stringByAppendingPathComponent:@"MBLooks"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *MBLSlotsDir(void) {
+    NSString *dir = [MBLRootDir() stringByAppendingPathComponent:@"slots"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *MBLPresetsDir(void) {
+    NSString *dir = [MBLRootDir() stringByAppendingPathComponent:@"presets"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSDictionary *MBLSerializeChainToDict(const MBLSlotChain &chain) {
+    NSMutableArray *toolsArr = [NSMutableArray arrayWithCapacity:chain.count];
+    for (uint32_t i = 0; i < chain.count && i < 16; ++i) {
+        const MBLToolGPU &t = chain.tools[i];
+        const MBLToolDef *def = MBLFindToolByEnum(t.toolEnum);
+        if (!def) continue;
+        NSMutableArray *paramsArr = [NSMutableArray arrayWithCapacity:def->paramCount];
+        for (int p = 0; p < def->paramCount && p < 16; ++p) {
+            [paramsArr addObject:@{
+                @"name": [NSString stringWithUTF8String:def->params[p].name],
+                @"value": @(t.p[p])
+            }];
+        }
+        [toolsArr addObject:@{
+            @"toolId": [NSString stringWithUTF8String:def->toolId],
+            @"isBypassed": @(t.bypassed != 0),
+            @"parameters": paramsArr
+        }];
+    }
+    return @{ @"version": @1, @"tools": toolsArr };
+}
+
+static BOOL MBLDeserializeToolsArray(NSArray *toolsArr, MBLSlotChain *outChain) {
+    if (![toolsArr isKindOfClass:[NSArray class]] || !outChain) return NO;
+    memset(outChain, 0, sizeof(*outChain));
+    for (id item in toolsArr) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        if (outChain->count >= 16) break;
+        NSDictionary *td = (NSDictionary *)item;
+        NSString *tid = [td[@"toolId"] isKindOfClass:[NSString class]] ? td[@"toolId"] : nil;
+        const MBLToolDef *def = MBLFindToolByIdOrName(tid);
+        if (!def) continue;
+        MBLToolGPU gpuTool;
+        MBLInitToolDefaults(&gpuTool, def->toolEnum);
+        if ([td[@"isBypassed"] respondsToSelector:@selector(boolValue)]) {
+            gpuTool.bypassed = [td[@"isBypassed"] boolValue] ? 1u : 0u;
+        }
+        NSArray *pArr = [td[@"parameters"] isKindOfClass:[NSArray class]] ? td[@"parameters"] : nil;
+        for (id pItem in pArr) {
+            if (![pItem isKindOfClass:[NSDictionary class]]) continue;
+            NSString *pName = [pItem[@"name"] isKindOfClass:[NSString class]] ? pItem[@"name"] : nil;
+            id pVal = pItem[@"value"];
+            if (!pName || ![pVal respondsToSelector:@selector(floatValue)]) continue;
+            for (int pi = 0; pi < def->paramCount && pi < 16; ++pi) {
+                NSString *defPName = [NSString stringWithUTF8String:def->params[pi].name];
+                if ([defPName caseInsensitiveCompare:pName] == NSOrderedSame) {
+                    float v = [pVal floatValue];
+                    if (v < def->params[pi].minVal) v = def->params[pi].minVal;
+                    if (v > def->params[pi].maxVal) v = def->params[pi].maxVal;
+                    gpuTool.p[pi] = v;
+                    break;
+                }
+            }
+        }
+        outChain->tools[outChain->count++] = gpuTool;
+    }
+    return YES;
+}
+
+static BOOL MBLParseAnyLookJSONData(NSData *data, MBLSlotChain *outChain) {
+    if (!data || !outChain) return NO;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    NSDictionary *dict = (NSDictionary *)obj;
+    if ([dict[@"tools"] isKindOfClass:[NSArray class]]) {
+        return MBLDeserializeToolsArray(dict[@"tools"], outChain);
+    }
+    NSDictionary *content = [dict[@"content"] isKindOfClass:[NSDictionary class]] ? dict[@"content"] : nil;
+    NSArray *blocks = [content[@"blocks"] isKindOfClass:[NSArray class]] ? content[@"blocks"] : nil;
+    for (id blk in blocks) {
+        if (![blk isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *vals = [blk[@"values"] isKindOfClass:[NSDictionary class]] ? blk[@"values"] : nil;
+        if ([vals[@"tools"] isKindOfClass:[NSArray class]]) {
+            return MBLDeserializeToolsArray(vals[@"tools"], outChain);
+        }
+    }
+    return NO;
+}
+
+static void MBLEnsureSlotsLoaded(void) {
+    os_unfair_lock_lock(&gAMMBLooksStoreLock);
+    BOOL loaded = gAMMBLooksSlotsLoaded;
+    os_unfair_lock_unlock(&gAMMBLooksStoreLock);
+    if (loaded) return;
+
+    NSString *slotsDir = MBLSlotsDir();
+    MBLSlotChain temp[33];
+    memset(temp, 0, sizeof(temp));
+    for (int s = 1; s <= 32; ++s) {
+        NSString *p = [slotsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"slot_%d.json", s]];
+        NSData *d = [NSData dataWithContentsOfFile:p];
+        if (d) {
+            MBLParseAnyLookJSONData(d, &temp[s]);
+        } else if (s == 1) {
+            // Default Slot 1 with subtle Haze/Flare so fresh effect drops show optical haze immediately
+            MBLToolGPU haze;
+            MBLInitToolDefaults(&haze, 16); // haze
+            haze.p[0] = 38.0f;
+            haze.p[1] = 28.0f;
+            haze.p[3] = -1.2f;
+            temp[1].tools[0] = haze;
+            temp[1].count = 1;
+        }
+        temp[s].revision = 1;
+    }
+
+    os_unfair_lock_lock(&gAMMBLooksStoreLock);
+    if (!gAMMBLooksSlotsLoaded) {
+        memcpy(gAMMBLooksSlots, temp, sizeof(temp));
+        gAMMBLooksSlotsLoaded = YES;
+    }
+    os_unfair_lock_unlock(&gAMMBLooksStoreLock);
+}
+
+static void MBLSaveSlotAsync(int slot) {
+    if (slot < 1 || slot > 32) return;
+    MBLEnsureSlotsLoaded();
+    os_unfair_lock_lock(&gAMMBLooksStoreLock);
+    MBLSlotChain snap = gAMMBLooksSlots[slot];
+    os_unfair_lock_unlock(&gAMMBLooksStoreLock);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *dict = MBLSerializeChainToDict(snap);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
+        if (json) {
+            NSString *p = [MBLSlotsDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"slot_%d.json", slot]];
+            [json writeToFile:p atomically:YES];
+        }
+    });
+}
+
+static MBLSlotChain MBLGetSlotSnapshot(int slot) {
+    if (slot < 1 || slot > 32) slot = 1;
+    MBLEnsureSlotsLoaded();
+    os_unfair_lock_lock(&gAMMBLooksStoreLock);
+    MBLSlotChain snap = gAMMBLooksSlots[slot];
+    os_unfair_lock_unlock(&gAMMBLooksStoreLock);
+    return snap;
+}
+
+static void MBLSetSlotChain(int slot, const MBLSlotChain &chain, BOOL persist) {
+    if (slot < 1 || slot > 32) return;
+    MBLEnsureSlotsLoaded();
+    os_unfair_lock_lock(&gAMMBLooksStoreLock);
+    uint64_t rev = gAMMBLooksSlots[slot].revision + 1;
+    gAMMBLooksSlots[slot] = chain;
+    gAMMBLooksSlots[slot].revision = rev;
+    os_unfair_lock_unlock(&gAMMBLooksStoreLock);
+    if (persist) MBLSaveSlotAsync(slot);
+}
+
+static MBLSlotChain MBLBuildFactoryPreset(NSInteger idx) {
+    MBLSlotChain c;
+    memset(&c, 0, sizeof(c));
+    auto addT = [&](uint32_t tEnum, std::initializer_list<std::pair<int, float>> edits) {
+        if (c.count >= 16) return;
+        MBLToolGPU t;
+        MBLInitToolDefaults(&t, tEnum);
+        for (auto &kv : edits) {
+            if (kv.first >= 0 && kv.first < 16) t.p[kv.first] = kv.second;
+        }
+        c.tools[c.count++] = t;
+    };
+    switch (idx) {
+        case 0: // Warm Haze/Flare
+            addT(16, {{0, 50.0f}, {1, 25.0f}, {2, 55.0f}, {3, -1.0f}, {4, 0.2f}, {8, 1.0f}, {9, 0.72f}, {10, 0.50f}});
+            addT(38, {{0, 0.55f}, {2, 100.0f}});
+            break;
+        case 1: // Anamorphic Blockbuster
+            addT(17, {{0, 260.0f}, {1, 0.72f}, {3, 0.3f}, {6, 0.25f}, {7, 0.65f}, {8, 1.4f}});
+            addT(23, {{0, 55.0f}, {2, 22.0f}, {5, 35.0f}, {6, 85.0f}});
+            addT(12, {{0, 45.0f}, {1, 35.0f}, {6, 1.0f}});
+            break;
+        case 2: // 35mm Kodak 5219 + Halation + 2383
+            addT(31, {{0, 4.0f}, {7, 35.0f}});
+            addT(32, {{0, 48.0f}, {1, 34.0f}, {4, 62.0f}});
+            addT(33, {{0, 0.0f}, {4, 14.0f}, {8, 22.0f}});
+            break;
+        case 3: // Optical Mist & Dreamy Glow
+            addT(9, {{0, 42.0f}, {1, 38.0f}, {3, 35.0f}, {4, 48.0f}, {5, 30.0f}});
+            addT(16, {{0, 28.0f}, {1, 32.0f}, {3, -1.5f}});
+            break;
+        case 4: // Bleach Bypass Grit
+            addT(35, {{0, 78.0f}, {1, 0.35f}});
+            addT(20, {{0, 35.0f}});
+            addT(12, {{0, 45.0f}, {1, 40.0f}});
+            break;
+        case 5: // Starlight & Vignette
+            addT(10, {{0, 45.0f}, {1, 0.62f}, {3, 0.4f}, {4, 45.0f}});
+            addT(12, {{0, 50.0f}, {1, 30.0f}});
+            break;
+        case 6: // Teal & Orange Mojo II
+            addT(23, {{0, 68.0f}, {2, 18.0f}, {5, 25.0f}, {6, 90.0f}});
+            addT(24, {{0, 1.0f}, {2, 65.0f}});
+            break;
+        case 7: // Technicolor 2-Strip
+            addT(36, {{0, 52.0f}, {1, 0.15f}});
+            addT(30, {{0, 1.85f}, {1, 0.45f}});
+            break;
+        case 8: // Tilt-Shift Miniature
+            addT(15, {{0, 5.5f}, {2, -45.0f}, {3, 0.0f}, {4, 45.0f}, {5, 0.0f}});
+            addT(22, {{1, 128.0f}});
+            break;
+        case 9: // Telecine Shadow Net
+            addT(37, {{0, 6.0f}, {1, 55.0f}, {2, 0.25f}});
+            addT(34, {{2, 30.0f}, {3, 35.0f}});
+            break;
+        case 10: // Crisp Clarity & S-Curve
+            addT(20, {{0, 42.0f}});
+            addT(30, {{0, 2.2f}, {1, 0.46f}});
+            addT(11, {{0, 0.45f}, {2, -0.45f}});
+            break;
+        case 11: // Double-X Noir Grain
+            addT(2, {{0, 0.30f}, {1, 0.58f}, {2, 0.12f}});
+            addT(30, {{0, 2.6f}, {1, 0.44f}});
+            addT(34, {{2, 55.0f}, {3, 45.0f}, {6, 1.0f}});
+            break;
+        default:
+            break;
+    }
+    return c;
+}
+
+static NSArray<NSString *> *MBLFactoryPresetNames(void) {
+    return @[
+        @"Warm Haze/Flare",
+        @"Anamorphic Blockbuster",
+        @"35mm Kodak 5219 + Halation + 2383",
+        @"Optical Mist & Dreamy Glow",
+        @"Bleach Bypass Grit",
+        @"Starlight & Vignette",
+        @"Teal & Orange Mojo II",
+        @"Technicolor 2-Strip",
+        @"Tilt-Shift Miniature",
+        @"Telecine Shadow Net",
+        @"Crisp Clarity & S-Curve",
+        @"Double-X Noir Grain"
+    ];
+}
+
+// --- Metal Engine Pipelines & Scratch Pool ---
+
+@interface AMMBLooksDevicePipelines : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLLibrary> library;
+@property (nonatomic, strong) id<MTLFunction> fullVert;
+@property (nonatomic, strong) id<MTLFunction> pointFrag;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsPointRun;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsDownsample2x;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsBlur1D;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsHazePre;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsHazeComp;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsSpatialPre;
+@property (nonatomic, strong) id<MTLComputePipelineState> cpsSpatialComp;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *renderPSOs;
+@end
+
+@implementation AMMBLooksDevicePipelines
+@end
+
+@interface AMMBLooksScratchSet : NSObject {
+@public
+    id<MTLDevice> device;
+    uint32_t width;
+    uint32_t height;
+    id<MTLTexture> pingA;
+    id<MTLTexture> pingB;
+    id<MTLTexture> spatialSrc;
+    id<MTLTexture> blurOut1;
+    id<MTLTexture> blurOut2;
+    id<MTLTexture> mip[4];
+    id<MTLTexture> tmp[4];
+    uint64_t stamp;
+}
+@end
+
+@implementation AMMBLooksScratchSet
+@end
+
+static NSMutableArray<AMMBLooksDevicePipelines *> *gAMMBLooksPipelineBanks = nil;
+static NSMutableArray<AMMBLooksScratchSet *> *gAMMBLooksScratchPool = nil;
+static uint64_t gAMMBLooksStampCounter = 0;
+
+static void AMMBLooksPurgeCaches(void) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    [gAMMBLooksScratchPool removeAllObjects];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
+static NSString *const kAMMBLooksMSLSource =
+    @"#include <metal_stdlib>\n"
+    @"using namespace metal;\n"
+    @"\n"
+    @"struct MBLToolGPU {\n"
+    @"    uint toolEnum;\n"
+    @"    uint bypassed;\n"
+    @"    uint pad0;\n"
+    @"    uint pad1;\n"
+    @"    float p[16];\n"
+    @"};\n"
+    @"\n"
+    @"struct MBLRunParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    uint startIdx;\n"
+    @"    uint endIdx;\n"
+    @"    uint linearGamma;\n"
+    @"    uint isFinalPass;\n"
+    @"    float masterStrength;\n"
+    @"    float timeSec;\n"
+    @"    MBLToolGPU tools[16];\n"
+    @"};\n"
+    @"\n"
+    @"struct MBLSpatialParams {\n"
+    @"    uint width;\n"
+    @"    uint height;\n"
+    @"    uint toolEnum;\n"
+    @"    uint auxMode;\n"
+    @"    float downsampleScale;\n"
+    @"    float timeSec;\n"
+    @"    float invW;\n"
+    @"    float invH;\n"
+    @"    float p[16];\n"
+    @"};\n"
+    @"\n"
+    @"struct MBLVertOut {\n"
+    @"    float4 pos [[position]];\n"
+    @"};\n"
+    @"\n"
+    @"vertex MBLVertOut mbl_full_vert(uint vid [[vertex_id]]) {\n"
+    @"    float2 pos[3] = {\n"
+    @"        float2(-1.0f,  1.0f),\n"
+    @"        float2( 3.0f,  1.0f),\n"
+    @"        float2(-1.0f, -3.0f)\n"
+    @"    };\n"
+    @"    MBLVertOut out;\n"
+    @"    out.pos = float4(pos[vid], 0.0f, 1.0f);\n"
+    @"    return out;\n"
+    @"}\n"
+    @"\n"
+    @"inline float mbl_luma(float3 c) {\n"
+    @"    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_srgb_to_lin(float3 c) {\n"
+    @"    float3 s = max(c, float3(0.0f));\n"
+    @"    return pow(s, float3(2.2f));\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_lin_to_srgb(float3 c) {\n"
+    @"    float3 s = max(c, float3(0.0f));\n"
+    @"    return pow(s, float3(1.0f / 2.2f));\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_sample_straight(texture2d<float, access::sample> tex, sampler samp, float2 uv, uint lin) {\n"
+    @"    float4 s = tex.sample(samp, uv);\n"
+    @"    float3 c = (s.a > 1e-5f) ? (s.rgb / s.a) : float3(0.0f);\n"
+    @"    return (lin != 0u) ? mbl_srgb_to_lin(c) : c;\n"
+    @"}\n"
+    @"\n"
+    @"inline float mbl_hash12(float2 p) {\n"
+    @"    float3 p3 = fract(float3(p.xyx) * 0.1031f);\n"
+    @"    p3 += dot(p3, p3.yzx + 33.33f);\n"
+    @"    return fract((p3.x + p3.y) * p3.z);\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_rgb_to_hsl(float3 c) {\n"
+    @"    float maxC = max(c.r, max(c.g, c.b));\n"
+    @"    float minC = min(c.r, min(c.g, c.b));\n"
+    @"    float d = maxC - minC;\n"
+    @"    float l = 0.5f * (maxC + minC);\n"
+    @"    float s = (d > 1e-5f) ? (d / (1.0f - abs(2.0f * l - 1.0f) + 1e-5f)) : 0.0f;\n"
+    @"    float h = 0.0f;\n"
+    @"    if (d > 1e-5f) {\n"
+    @"        if (maxC == c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6.0f : 0.0f);\n"
+    @"        else if (maxC == c.g) h = (c.b - c.r) / d + 2.0f;\n"
+    @"        else h = (c.r - c.g) / d + 4.0f;\n"
+    @"        h /= 6.0f;\n"
+    @"    }\n"
+    @"    return float3(h, clamp(s, 0.0f, 1.0f), clamp(l, 0.0f, 1.0f));\n"
+    @"}\n"
+    @"\n"
+    @"inline float mbl_hue_to_rgb(float p, float q, float t) {\n"
+    @"    if (t < 0.0f) t += 1.0f;\n"
+    @"    if (t > 1.0f) t -= 1.0f;\n"
+    @"    if (t < 1.0f / 6.0f) return p + (q - p) * 6.0f * t;\n"
+    @"    if (t < 0.5f) return q;\n"
+    @"    if (t < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;\n"
+    @"    return p;\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_hsl_to_rgb(float3 hsl) {\n"
+    @"    float h = hsl.x;\n"
+    @"    float s = hsl.y;\n"
+    @"    float l = hsl.z;\n"
+    @"    if (s <= 1e-5f) return float3(l);\n"
+    @"    float q = (l < 0.5f) ? (l * (1.0f + s)) : (l + s - l * s);\n"
+    @"    float p = 2.0f * l - q;\n"
+    @"    return float3(\n"
+    @"        mbl_hue_to_rgb(p, q, h + 1.0f / 3.0f),\n"
+    @"        mbl_hue_to_rgb(p, q, h),\n"
+    @"        mbl_hue_to_rgb(p, q, h - 1.0f / 3.0f)\n"
+    @"    );\n"
+    @"}\n"
+    @"\n"
+    @"inline float mbl_line_grad_mask(float2 uv, float x1, float y1, float x2, float y2, float falloff) {\n"
+    @"    float2 p1 = float2(x1, -y1) * 0.005f + 0.5f;\n"
+    @"    float2 p2 = float2(x2, -y2) * 0.005f + 0.5f;\n"
+    @"    float2 dir = p2 - p1;\n"
+    @"    float len2 = dot(dir, dir);\n"
+    @"    if (len2 < 1e-5f) return 0.5f;\n"
+    @"    float t = dot(uv - p1, dir) / len2;\n"
+    @"    float edge = mix(0.02f, 0.65f, clamp(falloff, 0.0f, 1.0f));\n"
+    @"    return 1.0f - smoothstep(0.5f - edge, 0.5f + edge, t);\n"
+    @"}\n"
+    @"\n"
+    @"inline float mbl_spot_mask(float2 uv, float cx, float cy, float radius, float spread, float falloff, float aspect, float w, float h) {\n"
+    @"    float2 center = float2(cx, -cy) * 0.005f + 0.5f;\n"
+    @"    float2 d = uv - center;\n"
+    @"    float imgAspect = (h > 0.0f) ? (w / h) : 1.0f;\n"
+    @"    d.x *= imgAspect / max(aspect, 0.1f);\n"
+    @"    float r = length(d) / max(radius * 0.5f, 0.02f);\n"
+    @"    float inner = clamp(spread, 0.01f, 0.99f);\n"
+    @"    float outer = inner + max(falloff * 0.85f, 0.04f);\n"
+    @"    return 1.0f - smoothstep(inner, outer, r);\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_apply_contrast_pivot(float3 c, float contrast, float pivot) {\n"
+    @"    float p = clamp(pivot, 0.01f, 0.99f);\n"
+    @"    float k = (contrast >= 0.0f) ? (1.0f + contrast * 2.5f) : (1.0f / (1.0f - contrast * 1.5f));\n"
+    @"    float3 sc = max(c, float3(0.0f));\n"
+    @"    float3 ratio = sc / p;\n"
+    @"    return p * pow(max(ratio, float3(1e-5f)), float3(k));\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_apply_temp_tint(float3 c, float tempVal, float tintVal) {\n"
+    @"    float t = tempVal * 0.006f;\n"
+    @"    float tn = tintVal * 0.006f;\n"
+    @"    float3 gain = float3(1.0f + t + tn * 0.35f, 1.0f - tn * 0.65f, 1.0f - t + tn * 0.35f);\n"
+    @"    return max(c * gain, float3(0.0f));\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_apply_lut_style(float3 c, int idx) {\n"
+    @"    float3 sc = clamp(c, float3(0.0f), float3(1.5f));\n"
+    @"    float l = mbl_luma(sc);\n"
+    @"    if (idx == 0) {\n"
+    @"        // Kodak 2383 Print\n"
+    @"        float3 s = smoothstep(float3(0.02f), float3(0.98f), sc);\n"
+    @"        return mix(sc, float3(s.r * 1.04f + 0.01f, s.g * 0.99f, s.b * 0.92f + 0.02f), 0.78f);\n"
+    @"    } else if (idx == 1) {\n"
+    @"        // Teal & Orange\n"
+    @"        float3 sh = float3(0.08f, 0.24f, 0.30f);\n"
+    @"        float3 hi = float3(1.06f, 0.88f, 0.68f);\n"
+    @"        return mix(sc * (0.78f + sh * 0.45f), sc * hi, smoothstep(0.15f, 0.82f, l));\n"
+    @"    } else if (idx == 2) {\n"
+    @"        // Fuji Eterna Film\n"
+    @"        float3 lift = sc * 0.92f + float3(0.025f, 0.032f, 0.036f);\n"
+    @"        return mix(lift, float3(lift.r * 0.96f, lift.g * 1.02f, lift.b * 0.98f), 0.65f);\n"
+    @"    } else if (idx == 3) {\n"
+    @"        // Blockbuster Cold Steel\n"
+    @"        return float3(sc.r * 0.86f, sc.g * 0.97f, sc.b * 1.12f) + float3(0.01f, 0.015f, 0.025f);\n"
+    @"    } else if (idx == 4) {\n"
+    @"        // Warm Golden Hour\n"
+    @"        return float3(sc.r * 1.12f + 0.02f, sc.g * 1.01f + 0.01f, sc.b * 0.82f);\n"
+    @"    } else if (idx == 5) {\n"
+    @"        // Bleach Silver\n"
+    @"        float3 bw = float3(l);\n"
+    @"        return smoothstep(float3(0.05f), float3(0.95f), mix(sc, bw, 0.62f));\n"
+    @"    } else if (idx == 6) {\n"
+    @"        // Vintage 70s Fade\n"
+    @"        float3 f = sc * 0.85f + float3(0.07f, 0.05f, 0.03f);\n"
+    @"        return float3(f.r * 1.05f, f.g * 0.98f, f.b * 0.88f);\n"
+    @"    } else if (idx == 7) {\n"
+    @"        // Noir Monochrome\n"
+    @"        float g = smoothstep(0.03f, 0.96f, dot(sc, float3(0.28f, 0.62f, 0.10f)));\n"
+    @"        return float3(g);\n"
+    @"    } else if (idx == 8) {\n"
+    @"        // Cyberpunk Magenta/Cyan\n"
+    @"        float3 sh = float3(0.04f, 0.25f, 0.36f);\n"
+    @"        float3 hi = float3(1.12f, 0.82f, 1.14f);\n"
+    @"        return mix(sc * 0.85f + sh * 0.25f, sc * hi, smoothstep(0.2f, 0.85f, l));\n"
+    @"    } else if (idx == 9) {\n"
+    @"        // Pastel Matte\n"
+    @"        return clamp(sc * 0.86f + float3(0.07f, 0.068f, 0.075f), 0.0f, 1.0f);\n"
+    @"    } else if (idx == 10) {\n"
+    @"        // Fuji Velvia Vivid\n"
+    @"        float3 hsl = mbl_rgb_to_hsl(clamp(sc, 0.0f, 1.0f));\n"
+    @"        hsl.y = clamp(hsl.y * 1.32f, 0.0f, 1.0f);\n"
+    @"        return mbl_hsl_to_rgb(hsl);\n"
+    @"    } else if (idx == 11) {\n"
+    @"        // Warm Amber Shadows\n"
+    @"        return sc + (1.0f - l) * float3(0.08f, 0.04f, -0.02f);\n"
+    @"    } else if (idx == 12) {\n"
+    @"        // Moonlight Night\n"
+    @"        return float3(l * 0.52f, l * 0.72f, l * 1.05f);\n"
+    @"    } else if (idx == 13) {\n"
+    @"        // Kodachrome 64\n"
+    @"        return float3(pow(max(sc.r, 0.0f), 0.92f) * 1.06f, pow(max(sc.g, 0.0f), 0.98f), pow(max(sc.b, 0.0f), 1.08f));\n"
+    @"    } else if (idx == 14) {\n"
+    @"        // Sepia Archive\n"
+    @"        return float3(l * 1.08f, l * 0.89f, l * 0.68f);\n"
+    @"    }\n"
+    @"    // 15: Crisp Rec.709 Punch\n"
+    @"    return smoothstep(float3(0.015f), float3(0.985f), sc);\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 mbl_eval_point_tool(\n"
+    @"    uint toolEnum,\n"
+    @"    constant float *p,\n"
+    @"    float3 c,\n"
+    @"    float2 uv,\n"
+    @"    texture2d<float, access::sample> tex,\n"
+    @"    sampler samp,\n"
+    @"    float invW,\n"
+    @"    float invH,\n"
+    @"    uint width,\n"
+    @"    uint height,\n"
+    @"    uint linearSpace\n"
+    @") {\n"
+    @"    (void)invW;\n"
+    @"    (void)invH;\n"
+    @"    float fw = float(width);\n"
+    @"    float fh = float(height);\n"
+    @"\n"
+    @"    switch (toolEnum) {\n"
+    @"        case 0: { // expo: Exposure (p[0]=Stops)\n"
+    @"            return c * exp2(p[0]);\n"
+    @"        }\n"
+    @"        case 1: { // cont: Contrast (p[0]=Contrast, p[1]=Pivot, p[2]=ExpComp)\n"
+    @"            float3 outC = mbl_apply_contrast_pivot(c, p[0], p[1]);\n"
+    @"            return outC * exp2(p[2]);\n"
+    @"        }\n"
+    @"        case 2: { // mono: Black & White (p[0..2]=R,G,B Component)\n"
+    @"            float wsum = p[0] + p[1] + p[2];\n"
+    @"            float inv = (abs(wsum) > 1e-4f) ? (1.0f / wsum) : 1.0f;\n"
+    @"            float g = clamp(dot(c, float3(p[0], p[1], p[2])) * inv, 0.0f, 4.0f);\n"
+    @"            return float3(g);\n"
+    @"        }\n"
+    @"        case 3: { // grad: Gradient (p[0..3]=X1,Y1,X2,Y2, p[4]=Falloff, p[5]=Amount, p[6]=ExpComp, p[7..9]=RGB)\n"
+    @"            float m = mbl_line_grad_mask(uv, p[0], p[1], p[2], p[3], p[4]) * clamp(p[5] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 tinted = c * float3(p[7], p[8], p[9]) * exp2(p[6]);\n"
+    @"            return mix(c, tinted, m);\n"
+    @"        }\n"
+    @"        case 4: { // grex: Grad Exposure (p[0]=Stops, p[1..4]=X1,Y1,X2,Y2, p[5]=Falloff, p[6]=Strength, p[7..9]=RGB)\n"
+    @"            float m = mbl_line_grad_mask(uv, p[1], p[2], p[3], p[4], p[5]) * clamp(p[6] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 tinted = c * exp2(p[0]) * float3(p[7], p[8], p[9]);\n"
+    @"            return mix(c, tinted, m);\n"
+    @"        }\n"
+    @"        case 5: { // spex: Spot Exposure (p[0]=Stops, p[1]=CX, p[2]=CY, p[3]=Radius, p[4]=Spread, p[5]=Falloff, p[6]=Strength, p[7..9]=RGB, p[10]=Aspect, p[11]=Invert)\n"
+    @"            float m = mbl_spot_mask(uv, p[1], p[2], p[3], p[4], p[5], p[10], fw, fh);\n"
+    @"            if (p[11] > 0.5f) m = 1.0f - m;\n"
+    @"            m *= clamp(p[6] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 tinted = c * exp2(p[0]) * float3(p[7], p[8], p[9]);\n"
+    @"            return mix(c, tinted, m);\n"
+    @"        }\n"
+    @"        case 6: { // shfl: Fill Light (p[0]=Fill, p[1..3]=RGB)\n"
+    @"            float amt = clamp(p[0] * 0.01f, 0.0f, 1.5f);\n"
+    @"            float l = mbl_luma(c);\n"
+    @"            float shadowW = pow(clamp(1.0f - l, 0.0f, 1.0f), 1.6f);\n"
+    @"            return c + shadowW * amt * 0.55f * float3(p[1], p[2], p[3]) * (c + 0.15f);\n"
+    @"        }\n"
+    @"        case 7: { // ssfl: Spot Fill (p[0]=Fill, p[1]=CX, p[2]=CY, p[3]=Radius, p[4]=Spread, p[5]=Falloff, p[6]=Strength, p[7..9]=RGB, p[10]=Aspect)\n"
+    @"            float m = mbl_spot_mask(uv, p[1], p[2], p[3], p[4], p[5], p[10], fw, fh) * clamp(p[6] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float amt = clamp(p[0] * 0.01f, 0.0f, 1.5f);\n"
+    @"            float l = mbl_luma(c);\n"
+    @"            float shadowW = pow(clamp(1.0f - l, 0.0f, 1.0f), 1.6f);\n"
+    @"            float3 filled = c + shadowW * amt * 0.55f * float3(p[7], p[8], p[9]) * (c + 0.15f);\n"
+    @"            return mix(c, filled, m);\n"
+    @"        }\n"
+    @"        case 8: { // shad: Shadows/Highlights (p[0]=Shadows, p[1]=Highlights)\n"
+    @"            float l = mbl_luma(c);\n"
+    @"            float shMask = pow(clamp(1.0f - l, 0.0f, 1.0f), 1.8f);\n"
+    @"            float hiMask = pow(clamp(l, 0.0f, 1.0f), 1.8f);\n"
+    @"            float gain = exp2(p[0] * shMask * 1.25f + p[1] * hiMask * 1.15f);\n"
+    @"            return max(c * gain, float3(0.0f));\n"
+    @"        }\n"
+    @"        case 11: { // chab: Chromatic Aberration (p[0]=R/C, p[1]=G/M, p[2]=B/Y)\n"
+    @"            float2 off = (uv - 0.5f);\n"
+    @"            float r = mbl_sample_straight(tex, samp, clamp(0.5f + off * (1.0f + p[0] * 0.012f), 0.0f, 1.0f), linearSpace).r;\n"
+    @"            float g = mbl_sample_straight(tex, samp, clamp(0.5f + off * (1.0f + p[1] * 0.012f), 0.0f, 1.0f), linearSpace).g;\n"
+    @"            float b = mbl_sample_straight(tex, samp, clamp(0.5f + off * (1.0f + p[2] * 0.012f), 0.0f, 1.0f), linearSpace).b;\n"
+    @"            return float3(r, g, b);\n"
+    @"        }\n"
+    @"        case 12: { // lenv: Lens Vignette (p[0]=Vignette, p[1]=Amount, p[2]=Highlights, p[3]=CX, p[4]=CY, p[5]=Aspect, p[6]=Anamorphic)\n"
+    @"            float2 center = float2(p[3], -p[4]) * 0.005f + 0.5f;\n"
+    @"            float2 d = (uv - center) * 2.0f;\n"
+    @"            float imgAspect = (fh > 0.0f) ? (fw / fh) : 1.0f;\n"
+    @"            d.x *= mix(imgAspect / max(p[5], 0.1f), 1.0f, clamp(p[6], 0.0f, 1.0f));\n"
+    @"            float dist = length(d);\n"
+    @"            float rad = mix(1.45f, 0.45f, clamp(p[0] * 0.01f, 0.0f, 1.0f));\n"
+    @"            float vig = smoothstep(rad * 0.35f, rad * 1.15f, dist);\n"
+    @"            float amt = clamp(p[1] * 0.01f, -1.0f, 1.0f);\n"
+    @"            float l = mbl_luma(c);\n"
+    @"            float hiKeep = mix(1.0f, clamp(1.0f - l * 0.85f, 0.05f, 1.0f), clamp(p[2] * 0.01f, 0.0f, 1.0f));\n"
+    @"            float factor = (amt >= 0.0f) ? (1.0f - vig * amt * hiKeep) : (1.0f + vig * (-amt) * 0.8f);\n"
+    @"            return max(c * factor, float3(0.0f));\n"
+    @"        }\n"
+    @"        case 13: { // lnsd: Lens Distortion (p[0]=Distortion, p[1]=Flatten)\n"
+    @"            float2 q = (uv - 0.5f) * 2.0f;\n"
+    @"            float r2 = dot(q, q);\n"
+    @"            float k = p[0] * 0.0085f;\n"
+    @"            float flat = 1.0f + (p[1] - 50.0f) * 0.005f;\n"
+    @"            float scale = (1.0f + k * r2) * flat;\n"
+    @"            float2 suv = clamp(q * scale * 0.5f + 0.5f, 0.0f, 1.0f);\n"
+    @"            return mbl_sample_straight(tex, samp, suv, linearSpace);\n"
+    @"        }\n"
+    @"        case 19: { // csta: Colorista (p[0]=Str, p[1]=Exp, p[2]=Temp, p[3]=Tint, p[4]=Cont, p[5]=HiRoll, p[6]=Sat, p[7]=Hue, p[8..10]=ShRGB, p[11..13]=MidRGB, p[14]=HiScale, p[15]=ShCurve)\n"
+    @"            float str = clamp(p[0] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 x = c * exp2(p[1]);\n"
+    @"            x = mbl_apply_temp_tint(x, p[2], p[3]);\n"
+    @"            x = mbl_apply_contrast_pivot(x, p[4] * 0.01f, 0.18f);\n"
+    @"            float l = mbl_luma(x);\n"
+    @"            float shW = pow(clamp(1.0f - l, 0.0f, 1.0f), 1.6f);\n"
+    @"            float hiW = pow(clamp(l, 0.0f, 1.0f), 1.6f);\n"
+    @"            float midW = max(0.0f, 1.0f - shW - hiW);\n"
+    @"            float3 wheel = shW * float3(p[8], p[9], p[10]) + midW * float3(p[11], p[12], p[13]) + hiW * float3(p[14]);\n"
+    @"            x = max(x * wheel + float3(p[15] * 0.002f * shW), float3(0.0f));\n"
+    @"            if (p[5] > 0.5f) {\n"
+    @"                float roll = clamp(p[5] * 0.01f, 0.0f, 1.0f);\n"
+    @"                x = mix(x, x / (1.0f + max(x - 0.65f, 0.0f) * 1.4f), roll);\n"
+    @"            }\n"
+    @"            float3 hsl = mbl_rgb_to_hsl(clamp(x, 0.0f, 1.0f));\n"
+    @"            hsl.x = fract(hsl.x + p[7] / 360.0f);\n"
+    @"            hsl.y = clamp(hsl.y * (p[6] * 0.01f), 0.0f, 1.0f);\n"
+    @"            float3 graded = max(x, float3(0.0f)) - clamp(x, 0.0f, 1.0f) + mbl_hsl_to_rgb(hsl);\n"
+    @"            return mix(c, graded, str);\n"
+    @"        }\n"
+    @"        case 21: { // 4way: 4-Way Color (p[0]=Exp, p[1]=Cont, p[2]=Str, p[3..5]=ShRGB, p[6]=ShSat, p[7..9]=MidRGB, p[10]=MidSat, p[11..13]=HiRGB, p[14]=HiSat, p[15]=Midpoint)\n"
+    @"            float str = clamp(p[2] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 x = mbl_apply_contrast_pivot(c * exp2(p[0]), p[1] * 0.01f, 0.18f);\n"
+    @"            float l = mbl_luma(x);\n"
+    @"            float mp = clamp(p[15], 0.15f, 0.85f);\n"
+    @"            float shW = clamp(1.0f - smoothstep(0.0f, mp + 0.15f, l), 0.0f, 1.0f);\n"
+    @"            float hiW = clamp(smoothstep(mp - 0.15f, 1.0f, l), 0.0f, 1.0f);\n"
+    @"            float midW = max(0.0f, 1.0f - shW - hiW);\n"
+    @"            float3 shOff = (float3(p[3], p[4], p[5]) - 0.5f) * 0.45f;\n"
+    @"            float3 midOff = (float3(p[7], p[8], p[9]) - 0.5f) * 0.75f;\n"
+    @"            float3 hiOff = (float3(p[11], p[12], p[13]) - 0.5f) * 0.9f;\n"
+    @"            x = max(x + shW * shOff + midW * midOff * (x + 0.2f) + hiW * hiOff * max(x, 0.1f), float3(0.0f));\n"
+    @"            float satScale = shW * (p[6] * 0.01f) + midW * (p[10] * 0.01f) + hiW * (p[14] * 0.01f);\n"
+    @"            float nl = mbl_luma(x);\n"
+    @"            x = mix(float3(nl), x, satScale);\n"
+    @"            return mix(c, max(x, float3(0.0f)), str);\n"
+    @"        }\n"
+    @"        case 22: { // husa: Hue/Saturation (p[0]=Hue, p[1]=Sat, p[2..4]=RGB Bal)\n"
+    @"            float3 hsl = mbl_rgb_to_hsl(clamp(c, 0.0f, 1.0f));\n"
+    @"            hsl.x = fract(hsl.x + p[0] / 360.0f);\n"
+    @"            hsl.y = clamp(hsl.y * (p[1] * 0.01f), 0.0f, 1.0f);\n"
+    @"            float3 outC = mbl_hsl_to_rgb(hsl) * (float3(p[2], p[3], p[4]) / float3(0.213f, 0.715f, 0.072f)) * 0.333f + mbl_hsl_to_rgb(hsl) * 0.667f;\n"
+    @"            return max(c, 0.0f) - clamp(c, 0.0f, 1.0f) + outC;\n"
+    @"        }\n"
+    @"        case 23: { // mjo2: Mojo II (p[0]=Mojo, p[1]=Tint, p[2]=Punch, p[3]=Bleach, p[4]=Fade, p[5]=BlueSq, p[6]=SkinSq, p[7]=Exp, p[8]=CoolWarm, p[9]=GreenMag, p[10]=SkinYP, p[11]=Strength)\n"
+    @"            float str = clamp(p[11] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 x = c * exp2(p[7]);\n"
+    @"            x = mbl_apply_temp_tint(x, p[8], p[9]);\n"
+    @"            float mojo = p[0] * 0.01f;\n"
+    @"            float l = mbl_luma(x);\n"
+    @"            // Warm skin preservation + cool shadows/backgrounds\n"
+    @"            float skinScore = clamp((x.r - x.b) * 3.0f, 0.0f, 1.0f) * clamp(1.0f - abs(x.g - x.r * 0.65f) * 2.0f, 0.0f, 1.0f);\n"
+    @"            float3 coolShift = float3(-0.08f, 0.02f, 0.11f) * mojo * (1.0f - skinScore);\n"
+    @"            float3 warmSkin = float3(0.10f, 0.04f - p[10] * 0.0005f, -0.06f + p[10] * 0.0004f) * mojo * skinScore;\n"
+    @"            x = max(x + coolShift + warmSkin, float3(0.0f));\n"
+    @"            // Punch (S-curve contrast)\n"
+    @"            x = mbl_apply_contrast_pivot(x, p[2] * 0.008f, 0.25f);\n"
+    @"            // Bleach\n"
+    @"            float bl = clamp(p[3] * 0.01f, -0.5f, 1.0f);\n"
+    @"            x = mix(x, float3(mbl_luma(x)), clamp(bl * 0.65f, 0.0f, 0.85f));\n"
+    @"            // Fade\n"
+    @"            x = max(x, float3(0.0f)) + clamp(p[4] * 0.0018f, 0.0f, 0.25f);\n"
+    @"            // Blue / Skin Squeeze\n"
+    @"            float bSq = clamp(p[5] * 0.01f, 0.0f, 1.0f);\n"
+    @"            x.b = mix(x.b, clamp(x.b, 0.0f, l * 1.15f + 0.05f), bSq * 0.5f);\n"
+    @"            // Tint\n"
+    @"            float3 hsl = mbl_rgb_to_hsl(clamp(x, 0.0f, 1.0f));\n"
+    @"            hsl.x = fract(hsl.x + p[1] * 0.001f);\n"
+    @"            x = mix(x, mbl_hsl_to_rgb(hsl), clamp(abs(p[1]) * 0.005f, 0.0f, 0.5f));\n"
+    @"            return mix(c, max(x, float3(0.0f)), str);\n"
+    @"        }\n"
+    @"        case 24: { // lutc: LUT (p[0]=LUT idx, p[1]=LUT Gamma, p[2]=Strength)\n"
+    @"            float str = clamp(p[2] * 0.01f, 0.0f, 1.0f);\n"
+    @"            int gMode = int(p[1] + 0.5f);\n"
+    @"            float3 work = c;\n"
+    @"            if (gMode == 2) work = mbl_lin_to_srgb(c);\n"
+    @"            else if (gMode == 3 || gMode == 6 || gMode == 8) work = log2(max(c, float3(1e-4f)) * 16.0f + 1.0f) * 0.22f;\n"
+    @"            float3 lutC = mbl_apply_lut_style(work, int(p[0] + 0.5f));\n"
+    @"            if (gMode == 2) lutC = mbl_srgb_to_lin(lutC);\n"
+    @"            return mix(c, max(lutC, float3(0.0f)), str);\n"
+    @"        }\n"
+    @"        case 25: { // huey: Huenity (p[0]=Str, p[1]=UnifyHue, p[2]=UnifySat, p[3]=HueCtr, p[4]=HueRng, p[5]=HueSoft, p[6]=SatCtr, p[7]=SatRng, p[8]=SatSoft, p[9]=LumCtr, p[10]=LumRng, p[11]=LumSoft, p[12]=Model, p[13]=SelectBy)\n"
+    @"            float3 hsl = mbl_rgb_to_hsl(clamp(c, 0.0f, 1.0f));\n"
+    @"            float dh = abs(hsl.x - p[3]);\n"
+    @"            dh = min(dh, 1.0f - dh);\n"
+    @"            float mh = 1.0f - smoothstep(p[4] * 0.5f, p[4] * 0.5f + max(p[5] * 0.25f, 0.02f), dh);\n"
+    @"            float ms = 1.0f - smoothstep(p[7] * 0.5f, p[7] * 0.5f + max(p[8] * 0.25f, 0.02f), abs(hsl.y - p[6]));\n"
+    @"            float ml = (p[13] > 0.5f) ? (1.0f - smoothstep(p[10] * 0.5f, p[10] * 0.5f + max(p[11] * 0.25f, 0.02f), abs(hsl.z - p[9]))) : 1.0f;\n"
+    @"            float mask = mh * ms * ml * clamp(p[0] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 targetHsl = float3(\n"
+    @"                mix(hsl.x, p[3], clamp(p[1] * 0.01f, 0.0f, 1.0f)),\n"
+    @"                mix(hsl.y, p[6], clamp(p[2] * 0.01f, 0.0f, 1.0f)),\n"
+    @"                hsl.z\n"
+    @"            );\n"
+    @"            float3 unified = mbl_hsl_to_rgb(targetHsl);\n"
+    @"            return mix(c, unified, mask);\n"
+    @"        }\n"
+    @"        case 26: { // cmap: Color Remap (p[0]=Model, p[1]=Str, p[2..4]=SrcRGB, p[5..7]=DstRGB, p[8]=PresLum, p[9]=Smooth)\n"
+    @"            float3 src = float3(p[2], p[3], p[4]);\n"
+    @"            float3 dst = float3(p[5], p[6], p[7]);\n"
+    @"            float d = distance(clamp(c, 0.0f, 1.0f), src);\n"
+    @"            float radius = mix(0.15f, 0.85f, clamp(p[9] * 0.01f, 0.0f, 1.0f));\n"
+    @"            float w = exp(-(d * d) / max(radius * radius * 0.35f, 0.01f)) * clamp(p[1] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 mapped = c + (dst - src);\n"
+    @"            float l0 = mbl_luma(c);\n"
+    @"            float l1 = max(mbl_luma(mapped), 1e-4f);\n"
+    @"            mapped = mix(mapped, mapped * (l0 / l1), clamp(p[8] * 0.01f, 0.0f, 1.0f));\n"
+    @"            return mix(c, max(mapped, float3(0.0f)), w);\n"
+    @"        }\n"
+    @"        case 27: { // cmix: Channel Mixer (p[0]=Norm, p[1]=Str, p[2]=Mono, p[3..5]=MonoRGB, p[6..8]=RedRGB, p[9..11]=GreenRGB, p[12..14]=BlueRGB)\n"
+    @"            float str = clamp(p[1] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float norm = clamp(p[0] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 res;\n"
+    @"            if (p[2] > 0.5f) {\n"
+    @"                float3 w = float3(p[3], p[4], p[5]);\n"
+    @"                float s = w.x + w.y + w.z;\n"
+    @"                if (norm > 0.0f && abs(s) > 1e-4f) w = mix(w, w / s, norm);\n"
+    @"                res = float3(dot(c, w));\n"
+    @"            } else {\n"
+    @"                float3 rw = float3(p[6], p[7], p[8]);\n"
+    @"                float3 gw = float3(p[9], p[10], p[11]);\n"
+    @"                float3 bw = float3(p[12], p[13], p[14]);\n"
+    @"                if (norm > 0.0f) {\n"
+    @"                    if (abs(rw.x + rw.y + rw.z) > 1e-4f) rw = mix(rw, rw / (rw.x + rw.y + rw.z), norm);\n"
+    @"                    if (abs(gw.x + gw.y + gw.z) > 1e-4f) gw = mix(gw, gw / (gw.x + gw.y + gw.z), norm);\n"
+    @"                    if (abs(bw.x + bw.y + bw.z) > 1e-4f) bw = mix(bw, bw / (bw.x + bw.y + bw.z), norm);\n"
+    @"                }\n"
+    @"                res = float3(dot(c, rw), dot(c, gw), dot(c, bw));\n"
+    @"            }\n"
+    @"            return mix(c, max(res, float3(0.0f)), str);\n"
+    @"        }\n"
+    @"        case 28: { // fltr: Color Blend (p[0..2]=RGB, p[3]=ExpComp)\n"
+    @"            return max(c * float3(p[0], p[1], p[2]) * exp2(p[3]), float3(0.0f));\n"
+    @"        }\n"
+    @"        case 29: { // duto: Duotone (p[0..2]=HiRGB, p[3]=HiTint, p[4..6]=ShRGB, p[7]=ShTint, p[8]=Balance)\n"
+    @"            float l = mbl_luma(c);\n"
+    @"            float bal = clamp(p[8] * 0.01f, 0.05f, 0.95f);\n"
+    @"            float hiW = smoothstep(bal - 0.35f, bal + 0.35f, l);\n"
+    @"            float shW = 1.0f - hiW;\n"
+    @"            float3 hiCol = float3(p[0], p[1], p[2]) * max(l, 0.1f);\n"
+    @"            float3 shCol = float3(p[4], p[5], p[6]) * max(l, 0.05f);\n"
+    @"            float3 outC = mix(c, hiCol, hiW * clamp(p[3] * 0.01f, 0.0f, 1.0f));\n"
+    @"            outC = mix(outC, shCol, shW * clamp(p[7] * 0.01f, 0.0f, 1.0f));\n"
+    @"            return max(outC, float3(0.0f));\n"
+    @"        }\n"
+    @"        case 30: { // logc: S Curve (p[0]=Contrast, p[1]=Midpoint, p[2]=Brightness, p[3]=BlackPt, p[4]=WhitePt, p[5]=Log)\n"
+    @"            float3 x = c;\n"
+    @"            if (p[5] > 0.5f) x = log2(max(x, float3(1e-4f)) * 16.0f + 1.0f) * 0.23f;\n"
+    @"            float bp = clamp(p[3], 0.0f, 0.49f);\n"
+    @"            float wp = max(p[4], bp + 0.05f);\n"
+    @"            float3 t = clamp((x - bp) / (wp - bp), 0.0f, 1.0f);\n"
+    @"            float k = max(p[0], 0.01f);\n"
+    @"            float mp = clamp(p[1], 0.05f, 0.95f);\n"
+    @"            float3 curved = (t < mp)\n"
+    @"                ? (mp * pow(max(t / mp, 0.0f), float3(1.0f + k * 0.45f)))\n"
+    @"                : (1.0f - (1.0f - mp) * pow(max((1.0f - t) / (1.0f - mp), 0.0f), float3(1.0f + k * 0.45f)));\n"
+    @"            curved = curved + (p[2] - 0.5f) * 0.5f;\n"
+    @"            if (p[5] > 0.5f) curved = (exp2(max(curved, 0.0f) / 0.23f) - 1.0f) / 16.0f;\n"
+    @"            return max(curved, float3(0.0f));\n"
+    @"        }\n"
+    @"        case 31: { // filn: Film Negative (p[0]=Stock, p[1]=Temp, p[2]=Tint, p[3]=Exp, p[4]=Cont, p[5]=Sat, p[6]=VintMod, p[7]=Grain, p[8]=Strength)\n"
+    @"            float str = clamp(p[8] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 x = mbl_apply_temp_tint(c * exp2(p[3]), p[1], p[2]);\n"
+    @"            x = mbl_apply_contrast_pivot(x, p[4] * 0.008f, 0.22f);\n"
+    @"            int stock = int(p[0] + 0.5f);\n"
+    @"            // Stock-characteristic spectral response curves (Kodak Vision/Double-X, Fuji Eterna/Reala, Prolochrome/Prolostia)\n"
+    @"            float3 stockTint = float3(1.0f);\n"
+    @"            if (stock == 6 || stock == 7) {\n"
+    @"                float bw = dot(x, float3(0.32f, 0.58f, 0.10f));\n"
+    @"                x = float3(bw);\n"
+    @"            } else if (stock <= 5) {\n"
+    @"                stockTint = float3(1.03f, 0.99f, 0.94f);\n"
+    @"            } else if (stock <= 14) {\n"
+    @"                stockTint = float3(0.96f, 1.03f, 0.99f);\n"
+    @"            } else {\n"
+    @"                stockTint = float3(1.04f, 0.97f, 1.02f);\n"
+    @"            }\n"
+    @"            float vint = p[6] * 0.01f;\n"
+    @"            x = x * stockTint + max(vint, 0.0f) * float3(0.03f, 0.02f, -0.01f);\n"
+    @"            float nl = mbl_luma(x);\n"
+    @"            x = mix(float3(nl), x, p[5] * 0.01f);\n"
+    @"            if (p[7] > 0.5f) {\n"
+    @"                float n = (mbl_hash12(uv * float2(fw, fh) + fract(p[0] * 13.7f)) - 0.5f) * (p[7] * 0.0009f);\n"
+    @"                x += n;\n"
+    @"            }\n"
+    @"            return mix(c, max(x, float3(0.0f)), str);\n"
+    @"        }\n"
+    @"        case 33: { // filp: Film Print (p[0]=Stock, p[1]=Temp, p[2]=Tint, p[3]=Exp, p[4]=Cont, p[5]=Sat, p[6]=SkinTone, p[7]=VintMod, p[8]=Grain, p[9]=Strength)\n"
+    @"            float str = clamp(p[9] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 x = mbl_apply_temp_tint(c * exp2(p[3]), p[1], p[2]);\n"
+    @"            int stock = int(p[0] + 0.5f);\n"
+    @"            float3 st = (stock == 0) ? float3(1.04f, 1.00f, 0.93f)\n"
+    @"                      : (stock == 1) ? float3(1.01f, 0.98f, 0.96f)\n"
+    @"                      : (stock == 2) ? float3(0.97f, 1.02f, 0.98f)\n"
+    @"                                     : float3(1.02f, 1.01f, 0.99f);\n"
+    @"            x = smoothstep(float3(0.01f), float3(0.99f), clamp(x * st, 0.0f, 1.5f));\n"
+    @"            x = mbl_apply_contrast_pivot(x, p[4] * 0.008f + 0.12f, 0.25f);\n"
+    @"            float skinScore = clamp((x.r - x.b) * 2.5f, 0.0f, 1.0f);\n"
+    @"            x += skinScore * (p[6] * 0.0015f) * float3(1.0f, 0.4f, -0.6f);\n"
+    @"            float nl = mbl_luma(x);\n"
+    @"            x = mix(float3(nl), x, p[5] * 0.01f);\n"
+    @"            if (p[8] > 0.5f) {\n"
+    @"                float n = (mbl_hash12(uv * float2(fw, fh) + 7.1f) - 0.5f) * (p[8] * 0.0007f);\n"
+    @"                x += n;\n"
+    @"            }\n"
+    @"            return mix(c, max(x, float3(0.0f)), str);\n"
+    @"        }\n"
+    @"        case 35: { // blby: Print Bleach Bypass (p[0]=SilverRetention, p[1]=ExpComp)\n"
+    @"            float sil = clamp(p[0] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float l = mbl_luma(c);\n"
+    @"            float3 bw = float3(l);\n"
+    @"            float3 overlaid = mix(2.0f * c * bw, 1.0f - 2.0f * (1.0f - c) * (1.0f - bw), step(0.5f, bw));\n"
+    @"            float3 outC = mix(c, overlaid, sil) * exp2(p[1]);\n"
+    @"            return max(outC, float3(0.0f));\n"
+    @"        }\n"
+    @"        case 36: { // 2stp: 2-Strip Process (p[0]=GreenSens, p[1]=ExpComp)\n"
+    @"            float gs = clamp(p[0] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float rCh = c.r;\n"
+    @"            float gbCh = mix(c.g, c.b, 1.0f - gs);\n"
+    @"            float3 outC = float3(rCh * 1.05f, gbCh * 0.92f, gbCh * 0.98f) * exp2(p[1]);\n"
+    @"            return max(outC, float3(0.0f));\n"
+    @"        }\n"
+    @"        case 38: { // shol: Shoulder (p[0]=RolloffStart, p[1]=BrightestValue, p[2]=Strength)\n"
+    @"            float str = clamp(p[2] * 0.01f, 0.0f, 1.0f);\n"
+    @"            float rs = clamp(p[0], 0.0f, 0.99f);\n"
+    @"            float bv = max(p[1], rs + 0.05f);\n"
+    @"            float3 over = max(c - rs, float3(0.0f));\n"
+    @"            float3 compressed = rs + (bv - rs) * (over / (over + (bv - rs) + 1e-4f));\n"
+    @"            float3 outC = min(c, float3(rs)) + compressed - rs;\n"
+    @"            return mix(c, max(outC, float3(0.0f)), str);\n"
+    @"        }\n"
+    @"        default:\n"
+    @"            return c;\n"
+    @"    }\n"
+    @"}\n"
+    @"\n"
+    @"fragment float4 mbl_point_run_frag(\n"
+    @"    MBLVertOut in [[stage_in]],\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> origTex [[texture(1)]],\n"
+    @"    constant MBLRunParams& rp [[buffer(0)]])\n"
+    @"{\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = in.pos.xy / float2(float(rp.width), float(rp.height));\n"
+    @"    float4 src = srcTex.sample(sampLin, uv);\n"
+    @"    float4 orig = origTex.sample(sampLin, uv);\n"
+    @"    float invW = 1.0f / max(float(rp.width), 1.0f);\n"
+    @"    float invH = 1.0f / max(float(rp.height), 1.0f);\n"
+    @"\n"
+    @"    float3 col = (src.a > 1e-5f) ? (src.rgb / src.a) : float3(0.0f);\n"
+    @"    if (rp.startIdx == 0 && rp.linearGamma != 0u) {\n"
+    @"        col = mbl_srgb_to_lin(col);\n"
+    @"    }\n"
+    @"\n"
+    @"    uint endIdx = min(rp.endIdx, 16u);\n"
+    @"    for (uint i = rp.startIdx; i < endIdx; ++i) {\n"
+    @"        if (rp.tools[i].bypassed != 0u) continue;\n"
+    @"        col = mbl_eval_point_tool(rp.tools[i].toolEnum, rp.tools[i].p, col, uv, srcTex, sampLin, invW, invH, rp.width, rp.height, rp.linearGamma);\n"
+    @"    }\n"
+    @"\n"
+    @"    float outAlpha = src.a;\n"
+    @"    if (rp.isFinalPass != 0u) {\n"
+    @"        if (rp.linearGamma != 0u) {\n"
+    @"            col = mbl_lin_to_srgb(col);\n"
+    @"        }\n"
+    @"        float3 origStraight = (orig.a > 1e-5f) ? (orig.rgb / orig.a) : float3(0.0f);\n"
+    @"        float str = clamp(rp.masterStrength, 0.0f, 1.0f);\n"
+    @"        col = mix(origStraight, col, str);\n"
+    @"        outAlpha = mix(orig.a, outAlpha, str);\n"
+    @"        col = clamp(col, float3(0.0f), float3(1.0f));\n"
+    @"    }\n"
+    @"    return float4(col * outAlpha, outAlpha);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void mbl_point_run_comp(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(1)]],\n"
+    @"    constant MBLRunParams& rp [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (gid.x >= rp.width || gid.y >= rp.height) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(rp.width), float(rp.height));\n"
+    @"    float4 src = srcTex.sample(sampLin, uv);\n"
+    @"    float invW = 1.0f / max(float(rp.width), 1.0f);\n"
+    @"    float invH = 1.0f / max(float(rp.height), 1.0f);\n"
+    @"\n"
+    @"    float3 col = (src.a > 1e-5f) ? (src.rgb / src.a) : float3(0.0f);\n"
+    @"    if (rp.startIdx == 0 && rp.linearGamma != 0u) {\n"
+    @"        col = mbl_srgb_to_lin(col);\n"
+    @"    }\n"
+    @"    uint endIdx = min(rp.endIdx, 16u);\n"
+    @"    for (uint i = rp.startIdx; i < endIdx; ++i) {\n"
+    @"        if (rp.tools[i].bypassed != 0u) continue;\n"
+    @"        col = mbl_eval_point_tool(rp.tools[i].toolEnum, rp.tools[i].p, col, uv, srcTex, sampLin, invW, invH, rp.width, rp.height, rp.linearGamma);\n"
+    @"    }\n"
+    @"    dstTex.write(float4(col * src.a, src.a), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void mbl_downsample2x(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(1)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint dw = dstTex.get_width();\n"
+    @"    uint dh = dstTex.get_height();\n"
+    @"    if (gid.x >= dw || gid.y >= dh) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(dw), float(dh));\n"
+    @"    dstTex.write(srcTex.sample(sampLin, uv), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void mbl_blur_1d(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(1)]],\n"
+    @"    constant MBLSpatialParams& sp [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint w = dstTex.get_width();\n"
+    @"    uint h = dstTex.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));\n"
+    @"    float2 dir = float2(sp.p[0] / float(w), sp.p[1] / float(h));\n"
+    @"    float sigma = max(sp.p[2], 0.5f);\n"
+    @"    int taps = clamp(int(sp.p[3] + 0.5f), 4, 24);\n"
+    @"    float inv2s2 = 1.0f / (2.0f * sigma * sigma);\n"
+    @"    float4 sum = srcTex.sample(sampLin, uv);\n"
+    @"    float wSum = 1.0f;\n"
+    @"    for (int i = 1; i <= taps; ++i) {\n"
+    @"        float fi = float(i);\n"
+    @"        float wt = exp(-(fi * fi) * inv2s2);\n"
+    @"        float2 off = dir * fi;\n"
+    @"        sum += (srcTex.sample(sampLin, clamp(uv + off, 0.0f, 1.0f)) +\n"
+    @"                srcTex.sample(sampLin, clamp(uv - off, 0.0f, 1.0f))) * wt;\n"
+    @"        wSum += 2.0f * wt;\n"
+    @"    }\n"
+    @"    dstTex.write(sum / wSum, gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void mbl_haze_prefilter(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(1)]],\n"
+    @"    constant MBLSpatialParams& sp [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint w = dstTex.get_width();\n"
+    @"    uint h = dstTex.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));\n"
+    @"    float4 s = srcTex.sample(sampLin, uv);\n"
+    @"    float3 c = (s.a > 1e-5f) ? (s.rgb / s.a) : float3(0.0f);\n"
+    @"    // Matte Box window mask: clips outer flare source ingress\n"
+    @"    float boxSize = clamp(sp.p[6] * 0.01f, 0.05f, 1.0f);\n"
+    @"    float boxShade = clamp(sp.p[7] * 0.01f, 0.0f, 1.0f);\n"
+    @"    float2 q = abs(uv - 0.5f) * 2.0f;\n"
+    @"    float edgeMask = 1.0f - smoothstep(boxSize * 0.7f, max(boxSize * 1.15f, boxSize + 0.08f), max(q.x, q.y));\n"
+    @"    float matte = mix(1.0f, edgeMask, boxShade);\n"
+    @"    float3 lin = pow(max(c, 0.0f), float3(2.2f)) * matte * s.a;\n"
+    @"    dstTex.write(float4(lin, s.a), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void mbl_haze_composite(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> blur0  [[texture(1)]],\n"
+    @"    texture2d<float, access::sample> blur1  [[texture(2)]],\n"
+    @"    texture2d<float, access::sample> blur2  [[texture(3)]],\n"
+    @"    texture2d<float, access::sample> blur3  [[texture(4)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(5)]],\n"
+    @"    constant MBLSpatialParams& sp [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint w = dstTex.get_width();\n"
+    @"    uint h = dstTex.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));\n"
+    @"    float4 s = srcTex.sample(sampLin, uv);\n"
+    @"    float3 c = (s.a > 1e-5f) ? (s.rgb / s.a) : float3(0.0f);\n"
+    @"\n"
+    @"    float spillage = clamp(sp.p[0] * 0.01f, 0.0f, 2.0f);\n"
+    @"    float reach    = clamp(sp.p[2] * 0.01f, 0.05f, 1.5f);\n"
+    @"    float hazeExp  = exp2(sp.p[3]);\n"
+    @"    float reflExp  = exp2(sp.p[4]);\n"
+    @"    float reflOn   = sp.p[5];\n"
+    @"    float3 tint    = float3(sp.p[8], sp.p[9], sp.p[10]);\n"
+    @"\n"
+    @"    float3 b0 = blur0.sample(sampLin, uv).rgb;\n"
+    @"    float3 b1 = blur1.sample(sampLin, uv).rgb;\n"
+    @"    float3 b2 = blur2.sample(sampLin, uv).rgb;\n"
+    @"    float3 b3 = blur3.sample(sampLin, uv).rgb;\n"
+    @"\n"
+    @"    float w1 = reach;\n"
+    @"    float w2 = reach * reach;\n"
+    @"    float w3 = reach * reach * reach;\n"
+    @"    float wSum = 1.0f + w1 + w2 + w3;\n"
+    @"    float3 hazeLin = (b0 + b1 * w1 + b2 * w2 + b3 * w3) / wSum;\n"
+    @"\n"
+    @"    float3 reflLin = float3(0.0f);\n"
+    @"    if (reflOn > 0.5f) {\n"
+    @"        float2 ruv = 1.0f - uv;\n"
+    @"        float3 r1 = blur1.sample(sampLin, ruv).rgb;\n"
+    @"        float3 r2 = blur2.sample(sampLin, ruv).rgb;\n"
+    @"        reflLin = (r1 * 0.55f + r2 * 0.45f) * reflExp;\n"
+    @"    }\n"
+    @"\n"
+    @"    float3 flare = (hazeLin * hazeExp + reflLin) * spillage * tint;\n"
+    @"    float3 flareSrgb = pow(max(flare, 0.0f), float3(1.0f / 2.2f));\n"
+    @"    float3 outC = c + flareSrgb;\n"
+    @"    float flareA = clamp(mbl_luma(flareSrgb) * 1.2f, 0.0f, 1.0f);\n"
+    @"    float outA = clamp(max(s.a, flareA), 0.0f, 1.0f);\n"
+    @"    dstTex.write(float4(outC * outA, outA), gid);\n"
+    @"}\n"
+    @"\n"
+    @"kernel void mbl_spatial_prefilter(\n"
+    @"    texture2d<float, access::sample> srcTex [[texture(0)]],\n"
+    @"    texture2d<float, access::write>  dstTex [[texture(1)]],\n"
+    @"    constant MBLSpatialParams& sp [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint w = dstTex.get_width();\n"
+    @"    uint h = dstTex.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));\n"
+    @"    float4 s = srcTex.sample(sampLin, uv);\n"
+    @"    float3 c = (s.a > 1e-5f) ? (s.rgb / s.a) : float3(0.0f);\n"
+    @"\n"
+    @"    if (sp.toolEnum == 9u) { // odif: Optical Diffusion\n"
+    @"        float hiOnly = clamp(sp.p[4] * 0.01f, 0.0f, 1.0f);\n"
+    @"        float l = mbl_luma(c);\n"
+    @"        float mask = mix(1.0f, smoothstep(0.35f, 0.85f, l), hiOnly);\n"
+    @"        dstTex.write(float4(c * mask * s.a, s.a), gid);\n"
+    @"    } else if (sp.toolEnum == 10u || sp.toolEnum == 17u) { // star / anam threshold\n"
+    @"        float thresh = sp.p[1];\n"
+    @"        float soft = max(sp.p[2], 0.02f);\n"
+    @"        float l = mbl_luma(c);\n"
+    @"        float m = smoothstep(thresh - soft * 0.5f, thresh + soft * 0.5f, l);\n"
+    @"        float boost = exp2(sp.p[3]);\n"
+    @"        dstTex.write(float4(c * m * boost * s.a, s.a), gid);\n"
+    @"    } else if (sp.toolEnum == 18u) { // strk: Shutter Streak\n"
+    @"        float y = abs(uv.y - 0.5f) * 2.0f;\n"
+    @"        float edge = smoothstep(clamp(1.0f - sp.p[2], 0.05f, 0.95f), 1.0f, y);\n"
+    @"        float boost = exp2(sp.p[1]);\n"
+    @"        dstTex.write(float4(c * edge * boost * s.a, s.a), gid);\n"
+    @"    } else if (sp.toolEnum == 32u) { // hala: Halation\n"
+    @"        float thresh = clamp(sp.p[4] * 0.01f, 0.05f, 0.98f);\n"
+    @"        float l = mbl_luma(c);\n"
+    @"        float m = smoothstep(thresh - 0.15f, thresh + 0.15f, l);\n"
+    @"        dstTex.write(float4(c * m * s.a, s.a), gid);\n"
+    @"    } else if (sp.toolEnum == 37u) { // tele: Telecine Net (blooms shadows)\n"
+    @"        float l = mbl_luma(c);\n"
+    @"        float sh = pow(clamp(1.0f - l, 0.0f, 1.0f), 1.5f);\n"
+    @"        dstTex.write(float4(c * sh * s.a, s.a), gid);\n"
+    @"    } else {\n"
+    @"        dstTex.write(s, gid);\n"
+    @"    }\n"
+    @"}\n"
+    @"\n"
+    @"kernel void mbl_spatial_composite(\n"
+    @"    texture2d<float, access::sample> srcTex  [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> blurTex [[texture(1)]],\n"
+    @"    texture2d<float, access::sample> blurTex2 [[texture(2)]],\n"
+    @"    texture2d<float, access::write>  dstTex  [[texture(3)]],\n"
+    @"    constant MBLSpatialParams& sp [[buffer(0)]],\n"
+    @"    uint2 gid [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    uint w = dstTex.get_width();\n"
+    @"    uint h = dstTex.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    constexpr sampler sampLin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    @"    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));\n"
+    @"    float4 s = srcTex.sample(sampLin, uv);\n"
+    @"    float3 c = (s.a > 1e-5f) ? (s.rgb / s.a) : float3(0.0f);\n"
+    @"    float4 b = blurTex.sample(sampLin, uv);\n"
+    @"    float3 bc = (b.a > 1e-5f) ? (b.rgb / b.a) : b.rgb;\n"
+    @"    float4 b2 = blurTex2.sample(sampLin, uv);\n"
+    @"    float3 bc2 = (b2.a > 1e-5f) ? (b2.rgb / b2.a) : b2.rgb;\n"
+    @"\n"
+    @"    float3 outC = c;\n"
+    @"    float outA = s.a;\n"
+    @"\n"
+    @"    if (sp.toolEnum == 9u) { // Optical Diffusion\n"
+    @"        float dens = clamp(sp.p[0] * 0.01f, 0.0f, 1.0f);\n"
+    @"        float glow = clamp(sp.p[3] * 0.01f, 0.0f, 1.5f);\n"
+    @"        float luster = clamp(sp.p[5] * 0.01f, 0.0f, 1.0f);\n"
+    @"        float3 tint = float3(sp.p[6], sp.p[7], sp.p[8]);\n"
+    @"        if (sp.p[11] > 0.5f) {\n"
+    @"            outC = bc;\n"
+    @"        } else {\n"
+    @"            float3 soft = mix(c, bc * tint, dens * 0.65f);\n"
+    @"            float3 scr = 1.0f - (1.0f - soft) * (1.0f - clamp(bc * glow * tint, 0.0f, 1.0f));\n"
+    @"            outC = mix(soft, scr, 0.5f + luster * 0.5f);\n"
+    @"        }\n"
+    @"    } else if (sp.toolEnum == 10u) { // Star Filter\n"
+    @"        if (sp.p[8] > 0.5f) {\n"
+    @"            outC = bc + bc2;\n"
+    @"        } else {\n"
+    @"            float3 tint = float3(sp.p[5], sp.p[6], sp.p[7]);\n"
+    @"            float3 rays = (bc + bc2) * 0.85f;\n"
+    @"            outC = c + rays * tint;\n"
+    @"            outA = clamp(max(s.a, mbl_luma(rays)), 0.0f, 1.0f);\n"
+    @"        }\n"
+    @"    } else if (sp.toolEnum == 14u) { // Edge Softness\n"
+    @"        float m = 1.0f - mbl_spot_mask(uv, sp.p[2], sp.p[3], sp.p[4], sp.p[5], 0.45f, sp.p[6], float(w), float(h));\n"
+    @"        outC = mix(c, bc, m);\n"
+    @"    } else if (sp.toolEnum == 15u) { // Swing-Tilt\n"
+    @"        float m = 1.0f - mbl_line_grad_mask(uv, sp.p[2], sp.p[3], sp.p[4], sp.p[5], 0.45f);\n"
+    @"        float centerNorm = clamp(0.5f + sp.p[6] * 0.005f, 0.05f, 0.95f);\n"
+    @"        float band = clamp(abs(m - centerNorm) * 2.0f, 0.0f, 1.0f);\n"
+    @"        outC = mix(c, bc, smoothstep(0.12f, 0.78f, band));\n"
+    @"    } else if (sp.toolEnum == 17u) { // Anamorphic Flare\n"
+    @"        if (sp.p[9] > 0.5f) {\n"
+    @"            outC = bc;\n"
+    @"        } else {\n"
+    @"            float3 tint = float3(sp.p[6], sp.p[7], sp.p[8]);\n"
+    @"            float3 refl = float3(0.0f);\n"
+    @"            if (sp.p[4] > 0.5f) {\n"
+    @"                refl = blurTex.sample(sampLin, 1.0f - uv).rgb * exp2(sp.p[5]);\n"
+    @"            }\n"
+    @"            outC = c + (bc + refl) * tint;\n"
+    @"            outA = clamp(max(s.a, mbl_luma(bc + refl)), 0.0f, 1.0f);\n"
+    @"        }\n"
+    @"    } else if (sp.toolEnum == 18u) { // Shutter Streak\n"
+    @"        outC = c + bc;\n"
+    @"        outA = clamp(max(s.a, mbl_luma(bc)), 0.0f, 1.0f);\n"
+    @"    } else if (sp.toolEnum == 20u) { // Clarity\n"
+    @"        float amt = sp.p[0] * 0.01f;\n"
+    @"        float3 detail = c - bc;\n"
+    @"        float l = mbl_luma(c);\n"
+    @"        float mid = 1.0f - abs(l - 0.5f) * 1.6f;\n"
+    @"        outC = max(c + detail * amt * 1.45f * clamp(mid, 0.25f, 1.0f), float3(0.0f));\n"
+    @"    } else if (sp.toolEnum == 32u) { // Halation\n"
+    @"        if (sp.p[12] > 0.5f) {\n"
+    @"            outC = bc;\n"
+    @"        } else {\n"
+    @"            float amt = clamp(sp.p[0] * 0.01f, 0.0f, 1.5f);\n"
+    @"            float3 spR = clamp(float3(sp.p[9], sp.p[10], sp.p[11]) * 0.01f, 0.0f, 1.0f);\n"
+    @"            float3 emul = float3(mix(bc.r, bc2.r, spR.r), mix(bc.g, bc2.g, spR.g), mix(bc.b, bc2.b, spR.b));\n"
+    @"            float3 tint = float3(sp.p[6], sp.p[7], sp.p[8]);\n"
+    @"            float3 hal = emul * tint * amt * 1.35f;\n"
+    @"            outC = 1.0f - (1.0f - clamp(c, 0.0f, 1.0f)) * (1.0f - clamp(hal, 0.0f, 1.0f));\n"
+    @"        }\n"
+    @"    } else if (sp.toolEnum == 34u) { // Renoiser\n"
+    @"        float sh = sp.p[0] * 0.012f;\n"
+    @"        float3 sharpC = c + (c - bc) * sh;\n"
+    @"        float gAmt = sp.p[2] * 0.0012f;\n"
+    @"        float gSize = max(sp.p[3] * 0.04f, 1.0f);\n"
+    @"        float2 cell = floor(uv * float2(float(w), float(h)) / gSize);\n"
+    @"        float nR = mbl_hash12(cell + float2(1.3f, 7.1f) + fract(sp.timeSec * 23.1f)) - 0.5f;\n"
+    @"        float nG = (sp.p[6] > 0.5f) ? nR : (mbl_hash12(cell + float2(5.7f, 2.9f) + fract(sp.timeSec * 19.7f)) - 0.5f);\n"
+    @"        float nB = (sp.p[6] > 0.5f) ? nR : (mbl_hash12(cell + float2(9.2f, 4.4f) + fract(sp.timeSec * 29.3f)) - 0.5f);\n"
+    @"        float3 chAmt = float3(sp.p[7], sp.p[8], sp.p[9]) * 0.02f;\n"
+    @"        float l = mbl_luma(c);\n"
+    @"        float tonal = mix(sp.p[15], mix(sp.p[14], sp.p[13], smoothstep(0.35f, 0.85f, l)), smoothstep(0.05f, 0.55f, l)) * 0.01f;\n"
+    @"        outC = max(sharpC + float3(nR, nG, nB) * gAmt * chAmt * tonal, float3(0.0f));\n"
+    @"    } else if (sp.toolEnum == 37u) { // Telecine Net\n"
+    @"        float dens = clamp(sp.p[1] * 0.01f, 0.0f, 1.0f);\n"
+    @"        float3 outTmp = mix(c, c + bc * 0.65f, dens) * exp2(sp.p[2]);\n"
+    @"        outC = max(outTmp, float3(0.0f));\n"
+    @"    }\n"
+    @"\n"
+    @"    dstTex.write(float4(outC * outA, outA), gid);\n"
+    @"}\n"
+;
+
+static AMMBLooksDevicePipelines *AMMBLooksGetPipelines(id<MTLDevice> dev) {
+    if (!dev) return nil;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    for (AMMBLooksDevicePipelines *b in gAMMBLooksPipelineBanks) {
+        if (b.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return b;
+        }
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    NSError *err = nil;
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.fastMathEnabled = YES;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kAMMBLooksMSLSource options:opts error:&err];
+    if (!lib) return nil;
+
+    auto mkCPS = [&](NSString *name) -> id<MTLComputePipelineState> {
+        id<MTLFunction> f = [lib newFunctionWithName:name];
+        if (!f) return nil;
+        return [dev newComputePipelineStateWithFunction:f error:nil];
+    };
+
+    AMMBLooksDevicePipelines *bank = [[AMMBLooksDevicePipelines alloc] init];
+    bank.device = dev;
+    bank.library = lib;
+    bank.fullVert = [lib newFunctionWithName:@"mbl_full_vert"];
+    bank.pointFrag = [lib newFunctionWithName:@"mbl_point_run_frag"];
+    bank.cpsPointRun = mkCPS(@"mbl_point_run_comp");
+    bank.cpsDownsample2x = mkCPS(@"mbl_downsample2x");
+    bank.cpsBlur1D = mkCPS(@"mbl_blur_1d");
+    bank.cpsHazePre = mkCPS(@"mbl_haze_prefilter");
+    bank.cpsHazeComp = mkCPS(@"mbl_haze_composite");
+    bank.cpsSpatialPre = mkCPS(@"mbl_spatial_prefilter");
+    bank.cpsSpatialComp = mkCPS(@"mbl_spatial_composite");
+    bank.renderPSOs = [NSMutableDictionary dictionary];
+
+    if (!bank.fullVert || !bank.pointFrag || !bank.cpsPointRun ||
+        !bank.cpsDownsample2x || !bank.cpsBlur1D || !bank.cpsHazePre ||
+        !bank.cpsHazeComp || !bank.cpsSpatialPre || !bank.cpsSpatialComp) {
+        return nil;
+    }
+
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMMBLooksPipelineBanks) gAMMBLooksPipelineBanks = [NSMutableArray array];
+    for (AMMBLooksDevicePipelines *existing in gAMMBLooksPipelineBanks) {
+        if (existing.device == dev) {
+            os_unfair_lock_unlock(&gAMDeepGlowLock);
+            return existing;
+        }
+    }
+    [gAMMBLooksPipelineBanks addObject:bank];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    return bank;
+}
+
+static id<MTLRenderPipelineState> AMMBLooksGetRenderPSO(AMMBLooksDevicePipelines *bank, MTLPixelFormat fmt, BOOL blendEnabled) {
+    NSNumber *key = @(((uint64_t)fmt << 1) | (blendEnabled ? 1ULL : 0ULL));
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    id<MTLRenderPipelineState> cached = bank.renderPSOs[key];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (cached) return cached;
+
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = bank.fullVert;
+    rpd.fragmentFunction = bank.pointFrag;
+    MTLRenderPipelineColorAttachmentDescriptor *att = rpd.colorAttachments[0];
+    att.pixelFormat = fmt;
+    if (blendEnabled) {
+        att.blendingEnabled = YES;
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorOne;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    } else {
+        att.blendingEnabled = NO;
+    }
+    id<MTLRenderPipelineState> pso = [bank.device newRenderPipelineStateWithDescriptor:rpd error:nil];
+    if (pso) {
+        os_unfair_lock_lock(&gAMDeepGlowLock);
+        bank.renderPSOs[key] = pso;
+        os_unfair_lock_unlock(&gAMDeepGlowLock);
+    }
+    return pso;
+}
+
+static AMMBLooksScratchSet *AMMBLooksCheckoutScratch(id<MTLDevice> dev, uint32_t w, uint32_t h) {
+    AMMBLooksScratchSet *found = nil;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMMBLooksScratchPool) gAMMBLooksScratchPool = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)gAMMBLooksScratchPool.count; ++i) {
+        AMMBLooksScratchSet *s = gAMMBLooksScratchPool[i];
+        if (s->device == dev && s->width == w && s->height == h) {
+            found = s;
+            [gAMMBLooksScratchPool removeObjectAtIndex:i];
+            break;
+        }
+    }
+    if (!found && gAMMBLooksScratchPool.count >= 2) {
+        NSInteger oldestIdx = 0;
+        uint64_t oldestStamp = UINT64_MAX;
+        for (NSInteger i = 0; i < (NSInteger)gAMMBLooksScratchPool.count; ++i) {
+            AMMBLooksScratchSet *s = gAMMBLooksScratchPool[i];
+            if (s->stamp < oldestStamp) {
+                oldestStamp = s->stamp;
+                oldestIdx = i;
+            }
+        }
+        [gAMMBLooksScratchPool removeObjectAtIndex:oldestIdx];
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+
+    if (!found) {
+        found = [[AMMBLooksScratchSet alloc] init];
+        found->device = dev;
+        found->width = w;
+        found->height = h;
+        found->pingA = AMDGFMakePrivateRGBA16F(dev, w, h);
+        found->pingB = AMDGFMakePrivateRGBA16F(dev, w, h);
+        found->spatialSrc = AMDGFMakePrivateRGBA16F(dev, w, h);
+        found->blurOut1 = AMDGFMakePrivateRGBA16F(dev, w, h);
+        found->blurOut2 = AMDGFMakePrivateRGBA16F(dev, w, h);
+        uint32_t mw = w, mh = h;
+        for (int i = 0; i < 4; ++i) {
+            mw = (mw > 1) ? (mw >> 1) : 1;
+            mh = (mh > 1) ? (mh >> 1) : 1;
+            found->mip[i] = AMDGFMakePrivateRGBA16F(dev, mw, mh);
+            found->tmp[i] = AMDGFMakePrivateRGBA16F(dev, mw, mh);
+        }
+    }
+    return found;
+}
+
+static void AMMBLooksReturnScratch(AMMBLooksScratchSet *s) {
+    if (!s) return;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    if (!gAMMBLooksScratchPool) gAMMBLooksScratchPool = [NSMutableArray array];
+    s->stamp = ++gAMMBLooksStampCounter;
+    if (gAMMBLooksScratchPool.count < 2) {
+        [gAMMBLooksScratchPool addObject:s];
+    }
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
+static void AMMBLooksDispatchBlur2D(
+    id<MTLComputeCommandEncoder> ce,
+    AMMBLooksDevicePipelines *bank,
+    id<MTLTexture> src,
+    id<MTLTexture> tmp,
+    id<MTLTexture> dst,
+    float dirX,
+    float dirY,
+    float sigma,
+    float taps
+) {
+    uint32_t w = (uint32_t)dst.width;
+    uint32_t h = (uint32_t)dst.height;
+    MBLSpatialParams sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.width = w;
+    sp.height = h;
+    sp.p[0] = dirX;
+    sp.p[1] = dirY;
+    sp.p[2] = sigma;
+    sp.p[3] = taps;
+    [ce setTexture:src atIndex:0];
+    [ce setTexture:tmp atIndex:1];
+    [ce setBytes:&sp length:sizeof(sp) atIndex:0];
+    AMDGFDispatch2D(ce, bank.cpsBlur1D, w, h);
+
+    sp.p[0] = -dirY;
+    sp.p[1] = dirX;
+    [ce setTexture:tmp atIndex:0];
+    [ce setTexture:dst atIndex:1];
+    [ce setBytes:&sp length:sizeof(sp) atIndex:0];
+    AMDGFDispatch2D(ce, bank.cpsBlur1D, w, h);
+}
+
+static void AMMBLooksExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
+    id<MTLCommandBuffer> cb = state.cmdBuf;
+    id<MTLTexture> srcTex = state.srcTex;
+    id<MTLTexture> dstTex = state.dstTex;
+    if (!cb || !srcTex || !dstTex) return;
+
+    uint32_t W = (uint32_t)dstTex.width;
+    uint32_t H = (uint32_t)dstTex.height;
+    if (W == 0 || H == 0) return;
+
+    AMMBLooksUniformLayout lay;
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    lay = gAMMBLooksLayout;
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+    if (!lay.valid) return;
+
+    const uint8_t *pb = state.paramsBuf;
+    NSUInteger plen = state.paramsLen;
+    int lookSlot = AMDGFReadInt(pb, plen, lay.lookSlot, 1);
+    if (lookSlot < 1) lookSlot = 1;
+    if (lookSlot > 32) lookSlot = 32;
+    gAMMBLooksLastActiveSlot = lookSlot;
+    float masterStrength = fminf(fmaxf(AMDGFReadFloat(pb, plen, lay.strength, 1.0f), 0.0f), 1.0f);
+    BOOL linearGamma = AMDGFReadBool(pb, plen, lay.linearGamma, NO);
+
+    float downsampleScale = 1.0f;
+    if (state.hasShaderIn && state.previewSize[0] > 1.0f && state.screenSize[0] > 1.0f) {
+        downsampleScale = state.previewSize[0] / state.screenSize[0];
+        if (downsampleScale < 0.1f) downsampleScale = 0.1f;
+        if (downsampleScale > 2.0f) downsampleScale = 2.0f;
+    }
+
+    MBLSlotChain chain = MBLGetSlotSnapshot(lookSlot);
+    id<MTLDevice> dev = cb.device;
+    AMMBLooksDevicePipelines *bank = AMMBLooksGetPipelines(dev);
+    if (!bank) return;
+    id<MTLRenderPipelineState> renderPSO = AMMBLooksGetRenderPSO(bank, dstTex.pixelFormat, state.blendEnabled);
+    if (!renderPSO) return;
+
+    // Fast bypass / zero-tool / compare-hold passthrough in 1 render pass
+    BOOL anyEnabled = NO;
+    BOOL hasSpatial = NO;
+    if (!gAMMBLooksCompareBypass && masterStrength > 0.0001f) {
+        for (uint32_t i = 0; i < chain.count && i < 16; ++i) {
+            if (chain.tools[i].bypassed) continue;
+            anyEnabled = YES;
+            const MBLToolDef *def = MBLFindToolByEnum(chain.tools[i].toolEnum);
+            if (def && def->isSpatial) hasSpatial = YES;
+        }
+    }
+
+    if (!anyEnabled || !hasSpatial) {
+        MBLRunParams rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.width = W;
+        rp.height = H;
+        rp.startIdx = 0;
+        rp.endIdx = anyEnabled ? chain.count : 0u;
+        rp.linearGamma = linearGamma ? 1u : 0u;
+        rp.isFinalPass = 1u;
+        rp.masterStrength = anyEnabled ? masterStrength : 0.0f;
+        rp.timeSec = state.hasShaderIn ? state.shaderTimeSec : 0.0f;
+        if (anyEnabled) {
+            memcpy(rp.tools, chain.tools, sizeof(chain.tools));
+        }
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = dstTex;
+        rpd.colorAttachments[0].loadAction = state.blendEnabled ? MTLLoadActionLoad : MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (re) {
+            [re setRenderPipelineState:renderPSO];
+            [re setFragmentTexture:srcTex atIndex:0];
+            [re setFragmentTexture:srcTex atIndex:1];
+            [re setFragmentBytes:&rp length:sizeof(rp) atIndex:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [re endEncoding];
+        }
+        return;
+    }
+
+    // Multi-pass pipeline with spatial tools (Haze/Flare, Halation, Star Filter, Diffusion, Clarity, etc.)
+    AMMBLooksScratchSet *scratch = AMMBLooksCheckoutScratch(dev, W, H);
+    if (!scratch || !scratch->pingA || !scratch->pingB) {
+        AMMBLooksReturnScratch(scratch);
+        return;
+    }
+
+    id<MTLTexture> curTex = srcTex;
+    id<MTLTexture> nextTex = scratch->pingA;
+    auto swapTarget = [&]() {
+        curTex = nextTex;
+        nextTex = (curTex == scratch->pingA) ? scratch->pingB : scratch->pingA;
+    };
+
+    float timeSec = state.hasShaderIn ? state.shaderTimeSec : 0.0f;
+    uint32_t idx = 0;
+    uint32_t nTools = (chain.count <= 16) ? chain.count : 16u;
+
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) {
+        AMMBLooksReturnScratch(scratch);
+        return;
+    }
+
+    while (idx < nTools) {
+        if (chain.tools[idx].bypassed) {
+            idx++;
+            continue;
+        }
+        const MBLToolDef *def = MBLFindToolByEnum(chain.tools[idx].toolEnum);
+        if (!def) { idx++; continue; }
+
+        if (!def->isSpatial) {
+            uint32_t runStart = idx;
+            uint32_t runEnd = idx + 1;
+            while (runEnd < nTools) {
+                if (chain.tools[runEnd].bypassed) { runEnd++; continue; }
+                const MBLToolDef *nd = MBLFindToolByEnum(chain.tools[runEnd].toolEnum);
+                if (nd && nd->isSpatial) break;
+                runEnd++;
+            }
+            MBLRunParams rp;
+            memset(&rp, 0, sizeof(rp));
+            rp.width = W;
+            rp.height = H;
+            rp.startIdx = runStart;
+            rp.endIdx = runEnd;
+            rp.linearGamma = linearGamma ? 1u : 0u;
+            rp.isFinalPass = 0u;
+            rp.masterStrength = masterStrength;
+            rp.timeSec = timeSec;
+            memcpy(rp.tools, chain.tools, sizeof(chain.tools));
+            [ce setTexture:curTex atIndex:0];
+            [ce setTexture:nextTex atIndex:1];
+            [ce setBytes:&rp length:sizeof(rp) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsPointRun, W, H);
+            swapTarget();
+            idx = runEnd;
+            continue;
+        }
+
+        // Spatial tool execution
+        MBLSpatialParams sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.width = W;
+        sp.height = H;
+        sp.toolEnum = def->toolEnum;
+        sp.downsampleScale = downsampleScale;
+        sp.timeSec = timeSec;
+        sp.invW = 1.0f / fmaxf((float)W, 1.0f);
+        sp.invH = 1.0f / fmaxf((float)H, 1.0f);
+        memcpy(sp.p, chain.tools[idx].p, sizeof(sp.p));
+
+        if (def->toolEnum == 16u) { // Haze/Flare: Matte Box + 4-octave pyramid + Reflection
+            [ce setTexture:curTex atIndex:0];
+            [ce setTexture:scratch->spatialSrc atIndex:1];
+            [ce setBytes:&sp length:sizeof(sp) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsHazePre, W, H);
+
+            id<MTLTexture> downSrc = scratch->spatialSrc;
+            float softness = fmaxf(sp.p[1], 1.0f);
+            float sigmaBase = (1.5f + softness * 0.14f) * downsampleScale;
+            for (int lvl = 0; lvl < 4; ++lvl) {
+                uint32_t mw = (uint32_t)scratch->mip[lvl].width;
+                uint32_t mh = (uint32_t)scratch->mip[lvl].height;
+                [ce setTexture:downSrc atIndex:0];
+                [ce setTexture:scratch->mip[lvl] atIndex:1];
+                AMDGFDispatch2D(ce, bank.cpsDownsample2x, mw, mh);
+
+                float lvlSig = fminf(fmaxf(sigmaBase * (1.0f + 0.35f * lvl), 1.0f), 14.0f);
+                AMMBLooksDispatchBlur2D(ce, bank, scratch->mip[lvl], scratch->tmp[lvl], scratch->mip[lvl], 1.0f, 0.0f, lvlSig, 12.0f);
+                downSrc = scratch->mip[lvl];
+            }
+
+            [ce setTexture:curTex atIndex:0];
+            [ce setTexture:scratch->mip[0] atIndex:1];
+            [ce setTexture:scratch->mip[1] atIndex:2];
+            [ce setTexture:scratch->mip[2] atIndex:3];
+            [ce setTexture:scratch->mip[3] atIndex:4];
+            [ce setTexture:nextTex atIndex:5];
+            [ce setBytes:&sp length:sizeof(sp) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsHazeComp, W, H);
+            swapTarget();
+        } else {
+            [ce setTexture:curTex atIndex:0];
+            [ce setTexture:scratch->spatialSrc atIndex:1];
+            [ce setBytes:&sp length:sizeof(sp) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsSpatialPre, W, H);
+
+            id<MTLTexture> blur1 = scratch->blurOut1;
+            id<MTLTexture> blur2 = scratch->blurOut2;
+            uint32_t mw0 = (uint32_t)scratch->mip[0].width;
+            uint32_t mh0 = (uint32_t)scratch->mip[0].height;
+            [ce setTexture:scratch->spatialSrc atIndex:0];
+            [ce setTexture:scratch->mip[0] atIndex:1];
+            AMDGFDispatch2D(ce, bank.cpsDownsample2x, mw0, mh0);
+
+            if (def->toolEnum == 10u) { // Star Filter: 2 orthogonal angled rays
+                float ang = sp.p[4] * (kAMDGFPi / 180.0f);
+                float rScale = fmaxf(1.5f, sp.p[0] * 0.22f * downsampleScale);
+                float c1 = cosf(ang), s1 = sinf(ang);
+                float c2 = cosf(ang + kAMDGFPi * 0.5f), s2 = sinf(ang + kAMDGFPi * 0.5f);
+                MBLSpatialParams bp = sp;
+                bp.width = mw0; bp.height = mh0;
+                bp.p[0] = c1 * rScale; bp.p[1] = s1 * rScale; bp.p[2] = 6.0f; bp.p[3] = 20.0f;
+                [ce setTexture:scratch->mip[0] atIndex:0];
+                [ce setTexture:scratch->tmp[0] atIndex:1];
+                [ce setBytes:&bp length:sizeof(bp) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsBlur1D, mw0, mh0);
+                blur1 = scratch->tmp[0];
+
+                bp.p[0] = c2 * rScale; bp.p[1] = s2 * rScale;
+                [ce setTexture:scratch->mip[0] atIndex:0];
+                [ce setTexture:scratch->blurOut2 atIndex:1];
+                [ce setBytes:&bp length:sizeof(bp) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsBlur1D, mw0, mh0);
+                blur2 = scratch->blurOut2;
+            } else if (def->toolEnum == 17u) { // Anamorphic Flare: wide horizontal streak
+                float rad = fminf(fmaxf(sp.p[0] * 0.08f * downsampleScale, 2.0f), 20.0f);
+                MBLSpatialParams bp = sp;
+                bp.width = mw0; bp.height = mh0;
+                bp.p[0] = rad * 0.6f; bp.p[1] = 0.0f; bp.p[2] = 9.0f; bp.p[3] = 24.0f;
+                [ce setTexture:scratch->mip[0] atIndex:0];
+                [ce setTexture:scratch->tmp[0] atIndex:1];
+                [ce setBytes:&bp length:sizeof(bp) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsBlur1D, mw0, mh0);
+                blur1 = scratch->tmp[0];
+                blur2 = scratch->tmp[0];
+            } else if (def->toolEnum == 18u) { // Shutter Streak: vertical streak
+                float rad = fminf(fmaxf(sp.p[0] * 0.08f * downsampleScale, 2.0f), 18.0f);
+                MBLSpatialParams bp = sp;
+                bp.width = mw0; bp.height = mh0;
+                bp.p[0] = 0.0f; bp.p[1] = rad * 0.6f; bp.p[2] = 8.0f; bp.p[3] = 20.0f;
+                [ce setTexture:scratch->mip[0] atIndex:0];
+                [ce setTexture:scratch->tmp[0] atIndex:1];
+                [ce setBytes:&bp length:sizeof(bp) atIndex:0];
+                AMDGFDispatch2D(ce, bank.cpsBlur1D, mw0, mh0);
+                blur1 = scratch->tmp[0];
+                blur2 = scratch->tmp[0];
+            } else if (def->toolEnum == 32u) { // Halation: tight + wide dual blur
+                float sz = fmaxf(sp.p[1], 1.0f);
+                float anam = 1.0f + fmaxf(sp.p[2], 0.0f) * 0.02f;
+                float sig1 = fminf(fmaxf(1.2f + sz * 0.07f * downsampleScale, 1.0f), 9.0f);
+                float sig2 = fminf(fmaxf(2.4f + sz * 0.16f * downsampleScale, 1.5f), 16.0f);
+                AMMBLooksDispatchBlur2D(ce, bank, scratch->mip[0], scratch->tmp[0], scratch->mip[0], anam, 0.0f, sig1, 10.0f);
+                blur1 = scratch->mip[0];
+                uint32_t mw1 = (uint32_t)scratch->mip[1].width;
+                uint32_t mh1 = (uint32_t)scratch->mip[1].height;
+                [ce setTexture:scratch->mip[0] atIndex:0];
+                [ce setTexture:scratch->mip[1] atIndex:1];
+                AMDGFDispatch2D(ce, bank.cpsDownsample2x, mw1, mh1);
+                AMMBLooksDispatchBlur2D(ce, bank, scratch->mip[1], scratch->tmp[1], scratch->mip[1], anam, 0.0f, sig2, 12.0f);
+                blur2 = scratch->mip[1];
+            } else { // Optical Diffusion, Edge Softness, Swing-Tilt, Clarity, Renoiser, Telecine Net
+                float sig = 3.5f * downsampleScale;
+                if (def->toolEnum == 9u) sig = fminf(fmaxf(1.5f + sp.p[1] * 0.12f * downsampleScale, 1.0f), 14.0f);
+                else if (def->toolEnum == 14u || def->toolEnum == 15u) sig = fminf(fmaxf(sp.p[0] * 0.65f * downsampleScale, 1.0f), 14.0f);
+                else if (def->toolEnum == 20u) sig = fminf(fmaxf(4.5f * downsampleScale, 1.5f), 10.0f);
+                else if (def->toolEnum == 34u) sig = 1.6f;
+                else if (def->toolEnum == 37u) sig = fminf(fmaxf(sp.p[0] * 0.6f * downsampleScale, 1.0f), 12.0f);
+                AMMBLooksDispatchBlur2D(ce, bank, scratch->mip[0], scratch->tmp[0], scratch->mip[0], 1.0f, 0.0f, sig, 12.0f);
+                blur1 = scratch->mip[0];
+                blur2 = scratch->mip[0];
+            }
+
+            [ce setTexture:curTex atIndex:0];
+            [ce setTexture:blur1 atIndex:1];
+            [ce setTexture:blur2 atIndex:2];
+            [ce setTexture:nextTex atIndex:3];
+            [ce setBytes:&sp length:sizeof(sp) atIndex:0];
+            AMDGFDispatch2D(ce, bank.cpsSpatialComp, W, H);
+            swapTarget();
+        }
+        idx++;
+    }
+
+    [ce endEncoding];
+
+    // Final render pass: blend with origTex by Strength, convert Linear->sRGB if needed, write dstTex
+    MBLRunParams fp;
+    memset(&fp, 0, sizeof(fp));
+    fp.width = W;
+    fp.height = H;
+    fp.startIdx = 1;
+    fp.endIdx = 0; // no extra tools
+    fp.linearGamma = linearGamma ? 1u : 0u;
+    fp.isFinalPass = 1u;
+    fp.masterStrength = masterStrength;
+    fp.timeSec = timeSec;
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = dstTex;
+    rpd.colorAttachments[0].loadAction = state.blendEnabled ? MTLLoadActionLoad : MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (re) {
+        [re setRenderPipelineState:renderPSO];
+        [re setFragmentTexture:curTex atIndex:0];
+        [re setFragmentTexture:srcTex atIndex:1];
+        [re setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+    }
+
+    AMMBLooksReturnScratch(scratch);
+}
+
+// --- Procedural @2x Tool Icon Renderer (Matches AE Magic Bullet Looks Builder Thumbnails) ---
+
+static NSCache<NSNumber *, UIImage *> *gAMMBLooksIconCache = nil;
+
+static UIImage *MBLRenderToolIcon(uint32_t toolEnum) {
+    if (!gAMMBLooksIconCache) {
+        gAMMBLooksIconCache = [[NSCache alloc] init];
+        gAMMBLooksIconCache.countLimit = 64;
+    }
+    UIImage *cached = [gAMMBLooksIconCache objectForKey:@(toolEnum)];
+    if (cached) return cached;
+
+    CGSize sz = CGSizeMake(64.0, 64.0);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+    fmt.scale = 2.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+    UIImage *img = [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        CGRect r = CGRectMake(0, 0, 64, 64);
+        [[UIColor colorWithWhite:0.06 alpha:1.0] setFill];
+        CGContextFillRect(cg, r);
+
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        auto drawGrad = [&](CGRect rect, UIColor *c0, UIColor *c1, BOOL diag) {
+            NSArray *cols = @[(__bridge id)c0.CGColor, (__bridge id)c1.CGColor];
+            CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, NULL);
+            CGContextSaveGState(cg);
+            CGContextClipToRect(cg, rect);
+            CGContextDrawLinearGradient(cg, g, CGPointMake(rect.origin.x, rect.origin.y),
+                                        diag ? CGPointMake(CGRectGetMaxX(rect), CGRectGetMaxY(rect))
+                                             : CGPointMake(rect.origin.x, CGRectGetMaxY(rect)),
+                                        kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+            CGContextRestoreGState(cg);
+            CGGradientRelease(g);
+        };
+
+        auto drawSilhouette = [&](UIColor *fillCol) {
+            [fillCol setFill];
+            CGContextFillEllipseInRect(cg, CGRectMake(25, 11, 14, 15));
+            UIBezierPath *body = [UIBezierPath bezierPath];
+            [body moveToPoint:CGPointMake(12, 64)];
+            [body addLineToPoint:CGPointMake(15, 39)];
+            [body addQuadCurveToPoint:CGPointMake(25, 31) controlPoint:CGPointMake(16, 32)];
+            [body addLineToPoint:CGPointMake(39, 31)];
+            [body addQuadCurveToPoint:CGPointMake(49, 39) controlPoint:CGPointMake(48, 32)];
+            [body addLineToPoint:CGPointMake(52, 64)];
+            [body closePath];
+            [body fill];
+        };
+
+        auto drawLetter = [&](NSString *ch, UIColor *col, CGFloat fz) {
+            NSDictionary *attr = @{
+                NSFontAttributeName: [UIFont systemFontOfSize:fz weight:UIFontWeightBlack],
+                NSForegroundColorAttributeName: col
+            };
+            CGSize ts = [ch sizeWithAttributes:attr];
+            [ch drawAtPoint:CGPointMake((64.0 - ts.width) * 0.5, (64.0 - ts.height) * 0.5) withAttributes:attr];
+        };
+
+        switch (toolEnum) {
+            case 0: { // Exposure (iris blades)
+                [[UIColor colorWithWhite:0.42 alpha:1.0] setFill];
+                CGContextFillEllipseInRect(cg, CGRectMake(6, 6, 52, 52));
+                [[UIColor colorWithWhite:0.12 alpha:1.0] setStroke];
+                CGContextSetLineWidth(cg, 1.5);
+                for (int i = 0; i < 6; ++i) {
+                    CGFloat a = (CGFloat)i * (M_PI / 3.0);
+                    CGContextMoveToPoint(cg, 32 + cos(a)*10, 32 + sin(a)*10);
+                    CGContextAddLineToPoint(cg, 32 + cos(a+0.9)*26, 32 + sin(a+0.9)*26);
+                }
+                CGContextStrokePath(cg);
+                [[UIColor whiteColor] setFill];
+                CGContextFillEllipseInRect(cg, CGRectMake(22, 22, 20, 20));
+                break;
+            }
+            case 1: // Contrast
+                drawGrad(r, [UIColor whiteColor], [UIColor blackColor], YES);
+                break;
+            case 2: // Black & White
+                drawGrad(r, [UIColor colorWithWhite:0.86 alpha:1.0], [UIColor colorWithWhite:0.55 alpha:1.0], YES);
+                break;
+            case 3: // Gradient
+                drawGrad(r, [UIColor colorWithRed:0.46 green:0.25 blue:0.06 alpha:1.0], [UIColor colorWithWhite:0.85 alpha:1.0], NO);
+                break;
+            case 4: // Grad Exposure
+                drawGrad(r, [UIColor colorWithWhite:0.48 alpha:1.0], [UIColor colorWithWhite:0.22 alpha:1.0], NO);
+                drawLetter(@"G", [UIColor colorWithWhite:0.25 alpha:0.9], 38);
+                break;
+            case 5: // Spot Exposure
+                [[UIColor colorWithWhite:0.42 alpha:1.0] setFill];
+                CGContextFillRect(cg, r);
+                drawLetter(@"S", [UIColor colorWithWhite:0.22 alpha:0.9], 38);
+                break;
+            case 6: // Fill Light
+            case 7: // Spot Fill
+                drawGrad(r, [UIColor colorWithRed:0.78 green:0.89 blue:0.95 alpha:1.0], [UIColor colorWithRed:0.86 green:0.93 blue:0.97 alpha:1.0], NO);
+                drawSilhouette([UIColor colorWithWhite:0.16 alpha:1.0]);
+                break;
+            case 8: // Shadows/Highlights
+                [[UIColor whiteColor] setFill];
+                CGContextFillRect(cg, CGRectMake(0, 0, 64, 30));
+                [[UIColor colorWithWhite:0.12 alpha:1.0] setFill];
+                CGContextFillEllipseInRect(cg, CGRectMake(14, 16, 36, 36));
+                break;
+            case 9: { // Optical Diffusion (3x3 glowing window)
+                for (int gy = 0; gy < 3; ++gy) {
+                    for (int gx = 0; gx < 3; ++gx) {
+                        CGRect cell = CGRectMake(12 + gx * 14, 12 + gy * 14, 11, 11);
+                        [[UIColor colorWithWhite:1.0 alpha:0.25] setFill];
+                        CGContextFillRect(cg, CGRectInset(cell, -2, -2));
+                        [[UIColor whiteColor] setFill];
+                        CGContextFillRect(cg, cell);
+                    }
+                }
+                break;
+            }
+            case 10: // Star Filter
+            case 17: { // Anamorphic Flare
+                CGFloat cx = (toolEnum == 10) ? 20.0 : 22.0;
+                CGFloat cy = (toolEnum == 10) ? 20.0 : 24.0;
+                NSArray *cols = @[(__bridge id)[UIColor whiteColor].CGColor, (__bridge id)[UIColor clearColor].CGColor];
+                CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, NULL);
+                CGContextDrawRadialGradient(cg, g, CGPointMake(cx, cy), 0, CGPointMake(cx, cy), 14, 0);
+                CGGradientRelease(g);
+                break;
+            }
+            case 11: // Chromatic Aberration
+                [[UIColor whiteColor] setStroke];
+                CGContextSetLineWidth(cg, 3.0);
+                CGContextStrokeEllipseInRect(cg, CGRectMake(6, 6, 52, 52));
+                break;
+            case 12: { // Lens Vignette
+                NSArray *cols = @[(__bridge id)[UIColor colorWithWhite:0.65 alpha:1.0].CGColor, (__bridge id)[UIColor colorWithWhite:0.22 alpha:1.0].CGColor];
+                CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, NULL);
+                CGContextDrawRadialGradient(cg, g, CGPointMake(32, 32), 4, CGPointMake(32, 32), 44, kCGGradientDrawsAfterEndLocation);
+                CGGradientRelease(g);
+                break;
+            }
+            case 13: // Lens Distortion
+                [[UIColor colorWithWhite:0.45 alpha:1.0] setFill];
+                [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(8, 8, 48, 48) cornerRadius:16] fill];
+                [[UIColor blackColor] setFill];
+                CGContextFillEllipseInRect(cg, CGRectMake(17, 17, 30, 30));
+                break;
+            case 14: // Edge Softness
+            case 15: { // Swing-Tilt
+                for (int y = 0; y < 8; ++y) {
+                    for (int x = 0; x < 8; ++x) {
+                        if ((x + y) % 2 == 0) {
+                            [[UIColor whiteColor] setFill];
+                            CGContextFillRect(cg, CGRectMake(x * 8, y * 8, 8, 8));
+                        }
+                    }
+                }
+                break;
+            }
+            case 16: { // Haze/Flare (backlit venetian blinds silhouette matching AE screenshot)
+                [[UIColor whiteColor] setFill];
+                for (int b = 0; b < 7; ++b) {
+                    CGContextFillRect(cg, CGRectMake(4, 12 + b * 5, 56, 3));
+                }
+                drawGrad(CGRectMake(34, 24, 30, 34), [UIColor colorWithRed:0.35 green:0.20 blue:0.12 alpha:0.6], [UIColor colorWithRed:0.06 green:0.04 blue:0.03 alpha:0.9], YES);
+                drawSilhouette([UIColor colorWithWhite:0.04 alpha:1.0]);
+                break;
+            }
+            case 18: // Shutter Streak
+                drawGrad(CGRectMake(14, 0, 36, 30), [UIColor colorWithWhite:0.35 alpha:1.0], [UIColor blackColor], NO);
+                drawLetter(@"S", [UIColor whiteColor], 42);
+                break;
+            case 19: { // Colorista (3 wheels)
+                [[UIColor colorWithWhite:0.65 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(21, 9, 22, 22));
+                [[UIColor colorWithWhite:0.35 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(9, 31, 22, 22));
+                [[UIColor colorWithWhite:0.92 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(33, 31, 22, 22));
+                break;
+            }
+            case 20: // Clarity
+                [[UIColor colorWithWhite:0.86 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(8, 8, 48, 48));
+                [[UIColor colorWithWhite:0.45 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(18, 18, 28, 28));
+                drawLetter(@"C", [UIColor colorWithWhite:0.15 alpha:1.0], 28);
+                break;
+            case 21: // 4-Way Color
+                [[UIColor colorWithWhite:0.6 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(22, 6, 20, 20));
+                [[UIColor colorWithWhite:0.35 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(6, 22, 20, 20));
+                [[UIColor colorWithWhite:0.88 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(38, 22, 20, 20));
+                [[UIColor colorWithWhite:0.5 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(22, 38, 20, 20));
+                break;
+            case 22: // Hue/Saturation
+            case 25: { // Channel Mixer
+                for (int i = 0; i < 8; ++i) {
+                    CGFloat a0 = (CGFloat)i * (M_PI * 2.0 / 8.0);
+                    CGFloat a1 = a0 + (M_PI * 2.0 / 8.0);
+                    [[UIColor colorWithHue:(CGFloat)i / 8.0 saturation:0.85 brightness:0.95 alpha:1.0] setFill];
+                    UIBezierPath *seg = [UIBezierPath bezierPath];
+                    [seg moveToPoint:CGPointMake(32, 32)];
+                    [seg addArcWithCenter:CGPointMake(32, 32) radius:26 startAngle:a0 endAngle:a1 clockwise:YES];
+                    [seg closePath];
+                    [seg fill];
+                }
+                break;
+            }
+            case 27: // Channel Mixer (reuse wheel)
+                for (int i = 0; i < 8; ++i) {
+                    CGFloat a0 = (CGFloat)i * (M_PI * 2.0 / 8.0);
+                    CGFloat a1 = a0 + (M_PI * 2.0 / 8.0);
+                    [[UIColor colorWithHue:(CGFloat)i / 8.0 saturation:0.9 brightness:0.95 alpha:1.0] setFill];
+                    UIBezierPath *seg = [UIBezierPath bezierPath];
+                    [seg moveToPoint:CGPointMake(32, 32)];
+                    [seg addArcWithCenter:CGPointMake(32, 32) radius:26 startAngle:a0 endAngle:a1 clockwise:YES];
+                    [seg closePath];
+                    [seg fill];
+                }
+                break;
+            case 23: // Mojo II
+                [[UIColor colorWithWhite:0.78 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(7, 7, 50, 50));
+                [[UIColor colorWithRed:0.78 green:0.58 blue:0.44 alpha:1.0] setFill]; CGContextFillEllipseInRect(cg, CGRectMake(16, 16, 32, 32));
+                break;
+            case 24: // LUT
+                drawGrad(CGRectMake(10, 10, 44, 44), [UIColor colorWithRed:0.15 green:0.95 blue:0.65 alpha:1.0], [UIColor colorWithRed:0.95 green:0.20 blue:0.25 alpha:1.0], YES);
+                break;
+            case 26: // Color Remap
+                [[UIColor whiteColor] setFill]; CGContextFillRect(cg, CGRectMake(0, 0, 64, 21));
+                [[UIColor colorWithWhite:0.55 alpha:1.0] setFill]; CGContextFillRect(cg, CGRectMake(0, 21, 64, 22));
+                [[UIColor blackColor] setFill]; CGContextFillRect(cg, CGRectMake(0, 43, 64, 21));
+                break;
+            case 28: // Color Blend
+                drawGrad(r, [UIColor colorWithRed:1.0 green:0.86 blue:0.64 alpha:1.0], [UIColor colorWithRed:0.94 green:0.74 blue:0.46 alpha:1.0], YES);
+                break;
+            case 29: // Duotone
+                drawGrad(r, [UIColor colorWithRed:0.82 green:0.70 blue:0.58 alpha:1.0], [UIColor colorWithRed:0.18 green:0.32 blue:0.46 alpha:1.0], NO);
+                break;
+            case 30: { // S Curve
+                UIBezierPath *cur = [UIBezierPath bezierPath];
+                [cur moveToPoint:CGPointMake(6, 58)];
+                [cur addCurveToPoint:CGPointMake(58, 6) controlPoint1:CGPointMake(28, 52) controlPoint2:CGPointMake(24, 12)];
+                [[UIColor whiteColor] setStroke];
+                cur.lineWidth = 2.5;
+                [cur stroke];
+                break;
+            }
+            case 31: // Film Negative
+            case 33: // Film Print
+                [[UIColor colorWithWhite:(toolEnum == 31 ? 0.85 : 0.48) alpha:1.0] setFill];
+                CGContextFillEllipseInRect(cg, CGRectMake(6, 6, 52, 52));
+                [[UIColor colorWithRed:0.85 green:0.68 blue:0.12 alpha:1.0] setFill];
+                CGContextFillRect(cg, CGRectMake(14, 24, 36, 16));
+                break;
+            case 32: // Halation
+                [[UIColor colorWithRed:0.95 green:0.28 blue:0.10 alpha:1.0] setStroke];
+                CGContextSetLineWidth(cg, 5.0);
+                CGContextMoveToPoint(cg, 0, 24);
+                CGContextAddLineToPoint(cg, 34, 24);
+                CGContextAddLineToPoint(cg, 34, 64);
+                CGContextStrokePath(cg);
+                [[UIColor whiteColor] setStroke];
+                CGContextSetLineWidth(cg, 2.0);
+                CGContextMoveToPoint(cg, 0, 24);
+                CGContextAddLineToPoint(cg, 34, 24);
+                CGContextAddLineToPoint(cg, 34, 64);
+                CGContextStrokePath(cg);
+                break;
+            case 34: // Renoiser
+                [[UIColor colorWithWhite:0.25 alpha:1.0] setFill]; CGContextFillRect(cg, r);
+                [[UIColor colorWithWhite:0.86 alpha:1.0] setFill]; CGContextFillRect(cg, CGRectMake(14, 14, 36, 36));
+                break;
+            case 35: // Print Bleach Bypass
+                drawGrad(r, [UIColor colorWithRed:0.95 green:0.88 blue:0.65 alpha:1.0], [UIColor colorWithRed:0.25 green:0.20 blue:0.12 alpha:1.0], YES);
+                drawLetter(@"A", [UIColor colorWithRed:0.78 green:0.08 blue:0.08 alpha:1.0], 26);
+                break;
+            case 36: // 2-Strip Process
+                drawGrad(r, [UIColor colorWithRed:0.85 green:0.28 blue:0.30 alpha:1.0], [UIColor colorWithRed:0.35 green:0.78 blue:0.74 alpha:1.0], YES);
+                break;
+            case 37: // Telecine Net
+                drawGrad(r, [UIColor whiteColor], [UIColor blackColor], NO);
+                drawLetter(@"N", [UIColor colorWithWhite:0.15 alpha:1.0], 40);
+                break;
+            case 38: { // Shoulder
+                [[UIColor colorWithWhite:0.32 alpha:1.0] setFill];
+                CGContextFillRect(cg, CGRectMake(4, 38, 22, 22));
+                UIBezierPath *sh = [UIBezierPath bezierPath];
+                [sh moveToPoint:CGPointMake(4, 60)];
+                [sh addQuadCurveToPoint:CGPointMake(60, 34) controlPoint:CGPointMake(20, 36)];
+                [[UIColor whiteColor] setStroke];
+                sh.lineWidth = 2.5;
+                [sh stroke];
+                break;
+            }
+            default: {
+                drawGrad(r, [UIColor colorWithRed:0.88 green:0.52 blue:0.18 alpha:1.0], [UIColor colorWithRed:0.25 green:0.15 blue:0.10 alpha:1.0], YES);
+                break;
+            }
+        }
+        CGColorSpaceRelease(cs);
+    }];
+    if (img) [gAMMBLooksIconCache setObject:img forKey:@(toolEnum)];
+    return img;
+}
+
+// --- Magic Bullet Looks Builder Modal UI (AE Looks Builder Port for iPhone) ---
+
+static UIColor *MBLAccentColor(void) {
+    return [UIColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0]; // #F59E0B
+}
+
+static NSString *MBLFormatParamValue(const MBLParamDef &pd, float val) {
+    if (pd.kind == MBLParamSwitch) return (val > 0.5f) ? @"ON" : @"OFF";
+    if (pd.kind == MBLParamEnum && pd.choices) {
+        NSArray<NSString *> *opts = [[NSString stringWithUTF8String:pd.choices] componentsSeparatedByString:@"|"];
+        NSInteger idx = (NSInteger)llroundf(val);
+        if (idx >= 0 && idx < (NSInteger)opts.count) return opts[(NSUInteger)idx];
+    }
+    NSString *unit = pd.unit ? [NSString stringWithUTF8String:pd.unit] : @"";
+    if (pd.step >= 0.99f && fabsf(val - roundf(val)) < 0.01f) {
+        return [NSString stringWithFormat:@"%ld%@", (long)llroundf(val), unit];
+    }
+    if (pd.step < 0.02f) {
+        return [NSString stringWithFormat:@"%.2f%@", val, unit];
+    }
+    return [NSString stringWithFormat:@"%.1f%@", val, unit];
+}
+
+@interface AMMBLooksToolCell : UICollectionViewCell
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@end
+
+@implementation AMMBLooksToolCell
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.contentView.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1.0];
+        self.contentView.layer.cornerRadius = 8.0;
+        self.contentView.layer.borderWidth = 1.0;
+        self.contentView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+        self.contentView.clipsToBounds = YES;
+
+        _iconView = [[UIImageView alloc] init];
+        _iconView.contentMode = UIViewContentModeScaleAspectFill;
+        _iconView.clipsToBounds = YES;
+        _iconView.layer.cornerRadius = 4.0;
+        _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:_iconView];
+
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.font = AMThemeFont(10.0, UIFontWeightMedium);
+        _titleLabel.textColor = [UIColor colorWithWhite:0.90 alpha:1.0];
+        _titleLabel.textAlignment = NSTextAlignmentCenter;
+        _titleLabel.numberOfLines = 2;
+        _titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        _titleLabel.adjustsFontSizeToFitWidth = YES;
+        _titleLabel.minimumScaleFactor = 0.78;
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:_titleLabel];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_iconView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:5.0],
+            [_iconView.centerXAnchor constraintEqualToAnchor:self.contentView.centerXAnchor],
+            [_iconView.widthAnchor constraintEqualToConstant:44.0],
+            [_iconView.heightAnchor constraintEqualToConstant:44.0],
+            [_titleLabel.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:3.0],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:2.0],
+            [_titleLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-2.0],
+            [_titleLabel.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-3.0]
+        ]];
+    }
+    return self;
+}
+@end
+
+@interface AMMBLooksSectionHeader : UICollectionReusableView
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *chevronLabel;
+@property (nonatomic, copy) void (^onTap)(void);
+@end
+
+@implementation AMMBLooksSectionHeader
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithRed:0.15 green:0.16 blue:0.22 alpha:0.95];
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
+        _titleLabel.textColor = [UIColor whiteColor];
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_titleLabel];
+
+        _chevronLabel = [[UILabel alloc] init];
+        _chevronLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+        _chevronLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+        _chevronLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_chevronLabel];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_chevronLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:10.0],
+            [_chevronLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:_chevronLabel.trailingAnchor constant:6.0],
+            [_titleLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor]
+        ]];
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap)];
+        [self addGestureRecognizer:tap];
+    }
+    return self;
+}
+- (void)handleTap {
+    if (self.onTap) self.onTap();
+}
+@end
+
+@interface AMMBLooksBuilderVC : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate, UIDocumentPickerDelegate>
+@property (nonatomic, assign) int slotIndex;
+@property (nonatomic, copy) void (^onChainChanged)(void);
+@end
+
+@implementation AMMBLooksBuilderVC {
+    UIView *_sheetView;
+    NSLayoutConstraint *_sheetHeightConst;
+    BOOL _expanded;
+    NSInteger _activeTab; // 0 = Tools, 1 = Controls
+    NSInteger _selectedToolIdx;
+    BOOL _catCollapsed[4];
+    NSString *_searchText;
+
+    UIButton *_slotBtn;
+    UIButton *_expandBtn;
+    UIButton *_compareBtn;
+    UIButton *_tabToolsBtn;
+    UIButton *_tabControlsBtn;
+    UIScrollView *_chainScroll;
+    UIStackView *_chainStack;
+
+    UIView *_toolsContainer;
+    UISearchBar *_searchBar;
+    UICollectionView *_toolsCollection;
+
+    UIScrollView *_controlsScroll;
+    UIStackView *_controlsStack;
+    UILabel *_emptyControlsLbl;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    if (_slotIndex < 1 || _slotIndex > 32) _slotIndex = 1;
+    _selectedToolIdx = 0;
+    _expanded = NO;
+    _activeTab = 0;
+    _searchText = @"";
+
+    self.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+
+    UIView *tapDim = [[UIView alloc] init];
+    tapDim.backgroundColor = [UIColor clearColor];
+    tapDim.translatesAutoresizingMaskIntoConstraints = NO;
+    [tapDim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTapDone)]];
+    [self.view addSubview:tapDim];
+
+    _sheetView = [[UIView alloc] init];
+    _sheetView.backgroundColor = AMBgColor();
+    _sheetView.layer.cornerRadius = 18.0;
+    _sheetView.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    _sheetView.layer.borderWidth = 1.0;
+    _sheetView.layer.borderColor = AMBorderColor().CGColor;
+    _sheetView.clipsToBounds = YES;
+    _sheetView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_sheetView];
+
+    CGFloat sh = self.view.bounds.size.height > 100.0 ? self.view.bounds.size.height : 844.0;
+    _sheetHeightConst = [_sheetView.heightAnchor constraintEqualToConstant:round(sh * 0.58)];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [tapDim.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [tapDim.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [tapDim.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [tapDim.bottomAnchor constraintEqualToAnchor:_sheetView.topAnchor],
+        [_sheetView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_sheetView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_sheetView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        _sheetHeightConst
+    ]];
+
+    [self buildHeaderBar];
+    [self buildChainBar];
+    [self buildModeTabsAndContent];
+    [self reloadAllUI];
+}
+
+- (void)buildHeaderBar {
+    UIView *hdr = [[UIView alloc] init];
+    hdr.backgroundColor = AMInputSurfaceColor();
+    hdr.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheetView addSubview:hdr];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"LOOKS BUILDER";
+    title.font = AMThemeFont(12.5, UIFontWeightBold);
+    title.textColor = MBLAccentColor();
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [hdr addSubview:title];
+
+    auto mkHdrBtn = ^(NSString *txt, UIColor *bg, UIColor *fg, SEL sel) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:txt forState:UIControlStateNormal];
+        [b setTitleColor:fg forState:UIControlStateNormal];
+        b.titleLabel.font = AMThemeFont(11.0, UIFontWeightSemibold);
+        b.backgroundColor = bg;
+        b.layer.cornerRadius = 7.0;
+        b.contentEdgeInsets = UIEdgeInsetsMake(4, 8, 4, 8);
+        [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+        return b;
+    };
+
+    _slotBtn = mkHdrBtn([NSString stringWithFormat:@"Look %d \xE2\x96\xBE", _slotIndex], AMSurfaceColor(), [UIColor whiteColor], @selector(onTapSlot));
+    _compareBtn = mkHdrBtn(@"Compare", AMSurfaceColor(), [UIColor whiteColor], @selector(onCompareUp));
+    [_compareBtn addTarget:self action:@selector(onCompareDown) forControlEvents:UIControlEventTouchDown];
+    [_compareBtn addTarget:self action:@selector(onCompareUp) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+
+    UIButton *presetsBtn = mkHdrBtn(@"Presets", AMSurfaceColor(), [UIColor whiteColor], @selector(onTapPresets));
+    _expandBtn = mkHdrBtn(@"Full", AMSurfaceColor(), [UIColor whiteColor], @selector(onTapExpand));
+    UIButton *doneBtn = mkHdrBtn(@"Done", MBLAccentColor(), [UIColor blackColor], @selector(onTapDone));
+
+    UIStackView *rightStack = [[UIStackView alloc] initWithArrangedSubviews:@[_slotBtn, _compareBtn, presetsBtn, _expandBtn, doneBtn]];
+    rightStack.axis = UILayoutConstraintAxisHorizontal;
+    rightStack.spacing = 5.0;
+    rightStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [hdr addSubview:rightStack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [hdr.topAnchor constraintEqualToAnchor:_sheetView.topAnchor],
+        [hdr.leadingAnchor constraintEqualToAnchor:_sheetView.leadingAnchor],
+        [hdr.trailingAnchor constraintEqualToAnchor:_sheetView.trailingAnchor],
+        [hdr.heightAnchor constraintEqualToConstant:44.0],
+        [title.leadingAnchor constraintEqualToAnchor:hdr.leadingAnchor constant:12.0],
+        [title.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [rightStack.trailingAnchor constraintEqualToAnchor:hdr.trailingAnchor constant:-10.0],
+        [rightStack.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor]
+    ]];
+}
+
+- (void)buildChainBar {
+    UIView *bar = [[UIView alloc] init];
+    bar.backgroundColor = [UIColor colorWithRed:0.11 green:0.12 blue:0.18 alpha:1.0];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheetView addSubview:bar];
+
+    _chainScroll = [[UIScrollView alloc] init];
+    _chainScroll.showsHorizontalScrollIndicator = NO;
+    _chainScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:_chainScroll];
+
+    _chainStack = [[UIStackView alloc] init];
+    _chainStack.axis = UILayoutConstraintAxisHorizontal;
+    _chainStack.spacing = 6.0;
+    _chainStack.alignment = UIStackViewAlignmentCenter;
+    _chainStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [_chainScroll addSubview:_chainStack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:_sheetView.topAnchor constant:44.0],
+        [bar.leadingAnchor constraintEqualToAnchor:_sheetView.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:_sheetView.trailingAnchor],
+        [bar.heightAnchor constraintEqualToConstant:42.0],
+        [_chainScroll.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [_chainScroll.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+        [_chainScroll.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8.0],
+        [_chainScroll.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8.0],
+        [_chainStack.topAnchor constraintEqualToAnchor:_chainScroll.topAnchor constant:4.0],
+        [_chainStack.bottomAnchor constraintEqualToAnchor:_chainScroll.bottomAnchor constant:-4.0],
+        [_chainStack.leadingAnchor constraintEqualToAnchor:_chainScroll.leadingAnchor],
+        [_chainStack.trailingAnchor constraintEqualToAnchor:_chainScroll.trailingAnchor],
+        [_chainStack.heightAnchor constraintEqualToConstant:34.0]
+    ]];
+}
+
+- (void)buildModeTabsAndContent {
+    UIView *tabBar = [[UIView alloc] init];
+    tabBar.backgroundColor = AMInputSurfaceColor();
+    tabBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheetView addSubview:tabBar];
+
+    _tabToolsBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_tabToolsBtn setTitle:@"TOOLS (39)" forState:UIControlStateNormal];
+    _tabToolsBtn.titleLabel.font = AMThemeFont(12.0, UIFontWeightBold);
+    _tabToolsBtn.layer.cornerRadius = 7.0;
+    [_tabToolsBtn addTarget:self action:@selector(onTapToolsTab) forControlEvents:UIControlEventTouchUpInside];
+
+    _tabControlsBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_tabControlsBtn setTitle:@"CONTROLS" forState:UIControlStateNormal];
+    _tabControlsBtn.titleLabel.font = AMThemeFont(12.0, UIFontWeightBold);
+    _tabControlsBtn.layer.cornerRadius = 7.0;
+    [_tabControlsBtn addTarget:self action:@selector(onTapControlsTab) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *tabStack = [[UIStackView alloc] initWithArrangedSubviews:@[_tabToolsBtn, _tabControlsBtn]];
+    tabStack.axis = UILayoutConstraintAxisHorizontal;
+    tabStack.distribution = UIStackViewDistributionFillEqually;
+    tabStack.spacing = 6.0;
+    tabStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [tabBar addSubview:tabStack];
+
+    // Tools Drawer Container
+    _toolsContainer = [[UIView alloc] init];
+    _toolsContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheetView addSubview:_toolsContainer];
+
+    _searchBar = [[UISearchBar alloc] init];
+    _searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    _searchBar.placeholder = @"Search 39 Looks tools (Haze, Mojo, Halation...)";
+    _searchBar.delegate = self;
+    _searchBar.tintColor = MBLAccentColor();
+    if (@available(iOS 13.0, *)) {
+        _searchBar.searchTextField.textColor = [UIColor whiteColor];
+        _searchBar.searchTextField.font = AMThemeFont(12.0, UIFontWeightRegular);
+    }
+    _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [_toolsContainer addSubview:_searchBar];
+
+    UICollectionViewFlowLayout *fl = [[UICollectionViewFlowLayout alloc] init];
+    fl.minimumInteritemSpacing = 6.0;
+    fl.minimumLineSpacing = 6.0;
+    fl.sectionInset = UIEdgeInsetsMake(6, 8, 10, 8);
+    _toolsCollection = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:fl];
+    _toolsCollection.backgroundColor = [UIColor clearColor];
+    _toolsCollection.dataSource = self;
+    _toolsCollection.delegate = self;
+    _toolsCollection.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    [_toolsCollection registerClass:[AMMBLooksToolCell class] forCellWithReuseIdentifier:@"ToolCell"];
+    [_toolsCollection registerClass:[AMMBLooksSectionHeader class] forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"SecHdr"];
+    _toolsCollection.translatesAutoresizingMaskIntoConstraints = NO;
+    [_toolsContainer addSubview:_toolsCollection];
+
+    // Controls Container
+    _controlsScroll = [[UIScrollView alloc] init];
+    _controlsScroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    _controlsScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheetView addSubview:_controlsScroll];
+
+    _controlsStack = [[UIStackView alloc] init];
+    _controlsStack.axis = UILayoutConstraintAxisVertical;
+    _controlsStack.spacing = 8.0;
+    _controlsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [_controlsScroll addSubview:_controlsStack];
+
+    _emptyControlsLbl = [[UILabel alloc] init];
+    _emptyControlsLbl.text = @"Tap a tool in TOOLS or select one in the Tool Chain above to edit its parameters.";
+    _emptyControlsLbl.font = AMThemeFont(13.0, UIFontWeightMedium);
+    _emptyControlsLbl.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+    _emptyControlsLbl.numberOfLines = 0;
+    _emptyControlsLbl.textAlignment = NSTextAlignmentCenter;
+    _emptyControlsLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheetView addSubview:_emptyControlsLbl];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [tabBar.topAnchor constraintEqualToAnchor:_sheetView.topAnchor constant:86.0],
+        [tabBar.leadingAnchor constraintEqualToAnchor:_sheetView.leadingAnchor],
+        [tabBar.trailingAnchor constraintEqualToAnchor:_sheetView.trailingAnchor],
+        [tabBar.heightAnchor constraintEqualToConstant:36.0],
+        [tabStack.topAnchor constraintEqualToAnchor:tabBar.topAnchor constant:4.0],
+        [tabStack.bottomAnchor constraintEqualToAnchor:tabBar.bottomAnchor constant:-4.0],
+        [tabStack.leadingAnchor constraintEqualToAnchor:tabBar.leadingAnchor constant:10.0],
+        [tabStack.trailingAnchor constraintEqualToAnchor:tabBar.trailingAnchor constant:-10.0],
+
+        [_toolsContainer.topAnchor constraintEqualToAnchor:tabBar.bottomAnchor],
+        [_toolsContainer.leadingAnchor constraintEqualToAnchor:_sheetView.leadingAnchor],
+        [_toolsContainer.trailingAnchor constraintEqualToAnchor:_sheetView.trailingAnchor],
+        [_toolsContainer.bottomAnchor constraintEqualToAnchor:_sheetView.safeAreaLayoutGuide.bottomAnchor],
+
+        [_searchBar.topAnchor constraintEqualToAnchor:_toolsContainer.topAnchor],
+        [_searchBar.leadingAnchor constraintEqualToAnchor:_toolsContainer.leadingAnchor constant:4.0],
+        [_searchBar.trailingAnchor constraintEqualToAnchor:_toolsContainer.trailingAnchor constant:-4.0],
+        [_searchBar.heightAnchor constraintEqualToConstant:42.0],
+
+        [_toolsCollection.topAnchor constraintEqualToAnchor:_searchBar.bottomAnchor],
+        [_toolsCollection.leadingAnchor constraintEqualToAnchor:_toolsContainer.leadingAnchor],
+        [_toolsCollection.trailingAnchor constraintEqualToAnchor:_toolsContainer.trailingAnchor],
+        [_toolsCollection.bottomAnchor constraintEqualToAnchor:_toolsContainer.bottomAnchor],
+
+        [_controlsScroll.topAnchor constraintEqualToAnchor:tabBar.bottomAnchor],
+        [_controlsScroll.leadingAnchor constraintEqualToAnchor:_sheetView.leadingAnchor],
+        [_controlsScroll.trailingAnchor constraintEqualToAnchor:_sheetView.trailingAnchor],
+        [_controlsScroll.bottomAnchor constraintEqualToAnchor:_sheetView.safeAreaLayoutGuide.bottomAnchor],
+
+        [_controlsStack.topAnchor constraintEqualToAnchor:_controlsScroll.topAnchor constant:10.0],
+        [_controlsStack.bottomAnchor constraintEqualToAnchor:_controlsScroll.bottomAnchor constant:-20.0],
+        [_controlsStack.leadingAnchor constraintEqualToAnchor:_controlsScroll.leadingAnchor constant:12.0],
+        [_controlsStack.trailingAnchor constraintEqualToAnchor:_controlsScroll.trailingAnchor constant:-12.0],
+        [_controlsStack.widthAnchor constraintEqualToAnchor:_controlsScroll.widthAnchor constant:-24.0],
+
+        [_emptyControlsLbl.centerYAnchor constraintEqualToAnchor:_controlsScroll.centerYAnchor],
+        [_emptyControlsLbl.leadingAnchor constraintEqualToAnchor:_sheetView.leadingAnchor constant:24.0],
+        [_emptyControlsLbl.trailingAnchor constraintEqualToAnchor:_sheetView.trailingAnchor constant:-24.0]
+    ]];
+}
+
+- (void)reloadAllUI {
+    [_slotBtn setTitle:[NSString stringWithFormat:@"Look %d \xE2\x96\xBE", _slotIndex] forState:UIControlStateNormal];
+
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (chain.count == 0) _selectedToolIdx = -1;
+    else if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) _selectedToolIdx = (NSInteger)chain.count - 1;
+
+    _tabToolsBtn.backgroundColor = (_activeTab == 0) ? MBLAccentColor() : AMSurfaceColor();
+    [_tabToolsBtn setTitleColor:(_activeTab == 0) ? [UIColor blackColor] : [UIColor whiteColor] forState:UIControlStateNormal];
+    _tabControlsBtn.backgroundColor = (_activeTab == 1) ? MBLAccentColor() : AMSurfaceColor();
+    [_tabControlsBtn setTitleColor:(_activeTab == 1) ? [UIColor blackColor] : [UIColor whiteColor] forState:UIControlStateNormal];
+
+    _toolsContainer.hidden = (_activeTab != 0);
+    _controlsScroll.hidden = (_activeTab != 1 || _selectedToolIdx < 0);
+    _emptyControlsLbl.hidden = !(_activeTab == 1 && _selectedToolIdx < 0);
+
+    [self rebuildChainBar:chain];
+    if (_activeTab == 1) [self rebuildControlsPane:chain];
+}
+
+- (void)rebuildChainBar:(const MBLSlotChain &)chain {
+    for (UIView *v in [_chainStack.arrangedSubviews copy]) {
+        [_chainStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    for (uint32_t i = 0; i < chain.count && i < 16; ++i) {
+        const MBLToolDef *def = MBLFindToolByEnum(chain.tools[i].toolEnum);
+        if (!def) continue;
+        BOOL isSel = ((NSInteger)i == _selectedToolIdx);
+        BOOL bypassed = (chain.tools[i].bypassed != 0);
+
+        UIButton *pill = [UIButton buttonWithType:UIButtonTypeSystem];
+        NSString *prefix = bypassed ? @"\xE2\x97\x8B " : @"\xE2\x97\x8F ";
+        [pill setTitle:[NSString stringWithFormat:@"%@%s", prefix, def->name] forState:UIControlStateNormal];
+        pill.titleLabel.font = AMThemeFont(11.0, isSel ? UIFontWeightBold : UIFontWeightMedium);
+        pill.backgroundColor = isSel ? [MBLAccentColor() colorWithAlphaComponent:0.22] : AMSurfaceColor();
+        [pill setTitleColor:bypassed ? [UIColor colorWithWhite:0.55 alpha:1.0] : (isSel ? MBLAccentColor() : [UIColor whiteColor]) forState:UIControlStateNormal];
+        pill.layer.cornerRadius = 8.0;
+        pill.layer.borderWidth = 1.0;
+        pill.layer.borderColor = isSel ? MBLAccentColor().CGColor : AMBorderColor().CGColor;
+        pill.contentEdgeInsets = UIEdgeInsetsMake(4, 9, 4, 9);
+        pill.tag = (NSInteger)i;
+        [pill addTarget:self action:@selector(onTapChainPill:) forControlEvents:UIControlEventTouchUpInside];
+
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPressChainPill:)];
+        [pill addGestureRecognizer:lp];
+        [_chainStack addArrangedSubview:pill];
+    }
+
+    UIButton *addBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [addBtn setTitle:@"+ Add Tool" forState:UIControlStateNormal];
+    addBtn.titleLabel.font = AMThemeFont(11.0, UIFontWeightBold);
+    [addBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    addBtn.backgroundColor = AMAccentGreenColor();
+    addBtn.layer.cornerRadius = 8.0;
+    addBtn.contentEdgeInsets = UIEdgeInsetsMake(4, 10, 4, 10);
+    [addBtn addTarget:self action:@selector(onTapToolsTab) forControlEvents:UIControlEventTouchUpInside];
+    [_chainStack addArrangedSubview:addBtn];
+}
+
+- (void)rebuildControlsPane:(const MBLSlotChain &)chain {
+    for (UIView *v in [_controlsStack.arrangedSubviews copy]) {
+        [_controlsStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+
+    const MBLToolGPU &tool = chain.tools[_selectedToolIdx];
+    const MBLToolDef *def = MBLFindToolByEnum(tool.toolEnum);
+    if (!def) return;
+
+    // Tool header bar (name + power + reorder + reset + delete)
+    UIView *topCard = [[UIView alloc] init];
+    topCard.backgroundColor = AMSurfaceColor();
+    topCard.layer.cornerRadius = 10.0;
+    topCard.layer.borderWidth = 1.0;
+    topCard.layer.borderColor = AMBorderColor().CGColor;
+
+    UILabel *tTitle = [[UILabel alloc] init];
+    tTitle.text = [NSString stringWithUTF8String:def->name];
+    tTitle.font = AMThemeFont(14.0, UIFontWeightBold);
+    tTitle.textColor = [UIColor whiteColor];
+    tTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    [topCard addSubview:tTitle];
+
+    UILabel *tDesc = [[UILabel alloc] init];
+    tDesc.text = [NSString stringWithUTF8String:def->helpText];
+    tDesc.font = AMThemeFont(10.5, UIFontWeightRegular);
+    tDesc.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+    tDesc.numberOfLines = 2;
+    tDesc.translatesAutoresizingMaskIntoConstraints = NO;
+    [topCard addSubview:tDesc];
+
+    auto mkAct = ^(NSString *txt, UIColor *bg, UIColor *fg, SEL sel) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:txt forState:UIControlStateNormal];
+        [b setTitleColor:fg forState:UIControlStateNormal];
+        b.titleLabel.font = AMThemeFont(11.0, UIFontWeightBold);
+        b.backgroundColor = bg;
+        b.layer.cornerRadius = 6.0;
+        b.contentEdgeInsets = UIEdgeInsetsMake(4, 8, 4, 8);
+        [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+        return b;
+    };
+
+    UIButton *pwrBtn = mkAct(tool.bypassed ? @"OFF" : @"ON", tool.bypassed ? AMInputSurfaceColor() : AMAccentGreenColor(), tool.bypassed ? [UIColor lightGrayColor] : [UIColor blackColor], @selector(onToggleToolBypass));
+    UIButton *leftBtn = mkAct(@"\xE2\x97\x80", AMInputSurfaceColor(), [UIColor whiteColor], @selector(onMoveToolLeft));
+    UIButton *rightBtn = mkAct(@"\xE2\x96\xB6", AMInputSurfaceColor(), [UIColor whiteColor], @selector(onMoveToolRight));
+    UIButton *rstBtn = mkAct(@"Reset", AMInputSurfaceColor(), [UIColor whiteColor], @selector(onResetTool));
+    UIButton *delBtn = mkAct(@"\xE2\x9C\x95", [UIColor colorWithRed:0.65 green:0.18 blue:0.20 alpha:1.0], [UIColor whiteColor], @selector(onDeleteTool));
+
+    UIStackView *acts = [[UIStackView alloc] initWithArrangedSubviews:@[pwrBtn, leftBtn, rightBtn, rstBtn, delBtn]];
+    acts.axis = UILayoutConstraintAxisHorizontal;
+    acts.spacing = 5.0;
+    acts.translatesAutoresizingMaskIntoConstraints = NO;
+    [topCard addSubview:acts];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [tTitle.topAnchor constraintEqualToAnchor:topCard.topAnchor constant:8.0],
+        [tTitle.leadingAnchor constraintEqualToAnchor:topCard.leadingAnchor constant:10.0],
+        [acts.centerYAnchor constraintEqualToAnchor:tTitle.centerYAnchor],
+        [acts.trailingAnchor constraintEqualToAnchor:topCard.trailingAnchor constant:-10.0],
+        [tDesc.topAnchor constraintEqualToAnchor:tTitle.bottomAnchor constant:4.0],
+        [tDesc.leadingAnchor constraintEqualToAnchor:topCard.leadingAnchor constant:10.0],
+        [tDesc.trailingAnchor constraintEqualToAnchor:topCard.trailingAnchor constant:-10.0],
+        [tDesc.bottomAnchor constraintEqualToAnchor:topCard.bottomAnchor constant:-8.0]
+    ]];
+    [_controlsStack addArrangedSubview:topCard];
+
+    // Parameters
+    for (int pi = 0; pi < def->paramCount && pi < 16; ++pi) {
+        const MBLParamDef &pd = def->params[pi];
+        if (pd.heading) {
+            UILabel *hLbl = [[UILabel alloc] init];
+            hLbl.text = [[NSString stringWithUTF8String:pd.heading] uppercaseString];
+            hLbl.font = AMThemeFont(10.5, UIFontWeightBold);
+            hLbl.textColor = MBLAccentColor();
+            [_controlsStack addArrangedSubview:hLbl];
+        }
+
+        if (pd.kind == MBLParamColorR && pi + 2 < def->paramCount) {
+            UIView *cRow = [[UIView alloc] init];
+            cRow.backgroundColor = AMSurfaceColor();
+            cRow.layer.cornerRadius = 9.0;
+            UILabel *cLbl = [[UILabel alloc] init];
+            cLbl.text = @"Color Swatch";
+            cLbl.font = AMThemeFont(12.0, UIFontWeightSemibold);
+            cLbl.textColor = [UIColor whiteColor];
+            cLbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [cRow addSubview:cLbl];
+
+            UIButton *sw = [UIButton buttonWithType:UIButtonTypeCustom];
+            sw.backgroundColor = [UIColor colorWithRed:fminf(fmaxf(tool.p[pi], 0.0f), 1.0f)
+                                                 green:fminf(fmaxf(tool.p[pi + 1], 0.0f), 1.0f)
+                                                  blue:fminf(fmaxf(tool.p[pi + 2], 0.0f), 1.0f)
+                                                 alpha:1.0];
+            sw.layer.cornerRadius = 7.0;
+            sw.layer.borderWidth = 1.5;
+            sw.layer.borderColor = [UIColor whiteColor].CGColor;
+            sw.tag = 5000 + pi;
+            [sw addTarget:self action:@selector(onTapColorSwatch:) forControlEvents:UIControlEventTouchUpInside];
+            sw.translatesAutoresizingMaskIntoConstraints = NO;
+            [cRow addSubview:sw];
+
+            [NSLayoutConstraint activateConstraints:@[
+                [cRow.heightAnchor constraintEqualToConstant:38.0],
+                [cLbl.leadingAnchor constraintEqualToAnchor:cRow.leadingAnchor constant:10.0],
+                [cLbl.centerYAnchor constraintEqualToAnchor:cRow.centerYAnchor],
+                [sw.trailingAnchor constraintEqualToAnchor:cRow.trailingAnchor constant:-10.0],
+                [sw.centerYAnchor constraintEqualToAnchor:cRow.centerYAnchor],
+                [sw.widthAnchor constraintEqualToConstant:52.0],
+                [sw.heightAnchor constraintEqualToConstant:24.0]
+            ]];
+            [_controlsStack addArrangedSubview:cRow];
+        }
+
+        if (pd.kind == MBLParamSwitch) {
+            UIView *row = [[UIView alloc] init];
+            row.backgroundColor = AMSurfaceColor();
+            row.layer.cornerRadius = 9.0;
+            UILabel *lbl = [[UILabel alloc] init];
+            lbl.text = [NSString stringWithUTF8String:pd.name];
+            lbl.font = AMThemeFont(12.0, UIFontWeightMedium);
+            lbl.textColor = [UIColor whiteColor];
+            lbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:lbl];
+
+            UISwitch *sw = [[UISwitch alloc] init];
+            sw.on = (tool.p[pi] > 0.5f);
+            sw.onTintColor = MBLAccentColor();
+            sw.tag = 1000 + pi;
+            [sw addTarget:self action:@selector(onSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+            sw.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:sw];
+
+            [NSLayoutConstraint activateConstraints:@[
+                [row.heightAnchor constraintEqualToConstant:40.0],
+                [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:10.0],
+                [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+                [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-10.0],
+                [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
+            ]];
+            [_controlsStack addArrangedSubview:row];
+        } else if (pd.kind == MBLParamEnum) {
+            UIView *row = [[UIView alloc] init];
+            row.backgroundColor = AMSurfaceColor();
+            row.layer.cornerRadius = 9.0;
+            UILabel *lbl = [[UILabel alloc] init];
+            lbl.text = [NSString stringWithUTF8String:pd.name];
+            lbl.font = AMThemeFont(12.0, UIFontWeightMedium);
+            lbl.textColor = [UIColor whiteColor];
+            lbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:lbl];
+
+            UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+            [btn setTitle:[NSString stringWithFormat:@"%@ \xE2\x96\xBE", MBLFormatParamValue(pd, tool.p[pi])] forState:UIControlStateNormal];
+            [btn setTitleColor:MBLAccentColor() forState:UIControlStateNormal];
+            btn.titleLabel.font = AMThemeFont(11.5, UIFontWeightSemibold);
+            btn.backgroundColor = AMInputSurfaceColor();
+            btn.layer.cornerRadius = 7.0;
+            btn.contentEdgeInsets = UIEdgeInsetsMake(4, 10, 4, 10);
+            btn.tag = 2000 + pi;
+            [btn addTarget:self action:@selector(onTapEnumButton:) forControlEvents:UIControlEventTouchUpInside];
+            btn.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:btn];
+
+            [NSLayoutConstraint activateConstraints:@[
+                [row.heightAnchor constraintEqualToConstant:40.0],
+                [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:10.0],
+                [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+                [btn.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-10.0],
+                [btn.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
+            ]];
+            [_controlsStack addArrangedSubview:row];
+        } else {
+            UIView *row = [[UIView alloc] init];
+            row.backgroundColor = AMSurfaceColor();
+            row.layer.cornerRadius = 9.0;
+
+            UILabel *lbl = [[UILabel alloc] init];
+            lbl.text = [NSString stringWithUTF8String:pd.name];
+            lbl.font = AMThemeFont(12.0, UIFontWeightMedium);
+            lbl.textColor = [UIColor whiteColor];
+            lbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:lbl];
+
+            UIButton *valBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+            [valBtn setTitle:MBLFormatParamValue(pd, tool.p[pi]) forState:UIControlStateNormal];
+            [valBtn setTitleColor:MBLAccentColor() forState:UIControlStateNormal];
+            valBtn.titleLabel.font = AMThemeFont(11.5, UIFontWeightBold);
+            valBtn.backgroundColor = AMInputSurfaceColor();
+            valBtn.layer.cornerRadius = 6.0;
+            valBtn.contentEdgeInsets = UIEdgeInsetsMake(2, 7, 2, 7);
+            valBtn.tag = 3000 + pi;
+            [valBtn addTarget:self action:@selector(onTapValuePill:) forControlEvents:UIControlEventTouchUpInside];
+            valBtn.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:valBtn];
+
+            UISlider *sl = [[UISlider alloc] init];
+            sl.minimumValue = pd.minVal;
+            sl.maximumValue = pd.maxVal;
+            sl.value = tool.p[pi];
+            sl.minimumTrackTintColor = MBLAccentColor();
+            sl.maximumTrackTintColor = AMInputSurfaceColor();
+            sl.tag = 4000 + pi;
+            [sl addTarget:self action:@selector(onSliderDrag:) forControlEvents:UIControlEventValueChanged];
+            [sl addTarget:self action:@selector(onSliderEnd:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+            UITapGestureRecognizer *dbl = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onSliderDoubleTap:)];
+            dbl.numberOfTapsRequired = 2;
+            [sl addGestureRecognizer:dbl];
+            sl.translatesAutoresizingMaskIntoConstraints = NO;
+            [row addSubview:sl];
+
+            [NSLayoutConstraint activateConstraints:@[
+                [lbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:7.0],
+                [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:10.0],
+                [valBtn.centerYAnchor constraintEqualToAnchor:lbl.centerYAnchor],
+                [valBtn.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-10.0],
+                [sl.topAnchor constraintEqualToAnchor:lbl.bottomAnchor constant:2.0],
+                [sl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:10.0],
+                [sl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-10.0],
+                [sl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-6.0]
+            ]];
+            [_controlsStack addArrangedSubview:row];
+        }
+    }
+}
+
+#pragma mark - Actions & Live Redraw
+
+- (void)commitToolParam:(int)pi value:(float)val persist:(BOOL)persist {
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    if (pi < 0 || pi >= 16) return;
+    const MBLToolDef *def = MBLFindToolByEnum(chain.tools[_selectedToolIdx].toolEnum);
+    if (!def || pi >= def->paramCount) return;
+    if (val < def->params[pi].minVal) val = def->params[pi].minVal;
+    if (val > def->params[pi].maxVal) val = def->params[pi].maxVal;
+    chain.tools[_selectedToolIdx].p[pi] = val;
+    MBLSetSlotChain(_slotIndex, chain, persist);
+    if (persist) AMForceImmediatePreviewRedraw();
+    else AMRequestCoalescedPreviewRedraw();
+    if (self.onChainChanged) self.onChainChanged();
+}
+
+- (void)onSliderDrag:(UISlider *)sl {
+    int pi = (int)(sl.tag - 4000);
+    [self commitToolParam:pi value:sl.value persist:NO];
+    UIButton *pill = (UIButton *)[sl.superview viewWithTag:3000 + pi];
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (pill && _selectedToolIdx >= 0 && _selectedToolIdx < (NSInteger)chain.count) {
+        const MBLToolDef *def = MBLFindToolByEnum(chain.tools[_selectedToolIdx].toolEnum);
+        if (def && pi >= 0 && pi < def->paramCount) {
+            [pill setTitle:MBLFormatParamValue(def->params[pi], sl.value) forState:UIControlStateNormal];
+        }
+    }
+}
+
+- (void)onSliderEnd:(UISlider *)sl {
+    int pi = (int)(sl.tag - 4000);
+    [self commitToolParam:pi value:sl.value persist:YES];
+}
+
+- (void)onSliderDoubleTap:(UITapGestureRecognizer *)gr {
+    UISlider *sl = (UISlider *)gr.view;
+    int pi = (int)(sl.tag - 4000);
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    const MBLToolDef *def = MBLFindToolByEnum(chain.tools[_selectedToolIdx].toolEnum);
+    if (!def || pi < 0 || pi >= def->paramCount) return;
+    float defV = def->params[pi].defVal;
+    sl.value = defV;
+    [self commitToolParam:pi value:defV persist:YES];
+    [self reloadAllUI];
+}
+
+- (void)onSwitchChanged:(UISwitch *)sw {
+    int pi = (int)(sw.tag - 1000);
+    [self commitToolParam:pi value:(sw.isOn ? 1.0f : 0.0f) persist:YES];
+}
+
+- (void)onTapValuePill:(UIButton *)btn {
+    int pi = (int)(btn.tag - 3000);
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    const MBLToolDef *def = MBLFindToolByEnum(chain.tools[_selectedToolIdx].toolEnum);
+    if (!def || pi < 0 || pi >= def->paramCount) return;
+    const MBLParamDef &pd = def->params[pi];
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithUTF8String:pd.name]
+                                                                message:[NSString stringWithFormat:@"Range %.2f to %.2f", pd.minVal, pd.maxVal]
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        tf.text = [NSString stringWithFormat:@"%.3f", chain.tools[_selectedToolIdx].p[pi]];
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Reset Default" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        [self commitToolParam:pi value:pd.defVal persist:YES];
+        [self reloadAllUI];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Apply" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        float v = [ac.textFields.firstObject.text floatValue];
+        [self commitToolParam:pi value:v persist:YES];
+        [self reloadAllUI];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onTapEnumButton:(UIButton *)btn {
+    int pi = (int)(btn.tag - 2000);
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    const MBLToolDef *def = MBLFindToolByEnum(chain.tools[_selectedToolIdx].toolEnum);
+    if (!def || pi < 0 || pi >= def->paramCount || !def->params[pi].choices) return;
+
+    NSArray<NSString *> *opts = [[NSString stringWithUTF8String:def->params[pi].choices] componentsSeparatedByString:@"|"];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithUTF8String:def->params[pi].name]
+                                                                message:nil
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSInteger i = 0; i < (NSInteger)opts.count; ++i) {
+        [ac addAction:[UIAlertAction actionWithTitle:opts[(NSUInteger)i] style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            [self commitToolParam:pi value:(float)i persist:YES];
+            [self reloadAllUI];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onTapColorSwatch:(UIButton *)btn {
+    int pi = (int)(btn.tag - 5000);
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Quick Tint Swatch" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    struct { const char *name; float r, g, b; } swatches[] = {
+        {"Warm Amber Flare", 1.0f, 0.72f, 0.50f},
+        {"Golden Sun", 1.0f, 0.85f, 0.45f},
+        {"Anamorphic Cyan-Blue", 0.25f, 0.65f, 1.0f},
+        {"Crimson Halation", 1.0f, 0.24f, 0.08f},
+        {"Clean White", 1.0f, 1.0f, 1.0f},
+        {"Cool Steel", 0.45f, 0.68f, 0.95f},
+        {"Emerald Tint", 0.28f, 0.85f, 0.58f}
+    };
+    for (int s = 0; s < 7; ++s) {
+        float rr = swatches[s].r, gg = swatches[s].g, bb = swatches[s].b;
+        [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithUTF8String:swatches[s].name] style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            [self commitToolParam:pi value:rr persist:NO];
+            [self commitToolParam:pi + 1 value:gg persist:NO];
+            [self commitToolParam:pi + 2 value:bb persist:YES];
+            [self reloadAllUI];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onTapChainPill:(UIButton *)btn {
+    _selectedToolIdx = btn.tag;
+    _activeTab = 1;
+    [self reloadAllUI];
+}
+
+- (void)onLongPressChainPill:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    NSInteger idx = gr.view.tag;
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (idx >= 0 && idx < (NSInteger)chain.count) {
+        chain.tools[idx].bypassed = chain.tools[idx].bypassed ? 0u : 1u;
+        MBLSetSlotChain(_slotIndex, chain, YES);
+        AMForceImmediatePreviewRedraw();
+        [self reloadAllUI];
+    }
+}
+
+- (void)onToggleToolBypass {
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    chain.tools[_selectedToolIdx].bypassed = chain.tools[_selectedToolIdx].bypassed ? 0u : 1u;
+    MBLSetSlotChain(_slotIndex, chain, YES);
+    AMForceImmediatePreviewRedraw();
+    [self reloadAllUI];
+}
+
+- (void)onMoveToolLeft {
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx <= 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    MBLToolGPU tmp = chain.tools[_selectedToolIdx];
+    chain.tools[_selectedToolIdx] = chain.tools[_selectedToolIdx - 1];
+    chain.tools[_selectedToolIdx - 1] = tmp;
+    _selectedToolIdx--;
+    MBLSetSlotChain(_slotIndex, chain, YES);
+    AMForceImmediatePreviewRedraw();
+    [self reloadAllUI];
+}
+
+- (void)onMoveToolRight {
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count - 1) return;
+    MBLToolGPU tmp = chain.tools[_selectedToolIdx];
+    chain.tools[_selectedToolIdx] = chain.tools[_selectedToolIdx + 1];
+    chain.tools[_selectedToolIdx + 1] = tmp;
+    _selectedToolIdx++;
+    MBLSetSlotChain(_slotIndex, chain, YES);
+    AMForceImmediatePreviewRedraw();
+    [self reloadAllUI];
+}
+
+- (void)onResetTool {
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    MBLInitToolDefaults(&chain.tools[_selectedToolIdx], chain.tools[_selectedToolIdx].toolEnum);
+    MBLSetSlotChain(_slotIndex, chain, YES);
+    AMForceImmediatePreviewRedraw();
+    [self reloadAllUI];
+}
+
+- (void)onDeleteTool {
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (_selectedToolIdx < 0 || _selectedToolIdx >= (NSInteger)chain.count) return;
+    for (uint32_t i = (uint32_t)_selectedToolIdx; i + 1 < chain.count; ++i) {
+        chain.tools[i] = chain.tools[i + 1];
+    }
+    chain.count--;
+    if (chain.count == 0) _selectedToolIdx = -1;
+    else if (_selectedToolIdx >= (NSInteger)chain.count) _selectedToolIdx = (NSInteger)chain.count - 1;
+    MBLSetSlotChain(_slotIndex, chain, YES);
+    AMForceImmediatePreviewRedraw();
+    if (self.onChainChanged) self.onChainChanged();
+    [self reloadAllUI];
+}
+
+- (void)onCompareDown {
+    gAMMBLooksCompareBypass = YES;
+    _compareBtn.backgroundColor = MBLAccentColor();
+    [_compareBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    AMForceImmediatePreviewRedraw();
+}
+
+- (void)onCompareUp {
+    if (!gAMMBLooksCompareBypass) return;
+    gAMMBLooksCompareBypass = NO;
+    _compareBtn.backgroundColor = AMSurfaceColor();
+    [_compareBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    AMForceImmediatePreviewRedraw();
+}
+
+- (void)onTapSlot {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Select Look Slot" message:@"Match the Look Slot dropdown on your layer." preferredStyle:UIAlertControllerStyleActionSheet];
+    for (int s = 1; s <= 12; ++s) {
+        MBLSlotChain sc = MBLGetSlotSnapshot(s);
+        NSString *t = [NSString stringWithFormat:@"Look %d (%u tools)", s, sc.count];
+        [ac addAction:[UIAlertAction actionWithTitle:t style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            self->_slotIndex = s;
+            self->_selectedToolIdx = 0;
+            [self reloadAllUI];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onTapPresets {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Magic Bullet Looks Presets" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSString *> *fac = MBLFactoryPresetNames();
+    for (NSInteger i = 0; i < (NSInteger)fac.count; ++i) {
+        [ac addAction:[UIAlertAction actionWithTitle:fac[(NSUInteger)i] style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            MBLSlotChain nc = MBLBuildFactoryPreset(i);
+            MBLSetSlotChain(self->_slotIndex, nc, YES);
+            self->_selectedToolIdx = (nc.count > 0) ? 0 : -1;
+            self->_activeTab = 1;
+            AMForceImmediatePreviewRedraw();
+            if (self.onChainChanged) self.onChainChanged();
+            [self reloadAllUI];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save Current as Preset..." style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        [self promptSavePreset];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Load Saved / Import .rgx..." style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        [self promptLoadOrImportPreset];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Reset All Tools" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
+        MBLSlotChain empty;
+        memset(&empty, 0, sizeof(empty));
+        MBLSetSlotChain(self->_slotIndex, empty, YES);
+        self->_selectedToolIdx = -1;
+        AMForceImmediatePreviewRedraw();
+        if (self.onChainChanged) self.onChainChanged();
+        [self reloadAllUI];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)promptSavePreset {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Save Custom Look" message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Preset name";
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *name = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!name.length) return;
+        MBLSlotChain snap = MBLGetSlotSnapshot(self->_slotIndex);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:MBLSerializeChainToDict(snap) options:NSJSONWritingPrettyPrinted error:nil];
+        if (json) {
+            NSString *safe = [[name componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]] componentsJoinedByString:@"_"];
+            [json writeToFile:[MBLPresetsDir() stringByAppendingPathComponent:[safe stringByAppendingPathExtension:@"json"]] atomically:YES];
+        }
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)promptLoadOrImportPreset {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Load / Import Look" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:MBLPresetsDir() error:nil];
+    for (NSString *f in files) {
+        if (![f.pathExtension isEqualToString:@"json"]) continue;
+        [ac addAction:[UIAlertAction actionWithTitle:f.stringByDeletingPathExtension style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            NSData *d = [NSData dataWithContentsOfFile:[MBLPresetsDir() stringByAppendingPathComponent:f]];
+            MBLSlotChain nc;
+            if (MBLParseAnyLookJSONData(d, &nc)) {
+                MBLSetSlotChain(self->_slotIndex, nc, YES);
+                self->_selectedToolIdx = (nc.count > 0) ? 0 : -1;
+                AMForceImmediatePreviewRedraw();
+                if (self.onChainChanged) self.onChainChanged();
+                [self reloadAllUI];
+            }
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Import AE .rgx / .json from Files..." style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        UIDocumentPickerViewController *dp = nil;
+        if (@available(iOS 14.0, *)) {
+            dp = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            dp = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.item"] inMode:UIDocumentPickerModeImport];
+#pragma clang diagnostic pop
+        }
+        dp.delegate = self;
+        [self presentViewController:dp animated:YES completion:nil];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *u = urls.firstObject;
+    if (!u) return;
+    NSData *d = [NSData dataWithContentsOfURL:u];
+    MBLSlotChain nc;
+    if (MBLParseAnyLookJSONData(d, &nc)) {
+        MBLSetSlotChain(_slotIndex, nc, YES);
+        _selectedToolIdx = (nc.count > 0) ? 0 : -1;
+        _activeTab = 1;
+        AMForceImmediatePreviewRedraw();
+        if (self.onChainChanged) self.onChainChanged();
+        [self reloadAllUI];
+    }
+}
+
+- (void)onTapExpand {
+    _expanded = !_expanded;
+    CGFloat sh = self.view.bounds.size.height > 100.0 ? self.view.bounds.size.height : 844.0;
+    _sheetHeightConst.constant = round(sh * (_expanded ? 0.88 : 0.58));
+    [_expandBtn setTitle:(_expanded ? @"Split" : @"Full") forState:UIControlStateNormal];
+    [UIView animateWithDuration:0.22 animations:^{
+        [self.view layoutIfNeeded];
+    }];
+}
+
+- (void)onTapToolsTab {
+    _activeTab = 0;
+    [self reloadAllUI];
+}
+
+- (void)onTapControlsTab {
+    _activeTab = 1;
+    [self reloadAllUI];
+}
+
+- (void)onTapDone {
+    gAMMBLooksCompareBypass = NO;
+    MBLSaveSlotAsync(_slotIndex);
+    if (self.onChainChanged) self.onChainChanged();
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+#pragma mark - UISearchBarDelegate
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+    (void)searchBar;
+    _searchText = searchText ?: @"";
+    [_toolsCollection reloadData];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    [searchBar resignFirstResponder];
+}
+
+#pragma mark - UICollectionViewDataSource & FlowLayout
+
+- (NSArray<NSNumber *> *)toolsForSection:(NSInteger)section {
+    NSMutableArray<NSNumber *> *res = [NSMutableArray array];
+    NSString *q = [_searchText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    for (int i = 0; i < kMBLToolCount; ++i) {
+        if ((NSInteger)kMBLTools[i].category != section) continue;
+        if (q.length > 0) {
+            NSString *n = [NSString stringWithUTF8String:kMBLTools[i].name];
+            NSString *tid = [NSString stringWithUTF8String:kMBLTools[i].toolId];
+            if ([n rangeOfString:q options:NSCaseInsensitiveSearch].location == NSNotFound &&
+                [tid rangeOfString:q options:NSCaseInsensitiveSearch].location == NSNotFound) {
+                continue;
+            }
+        }
+        [res addObject:@(i)];
+    }
+    return res;
+}
+
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView {
+    (void)collectionView;
+    return 4;
+}
+
+- (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
+    (void)collectionView;
+    if (_catCollapsed[section] && _searchText.length == 0) return 0;
+    return (NSInteger)[self toolsForSection:section].count;
+}
+
+- (__kindof UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    AMMBLooksToolCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"ToolCell" forIndexPath:indexPath];
+    NSArray<NSNumber *> *arr = [self toolsForSection:indexPath.section];
+    int tIdx = arr[(NSUInteger)indexPath.item].intValue;
+    cell.iconView.image = MBLRenderToolIcon((uint32_t)tIdx);
+    cell.titleLabel.text = [NSString stringWithUTF8String:kMBLTools[tIdx].name];
+    return cell;
+}
+
+- (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView viewForSupplementaryElementOfKind:(NSString *)kind atIndexPath:(NSIndexPath *)indexPath {
+    if (![kind isEqualToString:UICollectionElementKindSectionHeader]) return [[UICollectionReusableView alloc] init];
+    AMMBLooksSectionHeader *hdr = [collectionView dequeueReusableSupplementaryViewOfKind:kind withReuseIdentifier:@"SecHdr" forIndexPath:indexPath];
+    static NSString *const kSecNames[4] = { @"Selective", @"Camera", @"Color Correction", @"Film" };
+    hdr.titleLabel.text = kSecNames[indexPath.section];
+    BOOL col = _catCollapsed[indexPath.section] && _searchText.length == 0;
+    hdr.chevronLabel.text = col ? @"\xE2\x96\xB6" : @"\xE2\x96\xBC";
+    NSInteger sec = indexPath.section;
+    __weak typeof(self) weakSelf = self;
+    hdr.onTap = ^{
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s->_catCollapsed[sec] = !s->_catCollapsed[sec];
+        [s->_toolsCollection reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)sec]];
+    };
+    return hdr;
+}
+
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)collectionViewLayout referenceSizeForHeaderInSection:(NSInteger)section {
+    (void)collectionViewLayout;
+    if (_searchText.length > 0 && [self toolsForSection:section].count == 0) return CGSizeZero;
+    return CGSizeMake(collectionView.bounds.size.width, 28.0);
+}
+
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)collectionViewLayout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
+    (void)collectionViewLayout;
+    (void)indexPath;
+    CGFloat w = collectionView.bounds.size.width;
+    if (w < 100.0) w = 375.0;
+    NSInteger cols = (w >= 480.0) ? 6 : 5;
+    CGFloat itemW = floor((w - 16.0 - (cols - 1) * 6.0) / (CGFloat)cols);
+    return CGSizeMake(itemW, 78.0);
+}
+
+- (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    (void)collectionView;
+    NSArray<NSNumber *> *arr = [self toolsForSection:indexPath.section];
+    if (indexPath.item >= (NSInteger)arr.count) return;
+    uint32_t tEnum = (uint32_t)arr[(NSUInteger)indexPath.item].intValue;
+
+    MBLSlotChain chain = MBLGetSlotSnapshot(_slotIndex);
+    if (chain.count >= 16) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Tool Chain Full" message:@"Maximum 16 tools per Look slot. Delete a tool or switch Look Slot." preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+    MBLToolGPU nt;
+    MBLInitToolDefaults(&nt, tEnum);
+    chain.tools[chain.count] = nt;
+    _selectedToolIdx = (NSInteger)chain.count;
+    chain.count++;
+    MBLSetSlotChain(_slotIndex, chain, YES);
+    _activeTab = 1;
+    AMForceImmediatePreviewRedraw();
+    if (self.onChainChanged) self.onChainChanged();
+    [self reloadAllUI];
+}
+
+@end
+
+// --- Native Inspector "Look -> Edit..." Row Integration (_TtC12AlightMotion24UserParamTableController) ---
+
+static const NSInteger kAMMBLooksEditBtnTag = 0x4D424C31;
+static IMP gOrigUserParamCellForRow = NULL;
+static IMP gOrigUserParamWillSelectRow = NULL;
+
+static int MBLResolveSlotFromTableView(UITableView *tv) {
+    if (!tv) return (int)gAMMBLooksLastActiveSlot;
+    NSInteger sections = tv.numberOfSections;
+    for (NSInteger s = 0; s < sections; ++s) {
+        NSInteger rows = [tv numberOfRowsInSection:s];
+        for (NSInteger r = 0; r < rows; ++r) {
+            UITableViewCell *c = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:r inSection:s]];
+            if (!c) continue;
+            if ([c respondsToSelector:@selector(paramNameLabel)] && [c respondsToSelector:@selector(dropdownView)]) {
+                UILabel *nl = ((UILabel *(*)(id, SEL))objc_msgSend)(c, @selector(paramNameLabel));
+                UIButton *db = ((UIButton *(*)(id, SEL))objc_msgSend)(c, @selector(dropdownView));
+                if ([nl.text isEqualToString:@"Look Slot"] && db.titleLabel.text.length > 0) {
+                    NSString *digits = [[db.titleLabel.text componentsSeparatedByCharactersInSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]] componentsJoinedByString:@""];
+                    int v = digits.intValue;
+                    if (v >= 1 && v <= 32) return v;
+                }
+            }
+        }
+    }
+    return (int)gAMMBLooksLastActiveSlot;
+}
+
+static void MBLUpdateEditCellButtonTitle(UIButton *btn, int slot) {
+    if (!btn) return;
+    MBLSlotChain snap = MBLGetSlotSnapshot(slot);
+    NSString *title = snap.count > 0
+        ? [NSString stringWithFormat:@"Edit... (%u)", snap.count]
+        : @"Edit...";
+    [btn setTitle:title forState:UIControlStateNormal];
+}
+
+static void MBLPresentLooksBuilderFromController(id controller, UITableView *tv) {
+    UIViewController *host = [controller isKindOfClass:[UIViewController class]] ? (UIViewController *)controller : AMTopMostViewController();
+    while (host.presentedViewController) host = host.presentedViewController;
+    if (!host) return;
+    int slot = MBLResolveSlotFromTableView(tv);
+    gAMMBLooksLastActiveSlot = slot;
+    AMMBLooksBuilderVC *vc = [[AMMBLooksBuilderVC alloc] init];
+    vc.slotIndex = slot;
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    __weak UITableView *weakTV = tv;
+    vc.onChainChanged = ^{
+        UITableView *strongTV = weakTV;
+        if (!strongTV) return;
+        for (UITableViewCell *cell in strongTV.visibleCells) {
+            UIButton *b = (UIButton *)[cell.contentView viewWithTag:kAMMBLooksEditBtnTag];
+            if (b && !b.hidden) {
+                MBLUpdateEditCellButtonTitle(b, (int)gAMMBLooksLastActiveSlot);
+            }
+        }
+    };
+    [host presentViewController:vc animated:YES completion:nil];
+}
+
+static void MBLOnTapEditButton(id self, SEL _cmd, UIButton *sender) {
+    (void)_cmd;
+    UITableView *tv = nil;
+    UIView *v = sender;
+    while (v) {
+        if ([v isKindOfClass:[UITableView class]]) { tv = (UITableView *)v; break; }
+        v = v.superview;
+    }
+    MBLPresentLooksBuilderFromController(self, tv);
+}
+
+static UITableViewCell *AMHook_userParamCellForRow(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
+    UITableViewCell *cell = gOrigUserParamCellForRow
+        ? ((UITableViewCell *(*)(id, SEL, UITableView *, NSIndexPath *))gOrigUserParamCellForRow)(self, _cmd, tv, ip)
+        : nil;
+    if (!cell) return nil;
+    if ([cell respondsToSelector:@selector(toggleSwitch)] && [cell respondsToSelector:@selector(label)]) {
+        UILabel *lbl = ((UILabel *(*)(id, SEL))objc_msgSend)(cell, @selector(label));
+        UISwitch *sw = ((UISwitch *(*)(id, SEL))objc_msgSend)(cell, @selector(toggleSwitch));
+        UIButton *editBtn = (UIButton *)[cell.contentView viewWithTag:kAMMBLooksEditBtnTag];
+        if ([lbl.text isEqualToString:@"MBLooks_Edit_Button"]) {
+            lbl.text = @"Look";
+            if (sw) {
+                sw.hidden = YES;
+                sw.userInteractionEnabled = NO;
+            }
+            if (!editBtn) {
+                editBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+                editBtn.tag = kAMMBLooksEditBtnTag;
+                editBtn.titleLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
+                [editBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                editBtn.backgroundColor = AMSurfaceColor();
+                editBtn.layer.cornerRadius = 7.0;
+                editBtn.layer.borderWidth = 1.0;
+                editBtn.layer.borderColor = AMBorderColor().CGColor;
+                editBtn.contentEdgeInsets = UIEdgeInsetsMake(5, 14, 5, 14);
+                [editBtn addTarget:self action:@selector(am_onTapMBLooksEdit:) forControlEvents:UIControlEventTouchUpInside];
+                editBtn.translatesAutoresizingMaskIntoConstraints = NO;
+                [cell.contentView addSubview:editBtn];
+                [NSLayoutConstraint activateConstraints:@[
+                    [editBtn.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-14.0],
+                    [editBtn.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor]
+                ]];
+            }
+            editBtn.hidden = NO;
+            MBLUpdateEditCellButtonTitle(editBtn, MBLResolveSlotFromTableView(tv));
+        } else {
+            if (sw) {
+                sw.hidden = NO;
+                sw.userInteractionEnabled = YES;
+            }
+            if (editBtn) {
+                editBtn.hidden = YES;
+            }
+        }
+    }
+    return cell;
+}
+
+static NSIndexPath *AMHook_userParamWillSelectRow(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
+    UITableViewCell *cell = [tv cellForRowAtIndexPath:ip];
+    if (cell) {
+        UIButton *editBtn = (UIButton *)[cell.contentView viewWithTag:kAMMBLooksEditBtnTag];
+        if (editBtn && !editBtn.hidden) {
+            MBLPresentLooksBuilderFromController(self, tv);
+            return nil;
+        }
+    }
+    return gOrigUserParamWillSelectRow
+        ? ((NSIndexPath *(*)(id, SEL, UITableView *, NSIndexPath *))gOrigUserParamWillSelectRow)(self, _cmd, tv, ip)
+        : ip;
+}
+
+
 // --- Metal CommandBuffer / RenderCommandEncoder Hooks (DeepGlowFast + TimeSliceFast) ---
 
 static IMP gOrigMTLCmdBufRenderEncoderWithDesc = NULL;
@@ -31835,6 +35656,8 @@ static BOOL AMDGFShouldInterceptDraw(id enc) {
         if (!AMDeepGlowHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
     } else if (gAMDeepGlowEncState.effectKind == 2) {
         if (!AMTimeSliceHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
+    } else if (gAMDeepGlowEncState.effectKind == 3) {
+        if (!AMMBLooksHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
     } else {
         return NO;
     }
@@ -31882,6 +35705,8 @@ static void AMHook_mtlEncEndEncoding(id self, SEL _cmd) {
             AMDeepGlowFastExecuteOnCommandBuffer(captured);
         } else if (captured.effectKind == 2) {
             AMTimeSliceFastExecuteOnCommandBuffer(captured);
+        } else if (captured.effectKind == 3) {
+            AMMBLooksExecuteOnCommandBuffer(captured);
         }
     }
 }
@@ -32090,6 +35915,19 @@ static void AlightMotionModsInit(void) {
                     @"collectionView:willDisplayCell:forItemAtIndexPath:",
                     (IMP)AMHook_effectCatWillDisplayCell,
                     &gOrigEffectCatWillDisplayCell);
+
+    Class userParamCls = NSClassFromString(@"_TtC12AlightMotion24UserParamTableController");
+    if (userParamCls) {
+        class_addMethod(userParamCls, @selector(am_onTapMBLooksEdit:), (IMP)MBLOnTapEditButton, "v@:@");
+    }
+    AMSwizzleMethod(@"_TtC12AlightMotion24UserParamTableController",
+                    @"tableView:cellForRowAtIndexPath:",
+                    (IMP)AMHook_userParamCellForRow,
+                    &gOrigUserParamCellForRow);
+    AMSwizzleMethod(@"_TtC12AlightMotion24UserParamTableController",
+                    @"tableView:willSelectRowAtIndexPath:",
+                    (IMP)AMHook_userParamWillSelectRow,
+                    &gOrigUserParamWillSelectRow);
 
     Class multiNavCls = NSClassFromString(@"_TtC12AlightMotion18MultiSelectorNavVC");
     if (multiNavCls) {
@@ -32348,7 +36186,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.11-8";
+                static NSString *const kAMModBuildVersion = @"2026.12.11-9";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
