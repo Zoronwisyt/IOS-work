@@ -39171,9 +39171,9 @@ static void AlightMotionModsInit(void) {
                     &gOrigMultiSelectorOnTapExcludeGroup);
 
     // Module 32: AE Adjustment Layer, Composition & Pre-Compose
-    Class multiNavCls = objc_getClass("_TtC12AlightMotion18MultiSelectorNavVC");
-    if (multiNavCls) {
-        class_addMethod(multiNavCls, @selector(am_onTapPreCompose:), (IMP)AMMultiSelectorOnTapPreCompose, "v@:@");
+    Class mod32MultiNavCls = objc_getClass("_TtC12AlightMotion18MultiSelectorNavVC");
+    if (mod32MultiNavCls) {
+        class_addMethod(mod32MultiNavCls, @selector(am_onTapPreCompose:), (IMP)AMMultiSelectorOnTapPreCompose, "v@:@");
     }
     AMSwizzleMethod(@"_TtC12AlightMotion20ObjectLibraryPanelVC",
                     @"collectionView:numberOfItemsInSection:",
