@@ -38891,6 +38891,257 @@ static void AMMultiSelectorOnTapPreCompose(id self, SEL _cmd, id sender) {
     }
 }
 
+// ============================================================================
+// Module 33: Export Estimated Time Remaining (ETA)
+// ============================================================================
+
+static NSString *AMFormatExportETA(double seconds) {
+    if (seconds < 1.0) return @"< 1s left";
+    if (seconds < 60.0) return [NSString stringWithFormat:@"~%lds left", (long)llround(seconds)];
+    long total = (long)llround(seconds);
+    if (total < 3600) {
+        return [NSString stringWithFormat:@"~%ldm %02lds left", total / 60, total % 60];
+    }
+    return [NSString stringWithFormat:@"~%ldh %02ldm left", total / 3600, (total % 3600) / 60];
+}
+
+@interface AMExportETATracker : NSObject
+@property (nonatomic, weak) UIViewController *exportVC;
+@property (nonatomic, weak) UIProgressView *progressView;
+@property (nonatomic, weak) UILabel *rateLabel;
+@property (nonatomic, weak) UILabel *etaLabel;
+@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, assign) CFTimeInterval firstProgressTime;
+@property (nonatomic, assign) double firstProgress;
+@property (nonatomic, assign) CFTimeInterval lastSampleTime;
+@property (nonatomic, assign) double lastProgress;
+@property (nonatomic, assign) double emaRate;
+@property (nonatomic, assign) CFTimeInterval lastTextUpdateTime;
+@property (nonatomic, assign) BOOL hasFirstProgress;
++ (instancetype)shared;
+- (void)startForExportVC:(UIViewController *)vc;
+- (void)stopIfMatchingVC:(UIViewController *)vc;
+- (void)stop;
+@end
+
+@implementation AMExportETATracker
+
++ (instancetype)shared {
+    static AMExportETATracker *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[AMExportETATracker alloc] init];
+    });
+    return inst;
+}
+
+- (void)stop {
+    if (self.timer) {
+        [self.timer invalidate];
+        self.timer = nil;
+    }
+    self.exportVC = nil;
+    self.progressView = nil;
+    self.rateLabel = nil;
+    self.etaLabel = nil;
+    self.hasFirstProgress = NO;
+    self.emaRate = 0.0;
+}
+
+- (void)stopIfMatchingVC:(UIViewController *)vc {
+    if (!vc || self.exportVC == vc) {
+        [self stop];
+    }
+}
+
+- (void)startForExportVC:(UIViewController *)vc {
+    [self stop];
+    if (!vc) return;
+
+    UIProgressView *pv = nil;
+    UILabel *rl = nil;
+    UILabel *wl = nil;
+    if ([vc respondsToSelector:@selector(progressView)]) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(progressView));
+        if ([obj isKindOfClass:[UIProgressView class]]) pv = (UIProgressView *)obj;
+    }
+    if ([vc respondsToSelector:@selector(progressRateLabel)]) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(progressRateLabel));
+        if ([obj isKindOfClass:[UILabel class]]) rl = (UILabel *)obj;
+    }
+    if ([vc respondsToSelector:@selector(warningLabel)]) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(warningLabel));
+        if ([obj isKindOfClass:[UILabel class]]) wl = (UILabel *)obj;
+    }
+
+    UIView *superview = rl.superview ?: pv.superview ?: vc.view;
+    if (!superview) return;
+
+    static const NSInteger kAMExportETALabelTag = 0x414D4554; // 'AMET'
+    UILabel *eta = (UILabel *)[superview viewWithTag:kAMExportETALabelTag];
+    if (![eta isKindOfClass:[UILabel class]]) {
+        eta = [[UILabel alloc] initWithFrame:CGRectZero];
+        eta.tag = kAMExportETALabelTag;
+        eta.translatesAutoresizingMaskIntoConstraints = NO;
+        eta.textAlignment = NSTextAlignmentCenter;
+        eta.numberOfLines = 1;
+        CGFloat pt = (rl && rl.font.pointSize > 1.0) ? MAX(12.0, rl.font.pointSize - 1.0) : 13.0;
+        eta.font = [UIFont monospacedDigitSystemFontOfSize:pt weight:UIFontWeightMedium];
+        eta.textColor = rl.textColor ? [rl.textColor colorWithAlphaComponent:0.78] : [UIColor colorWithWhite:1.0 alpha:0.78];
+        [superview addSubview:eta];
+
+        [superview layoutIfNeeded];
+        UIView *anchorX = (UIView *)pv ?: (UIView *)rl ?: superview;
+        [NSLayoutConstraint activateConstraints:@[
+            [eta.centerXAnchor constraintEqualToAnchor:anchorX.centerXAnchor],
+            [eta.leadingAnchor constraintGreaterThanOrEqualToAnchor:superview.leadingAnchor constant:16.0],
+            [eta.trailingAnchor constraintLessThanOrEqualToAnchor:superview.trailingAnchor constant:-16.0]
+        ]];
+
+        BOOL placeBelowRate = NO;
+        if (rl && rl.superview == superview) {
+            if (!wl || wl.superview != superview) {
+                placeBelowRate = YES;
+            } else {
+                CGFloat gap = CGRectGetMinY(wl.frame) - CGRectGetMaxY(rl.frame);
+                placeBelowRate = (gap >= 24.0);
+            }
+        }
+        if (placeBelowRate) {
+            [eta.topAnchor constraintEqualToAnchor:rl.bottomAnchor constant:4.0].active = YES;
+        } else {
+            UIView *topTarget = (UIView *)pv ?: (UIView *)rl;
+            if (topTarget && topTarget.superview == superview) {
+                [eta.bottomAnchor constraintEqualToAnchor:topTarget.topAnchor constant:-6.0].active = YES;
+            } else {
+                [eta.centerYAnchor constraintEqualToAnchor:superview.centerYAnchor constant:24.0].active = YES;
+            }
+        }
+    }
+
+    eta.text = @"Estimating time...";
+    self.exportVC = vc;
+    self.progressView = pv;
+    self.rateLabel = rl;
+    self.etaLabel = eta;
+    self.hasFirstProgress = NO;
+    self.firstProgressTime = 0.0;
+    self.firstProgress = 0.0;
+    self.lastSampleTime = 0.0;
+    self.lastProgress = 0.0;
+    self.emaRate = 0.0;
+    self.lastTextUpdateTime = 0.0;
+
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.25 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+    self.timer = t;
+}
+
+- (void)tick {
+    UIViewController *vc = self.exportVC;
+    UILabel *eta = self.etaLabel;
+    if (!vc || !eta || !eta.superview) {
+        [self stop];
+        return;
+    }
+
+    UIProgressView *pv = self.progressView;
+    UILabel *rl = self.rateLabel;
+    double p = pv ? (double)pv.progress : 0.0;
+    if (p <= 0.0 && rl && rl.text.length > 0 && [rl.text containsString:@"%"]) {
+        p = rl.text.doubleValue / 100.0;
+    }
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+
+    CFTimeInterval now = CACurrentMediaTime();
+
+    if (p >= 0.995) {
+        eta.text = @"Finishing...";
+        if (p >= 1.0) {
+            [self stop];
+        }
+        return;
+    }
+
+    if (self.hasFirstProgress && (p + 0.02 < self.lastProgress)) {
+        self.hasFirstProgress = NO;
+        self.emaRate = 0.0;
+    }
+
+    if (!self.hasFirstProgress) {
+        if (p >= 0.005) {
+            self.hasFirstProgress = YES;
+            self.firstProgressTime = now;
+            self.firstProgress = p;
+            self.lastSampleTime = now;
+            self.lastProgress = p;
+            self.emaRate = 0.0;
+        }
+        return;
+    }
+
+    double elapsed = now - self.firstProgressTime;
+    if (p < 0.01 || elapsed < 0.8) {
+        return;
+    }
+
+    double avgRate = (p - self.firstProgress) / elapsed;
+    double dp = p - self.lastProgress;
+    double dt = now - self.lastSampleTime;
+    if (dp >= 0.002 && dt >= 0.2) {
+        double instRate = dp / dt;
+        self.emaRate = (self.emaRate > 0.0) ? (0.25 * instRate + 0.75 * self.emaRate) : avgRate;
+        self.lastProgress = p;
+        self.lastSampleTime = now;
+    } else if (dt > 1.5) {
+        self.emaRate = (self.emaRate > 0.0) ? (0.5 * self.emaRate + 0.5 * avgRate) : avgRate;
+    }
+
+    double rate = (self.emaRate > 0.0) ? (0.65 * self.emaRate + 0.35 * avgRate) : avgRate;
+    if (rate <= 1e-6) return;
+
+    double remaining = fmin(fmax((1.0 - p) / rate, 0.0), 86400.0);
+    BOOL wasEstimating = [eta.text isEqualToString:@"Estimating time..."];
+    if (wasEstimating || (now - self.lastTextUpdateTime) >= 0.5) {
+        eta.text = AMFormatExportETA(remaining);
+        self.lastTextUpdateTime = now;
+    }
+}
+
+@end
+
+static IMP gOrigExportVCViewDidAppear = NULL;
+static IMP gOrigExportVCViewWillDisappear = NULL;
+static IMP gOrigExportVCOnTapCancel = NULL;
+
+static void AMHook_exportVCViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigExportVCViewDidAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigExportVCViewDidAppear)(self, _cmd, animated);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        [[AMExportETATracker shared] startForExportVC:(UIViewController *)self];
+    }
+}
+
+static void AMHook_exportVCViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    if ([self isKindOfClass:[UIViewController class]]) {
+        [[AMExportETATracker shared] stopIfMatchingVC:(UIViewController *)self];
+    }
+    if (gOrigExportVCViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigExportVCViewWillDisappear)(self, _cmd, animated);
+    }
+}
+
+static void AMHook_exportVCOnTapCancel(id self, SEL _cmd, id sender) {
+    if ([self isKindOfClass:[UIViewController class]]) {
+        [[AMExportETATracker shared] stopIfMatchingVC:(UIViewController *)self];
+    }
+    if (gOrigExportVCOnTapCancel) {
+        ((void (*)(id, SEL, id))gOrigExportVCOnTapCancel)(self, _cmd, sender);
+    }
+}
+
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
     @autoreleasepool {
@@ -39303,6 +39554,20 @@ static void AlightMotionModsInit(void) {
     AMInstallSideStoreStabilityGuard();
     AMInstallPreviewEngineOptimizer();
 
+    // Module 33: Export Estimated Time Remaining (ETA)
+    AMSwizzleMethod(@"_TtC12AlightMotion8ExportVC",
+                    @"viewDidAppear:",
+                    (IMP)AMHook_exportVCViewDidAppear,
+                    &gOrigExportVCViewDidAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion8ExportVC",
+                    @"viewWillDisappear:",
+                    (IMP)AMHook_exportVCViewWillDisappear,
+                    &gOrigExportVCViewWillDisappear);
+    AMSwizzleMethod(@"_TtC12AlightMotion8ExportVC",
+                    @"onTapCancel:",
+                    (IMP)AMHook_exportVCOnTapCancel,
+                    &gOrigExportVCOnTapCancel);
+
     // Module 9B: Multi-Font & Files Paste/Import Crash Fix
     AMSwizzleMethod(@"NSFileManager",
                     @"enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
@@ -39349,7 +39614,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.12-5";
+                static NSString *const kAMModBuildVersion = @"2026.12.13-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
