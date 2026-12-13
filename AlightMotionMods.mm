@@ -417,8 +417,40 @@ static void AMEnsureMTLLibraryClassHooked(id<MTLLibrary> lib) {
     os_unfair_lock_unlock(&gAMSwizzledLibLock);
 }
 
+static NSString *AMFixEffectShaderMSL(NSString *source) {
+    if (!source.length || ![source containsString:@"vToRSpace"]) return source;
+    NSMutableString *ms = [source mutableCopy];
+    BOOL changed = NO;
+    changed |= ([ms replaceOccurrencesOfString:@"constexpr sampler textureSampler (mag_filter::linear,\nmin_filter::linear);"
+                                    withString:@"constexpr sampler textureSampler (mag_filter::linear,\nmin_filter::linear, address::clamp_to_zero);"
+                                       options:0
+                                         range:NSMakeRange(0, ms.length)] > 0);
+    changed |= ([ms replaceOccurrencesOfString:@"constexpr sampler textureSampler (mag_filter::linear,\n                                  min_filter::linear);"
+                                    withString:@"constexpr sampler textureSampler (mag_filter::linear,\n                                  min_filter::linear,\n                                  address::clamp_to_zero);"
+                                       options:0
+                                         range:NSMakeRange(0, ms.length)] > 0);
+    changed |= ([ms replaceOccurrencesOfString:@"vec2 rSpace = (vec4(position.x, 1.0 - position.y, 0, 1) * ac__ac.vToRSpace).xy;return vec4(texture.sample(textureSampler,rSpace));"
+                                    withString:@"vec4 _r = vec4(position.x, 1.0 - position.y, 0, 1) * ac__ac.vToRSpace;if (_r.w <= 1e-4) return vec4(0.0);vec2 rSpace = _r.xy / _r.w;return vec4(texture.sample(textureSampler,rSpace));"
+                                       options:0
+                                         range:NSMakeRange(0, ms.length)] > 0);
+    changed |= ([ms replaceOccurrencesOfString:@"vec2 rSpace = (vec4(position.xy, 0, 1) * ac__ac.vToRSpace).xy;return vec4(texture.sample(textureSampler,rSpace));"
+                                    withString:@"vec4 _r = vec4(position.xy, 0, 1) * ac__ac.vToRSpace;if (_r.w <= 1e-4) return vec4(0.0);vec2 rSpace = _r.xy / _r.w;return vec4(texture.sample(textureSampler,rSpace));"
+                                       options:0
+                                         range:NSMakeRange(0, ms.length)] > 0);
+    changed |= ([ms replaceOccurrencesOfString:@"wrapper.ac__ac.layerNorm = (float4(in.texCoord, 0, 1) * shaderInUniforms->screenToLayer).xy;"
+                                    withString:@"float4 _amLN = float4(in.texCoord, 0, 1) * shaderInUniforms->screenToLayer; wrapper.ac__ac.layerNorm = _amLN.xy / ((fabs(_amLN.w) > 1e-5f) ? _amLN.w : 1.0f);"
+                                       options:0
+                                         range:NSMakeRange(0, ms.length)] > 0);
+    changed |= ([ms replaceOccurrencesOfString:@"shaderIn.layerNorm = (float4(in.texCoord, 0, 1) * shaderInUniforms->screenToLayer).xy;"
+                                    withString:@"float4 _amLN = float4(in.texCoord, 0, 1) * shaderInUniforms->screenToLayer; shaderIn.layerNorm = _amLN.xy / ((fabs(_amLN.w) > 1e-5f) ? _amLN.w : 1.0f);"
+                                       options:0
+                                         range:NSMakeRange(0, ms.length)] > 0);
+    return changed ? [ms copy] : source;
+}
+
 typedef id<MTLLibrary> (*AMOrigMTLNewLibSyncFn)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
 static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, NSError **error) NS_RETURNS_RETAINED {
+    source = AMFixEffectShaderMSL(source);
     NSString *key = nil;
     uint8_t customKind = 0;
     if (source.length > 0) {
@@ -478,6 +510,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
 }
 
 static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, MTLNewLibraryCompletionHandler completionHandler) {
+    source = AMFixEffectShaderMSL(source);
     NSString *key = nil;
     uint8_t customKind = 0;
     if (source.length > 0) {
@@ -39621,7 +39654,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.13-3";
+                static NSString *const kAMModBuildVersion = @"2026.12.13-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
