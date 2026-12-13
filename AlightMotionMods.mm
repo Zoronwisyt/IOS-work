@@ -11626,6 +11626,44 @@ static void AMHook_multiSelectorNavViewDidLoad(id self, SEL _cmd) {
             [btn.heightAnchor constraintEqualToConstant:30.0]
         ]];
     }
+
+    // Pre-Compose button: visually distinct dark rounded pill next to the group buttons
+    if (![stack viewWithTag:0x414D5043]) { // 'AMPC'
+        if (stack.spacing > 5.0) {
+            stack.spacing = 4.0;
+        }
+        UIButton *pcBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        pcBtn.tag = 0x414D5043;
+        pcBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        pcBtn.backgroundColor = [UIColor colorWithRed:0.114 green:0.122 blue:0.176 alpha:0.95];
+        pcBtn.layer.cornerRadius = 8.0;
+        pcBtn.layer.borderWidth = 1.25;
+        pcBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+        pcBtn.clipsToBounds = YES;
+
+        UIImage *pcImg = nil;
+        if (@available(iOS 13.0, *)) {
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold];
+            pcImg = [UIImage systemImageNamed:@"square.stack.3d.up.fill" withConfiguration:cfg];
+        }
+        if (pcImg) {
+            pcImg = [pcImg imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+            [pcBtn setImage:pcImg forState:UIControlStateNormal];
+        }
+        pcBtn.tintColor = [UIColor colorWithRed:0.204 green:0.827 blue:0.600 alpha:1.0];
+        pcBtn.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        [pcBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [pcBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [pcBtn addTarget:self action:@selector(am_onTapPreCompose:) forControlEvents:UIControlEventTouchUpInside];
+
+        NSUInteger insertIdx = MIN(groupIdx + 4, stack.arrangedSubviews.count);
+        [stack insertArrangedSubview:pcBtn atIndex:insertIdx];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [pcBtn.widthAnchor constraintEqualToConstant:34.0],
+            [pcBtn.heightAnchor constraintEqualToConstant:28.0]
+        ]];
+    }
 }
 
 static const NSInteger kAMTextParentBtnTag = 0x414D5450; // 'AMTP'
@@ -37871,6 +37909,981 @@ static void AMInstallDeepGlowMetalHooks(void) {
     });
 }
 
+// ============================================================================
+// Module 32: AE Adjustment Layer, Composition & Pre-Compose
+// ============================================================================
+
+static IMP gOrigObjLibNumItems = NULL;
+static IMP gOrigObjLibSizeForItem = NULL;
+static IMP gOrigObjLibCellForItem = NULL;
+static IMP gOrigObjLibDidSelectItem = NULL;
+static IMP gOrigEditNavNestedViewDidLoad = NULL;
+static IMP gOrigEditNavNestedDidSelect = NULL;
+static IMP gOrigProjHolderExecSaveSync = NULL;
+
+static NSString *gAMObjLibReuseId = nil;
+static uint64_t gAMLastEditedNestedElId = 0;
+static void *gAMLastEditedHolder = NULL;
+static BOOL gAMCompSyncInFlight = NO;
+static int64_t gAMCompSyncModBump = 2000000;
+
+static NSString *AMReadSwiftStringToNSString(const uint8_t *strPtr) {
+    if (!strPtr) return @"";
+    uint64_t lo = ((const uint64_t *)strPtr)[0];
+    uint64_t hi = ((const uint64_t *)strPtr)[1];
+    if (lo == 0 && hi == 0) return @"";
+
+    // Try Swift stdlib _bridgeToObjectiveC first
+    typedef id (*BridgeToObjCFn)(uint64_t, uint64_t);
+    static BridgeToObjCFn sBridgeFn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sBridgeFn = (BridgeToObjCFn)dlsym(RTLD_DEFAULT, "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+    });
+    if (sBridgeFn) {
+        id ns = sBridgeFn(lo, hi);
+        if ([ns isKindOfClass:[NSString class]]) return (NSString *)ns;
+    }
+
+    // Fallback: Swift 5 small string (top nibble >= 0xE)
+    if ((hi >> 60) >= 0xE) {
+        uint8_t len = (uint8_t)((hi >> 56) & 0x0F);
+        if (len <= 15) {
+            char buf[16];
+            memcpy(buf, strPtr, len);
+            buf[len] = '\0';
+            return [NSString stringWithUTF8String:buf] ?: @"";
+        }
+    }
+    // Contiguous UTF-8 storage
+    if ((hi & 0x8000000000000000ULL) != 0 && (hi & 0x4000000000000000ULL) == 0) {
+        uintptr_t obj = (uintptr_t)(hi & 0x0000FFFFFFFFFFFFULL);
+        size_t len = (size_t)(lo & 0x0000FFFFFFFFFFFFULL);
+        if (obj > 0x100000000ULL && len < 65536) {
+            return [[NSString alloc] initWithBytes:(const void *)(obj + 0x20) length:len encoding:NSUTF8StringEncoding] ?: @"";
+        }
+    }
+    return @"";
+}
+
+static NSString *AMExtractCompTag(NSString *title) {
+    if (title.length < 10) return nil;
+    NSRange start = [title rangeOfString:@"[C:" options:NSBackwardsSearch];
+    if (start.location == NSNotFound) return nil;
+    NSRange close = [title rangeOfString:@"]" options:0 range:NSMakeRange(start.location, title.length - start.location)];
+    if (close.location == NSNotFound) return nil;
+    NSRange idRange = NSMakeRange(start.location + 3, close.location - (start.location + 3));
+    if (idRange.length == 0 || idRange.length > 16) return nil;
+    return [title substringWithRange:idRange];
+}
+
+static NSString *AMGenerateCompTag(void) {
+    uint32_t r = arc4random() & 0xFFFFFF;
+    return [NSString stringWithFormat:@"%06X", r];
+}
+
+static uint64_t AMReadHolderDeepestNestedElId(void *holder, intptr_t slide) {
+    if (!holder || (uintptr_t)holder <= 0x100000000ULL) return 0;
+    ptrdiff_t off = *(ptrdiff_t *)(0x1033e54c8ULL + (uintptr_t)slide);
+    void *arrStorage = *(void **)((uint8_t *)holder + off);
+    if (!arrStorage || (uintptr_t)arrStorage <= 0x100000000ULL) return 0;
+    int64_t cnt = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    if (cnt <= 0 || cnt > 128) return 0;
+    const uint64_t *ids = (const uint64_t *)((uint8_t *)arrStorage + 0x20);
+    return ids[cnt - 1];
+}
+
+static NSSet<NSNumber *> *AMCollectCurrentSceneElementIds(void *holder, intptr_t slide) {
+    if (!holder) return [NSSet set];
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*DestroyFn)(void *, void *);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta || !elMeta) return [NSSet set];
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) return [NSSet set];
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t outBuf, holderPtr, fn; } csArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&csArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+
+    NSMutableSet<NSNumber *> *ids = [NSMutableSet set];
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        const uint8_t *basePtr = (const uint8_t *)arrStorage + hdrOff;
+        for (int64_t i = 0; i < count; i++) {
+            uint64_t eid = *(const uint64_t *)(basePtr + (size_t)i * elStride + idOff);
+            [ids addObject:@(eid)];
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(sceneBuf, sceneMeta);
+    free(sceneBuf);
+    return ids;
+}
+
+static BOOL AMCreateAdjustmentLayerInHolder(void *holder, intptr_t slide) {
+    if (!holder) return NO;
+    typedef void *(*MetaFn)(uint64_t);
+    typedef void *(*GenericMetaFn)(void *, void *);
+    typedef void *(*AllocObjFn)(void *, size_t, size_t);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef void (*DestroyOptFn)(void *, void *, void *);
+    typedef void (*ReleaseFn)(void *);
+    typedef void *(*BridgeRetainFn)(void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    void *infoMeta = ((MetaFn)(0x1003c5d54ULL + (uintptr_t)slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    void *efMeta = ((MetaFn)(0x100459f90ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta || !infoMeta || !elMeta || !efMeta) return NO;
+
+    // 1. Read canvas width, height, totalTime, and count existing Adjustment Layers
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) return NO;
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t outBuf, holderPtr, fn; } csArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&csArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+
+    int32_t infoOff = *(int32_t *)((uint8_t *)sceneMeta + 0x10);
+    int32_t widthOff = *(int32_t *)((uint8_t *)infoMeta + 0x1c);
+    int32_t heightOff = *(int32_t *)((uint8_t *)infoMeta + 0x20);
+    int32_t totalTimeOff = *(int32_t *)((uint8_t *)infoMeta + 0x34);
+
+    NSInteger canvasW = *(int64_t *)(sceneBuf + infoOff + widthOff);
+    NSInteger canvasH = *(int64_t *)(sceneBuf + infoOff + heightOff);
+    int64_t totalTime = *(int64_t *)(sceneBuf + infoOff + totalTimeOff);
+    if (canvasW <= 0) canvasW = 1080;
+    if (canvasH <= 0) canvasH = 1920;
+
+    int adjCount = 0;
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t labelOff = *(int32_t *)((uint8_t *)elMeta + 0x20);
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    if (arrStorage) {
+        int64_t cnt = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        const uint8_t *basePtr = (const uint8_t *)arrStorage + hdrOff;
+        for (int64_t i = 0; i < cnt; i++) {
+            NSString *lbl = AMReadSwiftStringToNSString(basePtr + (size_t)i * elStride + labelOff);
+            if ([lbl hasPrefix:@"Adjustment Layer"]) adjCount++;
+        }
+    }
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(sceneBuf, sceneMeta);
+    free(sceneBuf);
+
+    int64_t curTime = AMReadHolderCurrentTime(holder, slide);
+    if (curTime < 0) curTime = 0;
+    int64_t endTime = (totalTime > curTime + 500) ? totalTime : (curTime + 2000);
+
+    size_t elSize = *(size_t *)((uint8_t *)elVWT + 0x40);
+    uint8_t *elBuf = (uint8_t *)calloc(1, elSize + 64);
+    if (!elBuf) return NO;
+
+    // 2. Default-init SceneElement (0x1003e19c8)
+    uintptr_t initElAddr = (uintptr_t)(0x1003e19c8ULL + (uintptr_t)slide);
+    __asm__ volatile(
+        "mov x8, %[buf]\n"
+        "blr %[fn]\n"
+        :
+        : [buf] "r"(elBuf), [fn] "r"(initElAddr)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory");
+
+    elBuf[0] = 0; // shape
+    NSString *adjName = (adjCount > 0) ? [NSString stringWithFormat:@"Adjustment Layer %d", adjCount + 1] : @"Adjustment Layer";
+    AMSetSceneElementLabel(elBuf, adjName, slide);
+    *(int64_t *)(elBuf + 8) = curTime;
+    *(int64_t *)(elBuf + 0x10) = endTime;
+
+    // 3. Full-canvas rectangle LiveShape ("com.alightcreative.shapes.rect", size = (canvasW/2, canvasH/2))
+    float halfW = (float)canvasW * 0.5f;
+    float halfH = (float)canvasH * 0.5f;
+    GenericMetaFn getGenMeta = (GenericMetaFn)(0x100009ee4ULL + (uintptr_t)slide);
+    AllocObjFn swiftAlloc = (AllocObjFn)(0x1025bb380ULL + (uintptr_t)slide);
+
+    void *arrMeta = getGenMeta((void *)(0x103330df0ULL + (uintptr_t)slide),
+                               (void *)(0x1026d6ee0ULL + (uintptr_t)slide));
+    void *tupMeta = getGenMeta((void *)(0x1033232d8ULL + (uintptr_t)slide),
+                               (void *)(0x1026bf2c0ULL + (uintptr_t)slide));
+    void **tupVWT = *(void ***)((uint8_t *)tupMeta - 8);
+    size_t tupStride = (size_t)tupVWT[9];
+    size_t tupAlignMask = (size_t)(*(uint8_t *)((uint8_t *)tupVWT + 0x50));
+    size_t elemStart = (tupAlignMask + 0x20) & ~tupAlignMask;
+    uint8_t *arrObj = (uint8_t *)swiftAlloc(arrMeta, elemStart + tupStride, tupAlignMask | 7);
+    if (arrObj) {
+        memcpy(arrObj + 0x10, (const void *)(0x1026be0c0ULL + (uintptr_t)slide), 16);
+        uint8_t *tupPtr = arrObj + elemStart;
+        int32_t valOff = *(int32_t *)((uint8_t *)tupMeta + 0x30);
+        uint8_t *valPtr = tupPtr + valOff;
+
+        *(uint64_t *)(tupPtr + 0) = 0x00000000657a6973ULL; // "size"
+        *(uint64_t *)(tupPtr + 8) = 0xe400000000000000ULL;
+
+        void *propBoxMeta = getGenMeta((void *)(0x10332d0e0ULL + (uintptr_t)slide),
+                                       (void *)(0x1026d32d0ULL + (uintptr_t)slide));
+        uint8_t *propObj = (uint8_t *)swiftAlloc(propBoxMeta, 0x58, 7);
+        memcpy(propObj + 0x10, (const void *)(0x1026be0c0ULL + (uintptr_t)slide), 16);
+        *(uint64_t *)(propObj + 0x48) = (uint64_t)(0x102f49558ULL + (uintptr_t)slide);
+        *(uint64_t *)(propObj + 0x50) = (uint64_t)(0x102f49838ULL + (uintptr_t)slide);
+        *(float *)(propObj + 0x20) = halfW;
+        *(float *)(propObj + 0x24) = halfH;
+        *(uint32_t *)(propObj + 0x28) = 0;
+
+        valPtr[0] = 0;
+        *(void **)(valPtr + 8) = propObj;
+        void *propEnumMeta = ((MetaFn)(0x100449304ULL + (uintptr_t)slide))(0);
+        typedef void (*StoreMultiTagFn)(void *, void *, uint32_t);
+        ((StoreMultiTagFn)(0x1025bb884ULL + (uintptr_t)slide))(valPtr, propEnumMeta, 3);
+
+        typedef void *(*DictInitFn)(void *);
+        void *dictObj = ((DictInitFn)(0x100028834ULL + (uintptr_t)slide))(arrObj);
+
+        typedef void (*DeinitBufFn)(void *);
+        ((DeinitBufFn)(0x1025bb848ULL + (uintptr_t)slide))(arrObj);
+        ((DestroyOptFn)(0x100019f70ULL + (uintptr_t)slide))(
+            tupPtr,
+            (void *)(0x1033232d8ULL + (uintptr_t)slide),
+            (void *)(0x1026bf2c0ULL + (uintptr_t)slide));
+        typedef void (*DeallocObjFn)(void *, size_t, size_t);
+        ((DeallocObjFn)(0x1025bb4a0ULL + (uintptr_t)slide))(arrObj, elemStart + tupStride, tupAlignMask | 7);
+
+        void *lsMeta = ((MetaFn)(0x100318df4ULL + (uintptr_t)slide))(0);
+        void **lsVWT = *(void ***)((uint8_t *)lsMeta - 8);
+        size_t lsSize = (size_t)lsVWT[8];
+        uint8_t *lsBuf = (uint8_t *)calloc(1, lsSize + 64);
+        if (lsBuf) {
+            uintptr_t uuidFn = (uintptr_t)(0x1025b23c8ULL + (uintptr_t)slide);
+            __asm__ volatile(
+                "mov x8, %[buf]\n"
+                "blr %[fn]\n"
+                :
+                : [buf] "r"(lsBuf), [fn] "r"(uuidFn)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                  "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory");
+
+            int32_t lsTypeOff = *(int32_t *)((uint8_t *)lsMeta + 0x14);
+            int32_t lsPropsOff = *(int32_t *)((uint8_t *)lsMeta + 0x18);
+            uint64_t rectStrPtr = ((uint64_t)(0x1029f9700ULL + (uintptr_t)slide) - 0x20ULL) | 0x8000000000000000ULL;
+            *(uint64_t *)(lsBuf + lsTypeOff) = 0xd00000000000001eULL;
+            *(uint64_t *)(lsBuf + lsTypeOff + 8) = rectStrPtr;
+            *(void **)(lsBuf + lsPropsOff) = dictObj;
+
+            void *pathObj = NULL;
+            uintptr_t buildPathFn = (uintptr_t)(0x100319d58ULL + (uintptr_t)slide);
+            __asm__ volatile(
+                "fmov s0, wzr\n"
+                "mov x20, %[ls]\n"
+                "blr %[fn]\n"
+                "mov %[out], x0\n"
+                : [out] "=r"(pathObj)
+                : [ls] "r"(lsBuf), [fn] "r"(buildPathFn)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                  "x12", "x13", "x14", "x15", "x16", "x17", "x20", "x30", "v0", "memory");
+            if (pathObj) {
+                typedef void *(*MakeOutlineFn)(void *);
+                void *outlineObj = ((MakeOutlineFn)(0x100300154ULL + (uintptr_t)slide))(pathObj);
+                ((ReleaseFn)(0x1025bb404ULL + (uintptr_t)slide))(pathObj);
+                int32_t outlineOff = *(int32_t *)((uint8_t *)elMeta + 0x40);
+                void *oldOutline = *(void **)(elBuf + outlineOff);
+                if (oldOutline) ((ReleaseFn)(0x1025bb404ULL + (uintptr_t)slide))(oldOutline);
+                *(void **)(elBuf + outlineOff) = outlineObj;
+            }
+
+            int32_t liveShapeOff = *(int32_t *)((uint8_t *)elMeta + 0x4c);
+            void *dstLS = elBuf + liveShapeOff;
+            ((DestroyOptFn)(0x100019f70ULL + (uintptr_t)slide))(
+                dstLS,
+                (void *)(0x103324d08ULL + (uintptr_t)slide),
+                (void *)(0x1026c2fd0ULL + (uintptr_t)slide));
+            typedef void *(*InitWithTakeFn)(void *, void *, void *);
+            ((InitWithTakeFn)lsVWT[4])(dstLS, lsBuf, lsMeta);
+            typedef void (*StoreTagFn)(void *, uint32_t, uint32_t, void *);
+            ((StoreTagFn)lsVWT[7])(dstLS, 0, 1, lsMeta);
+            free(lsBuf);
+        }
+    }
+
+    // 4. Solid fill (fillType = 1) + Copy Background ("com.alightcreative.effects.lift")
+    int32_t fillTypeOff = *(int32_t *)((uint8_t *)elMeta + 0x38);
+    *(uint8_t *)(elBuf + fillTypeOff) = 1;
+
+    void *emptyDict = dlsym(RTLD_DEFAULT, "_swiftEmptyDictionarySingleton");
+    void *emptySet = dlsym(RTLD_DEFAULT, "_swiftEmptySetSingleton");
+    if (emptyDict && emptySet) {
+        void *efVWT = *(void **)((uint8_t *)efMeta - 8);
+        size_t efSize = *(size_t *)((uint8_t *)efVWT + 0x40);
+        int32_t efIdOff = *(int32_t *)((uint8_t *)efMeta + 0x14);
+        int32_t efParamsOff = *(int32_t *)((uint8_t *)efMeta + 0x18);
+        int32_t efRenderGroupOff = *(int32_t *)((uint8_t *)efMeta + 0x1c);
+        int32_t efDisabledOff = *(int32_t *)((uint8_t *)efMeta + 0x20);
+        int32_t efLocalOff = *(int32_t *)((uint8_t *)efMeta + 0x24);
+        int32_t efHiddenOff = *(int32_t *)((uint8_t *)efMeta + 0x28);
+
+        BridgeRetainFn bridgeRetain = (BridgeRetainFn)(0x1025bb41cULL + (uintptr_t)slide);
+        uint8_t *efBuf = (uint8_t *)calloc(1, efSize + 32);
+        if (efBuf) {
+            arc4random_buf(efBuf, 16);
+            efBuf[6] = (efBuf[6] & 0x0F) | 0x40;
+            efBuf[8] = (efBuf[8] & 0x3F) | 0x80;
+
+            AMSwiftString idStr = AMMakeSwiftString(@"com.alightcreative.effects.lift");
+            *(uint64_t *)(efBuf + efIdOff) = idStr.lo;
+            *(uint64_t *)(efBuf + efIdOff + 8) = idStr.hi;
+
+            bridgeRetain(emptyDict);
+            *(void **)(efBuf + efParamsOff) = emptyDict;
+            *(int64_t *)(efBuf + efRenderGroupOff) = 0;
+            bridgeRetain(emptySet);
+            *(void **)(efBuf + efDisabledOff) = emptySet;
+            *(uint8_t *)(efBuf + efLocalOff) = 1;
+            *(uint8_t *)(efBuf + efHiddenOff) = 0;
+
+            uintptr_t addEfAddr = (uintptr_t)(0x1006e89dcULL + (uintptr_t)slide);
+            struct { uint64_t elPtr, efPtr, fn; } aeArgs = {
+                (uint64_t)elBuf, (uint64_t)efBuf, (uint64_t)addEfAddr
+            };
+            __asm__ volatile(
+                "mov x9, %0\n"
+                "ldr x0,  [x9, #0]\n"
+                "mov x1,  #0\n"
+                "mov x2,  #0\n"
+                "mov x3,  #0\n"
+                "mov x4,  #0\n"
+                "ldr x5,  [x9, #8]\n"
+                "ldr x16, [x9, #16]\n"
+                "blr x16\n"
+                :
+                : "r"(&aeArgs)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                  "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                  "x16", "x17", "x20", "x30", "memory",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+            );
+            ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(efBuf, efMeta);
+            free(efBuf);
+        }
+    }
+
+    // 5. Add element to SceneHolder
+    AMCallSceneHolderAddElement(holder, elBuf, slide);
+
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(elBuf, elMeta);
+    free(elBuf);
+    return YES;
+}
+
+typedef struct {
+    NSSet<NSNumber *> * __unsafe_unretained beforeIds;
+    NSString * __unsafe_unretained resultName;
+} AMTagCompContext;
+
+static AMTagCompContext gAMTagCompCtx;
+
+static void AMTagCompEditCallback(void *scenePtr) {
+    if (!scenePtr) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    void *infoMeta = ((MetaFn)(0x1003c5d54ULL + (uintptr_t)slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta || !infoMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    int32_t infoOff = *(int32_t *)((uint8_t *)sceneMeta + 0x10);
+    int32_t titleOff = *(int32_t *)((uint8_t *)infoMeta + 0x18);
+
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t nestedSceneOff = *(int32_t *)((uint8_t *)elMeta + 0x68);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    void **elementsField = (void **)((uint8_t *)scenePtr + elementsOff);
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    void *arrStorage = *elementsField;
+    if (!arrStorage) return;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + hdrOff;
+
+    int existingComps = 0;
+    uint8_t *newGroupEl = NULL;
+    for (int64_t i = count - 1; i >= 0; i--) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint8_t *)(elPtr + typeOff) == 2) {
+            NSString *nestedTitle = AMReadSwiftStringToNSString(elPtr + nestedSceneOff + infoOff + titleOff);
+            if (AMExtractCompTag(nestedTitle)) {
+                existingComps++;
+            }
+            if (!newGroupEl) {
+                uint64_t eid = *(uint64_t *)(elPtr + idOff);
+                if (![gAMTagCompCtx.beforeIds containsObject:@(eid)]) {
+                    newGroupEl = elPtr;
+                }
+            }
+        }
+    }
+    if (!newGroupEl) return;
+
+    NSString *compName = [NSString stringWithFormat:@"Comp %d", existingComps + 1];
+    NSString *compTitle = [NSString stringWithFormat:@"%@ [C:%@]", compName, AMGenerateCompTag()];
+    AMSetSceneElementLabel(newGroupEl, compName, slide);
+
+    AMSwiftString titleSwift = AMMakeSwiftString(compTitle);
+    AMCopySwiftStringAssign(newGroupEl + nestedSceneOff + infoOff + titleOff, &titleSwift);
+    typedef void (*BridgeReleaseFn)(uint64_t);
+    ((BridgeReleaseFn)(0x1025bb404ULL + (uintptr_t)slide))(titleSwift.hi);
+
+    *(int64_t *)(newGroupEl + modSerialOff) += 1;
+    gAMTagCompCtx.resultName = compName;
+}
+
+static NSString *AMTagNewGroupAsComposition(void *holder, NSSet<NSNumber *> *beforeIds, intptr_t slide) {
+    if (!holder) return nil;
+    gAMTagCompCtx.beforeIds = beforeIds;
+    gAMTagCompCtx.resultName = nil;
+
+    struct { uint64_t cb, holderPtr, fn; } peArgs = {
+        (uint64_t)AMTagCompEditCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&peArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    return gAMTagCompCtx.resultName;
+}
+
+typedef struct {
+    uint64_t sourceElId;
+    BOOL didMutate;
+} AMCompSyncContext;
+
+static AMCompSyncContext gAMCompSyncCtx;
+
+static uint8_t *AMFindElementByIdRecursive(uint8_t *scenePtr,
+                                           uint64_t targetId,
+                                           int depth,
+                                           void *sceneMeta,
+                                           void *elMeta) {
+    if (!scenePtr || depth > 16) return NULL;
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t nestedSceneOff = *(int32_t *)((uint8_t *)elMeta + 0x68);
+
+    void *arrStorage = *(void **)(scenePtr + elementsOff);
+    if (!arrStorage) return NULL;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + hdrOff;
+
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint8_t *)(elPtr + typeOff) == 2) {
+            if (*(uint64_t *)(elPtr + idOff) == targetId) {
+                return elPtr;
+            }
+            uint8_t *found = AMFindElementByIdRecursive(elPtr + nestedSceneOff, targetId, depth + 1, sceneMeta, elMeta);
+            if (found) return found;
+        }
+    }
+    return NULL;
+}
+
+static void AMPropagateCompRecursive(uint8_t *scenePtr,
+                                     uint64_t sourceElId,
+                                     NSString *compTag,
+                                     const uint8_t *srcSceneCopy,
+                                     int64_t srcModSerial,
+                                     int depth,
+                                     void *sceneMeta,
+                                     void *infoMeta,
+                                     void *elMeta,
+                                     intptr_t slide) {
+    if (!scenePtr || depth > 16 || !compTag.length || !srcSceneCopy) return;
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    int32_t infoOff = *(int32_t *)((uint8_t *)sceneMeta + 0x10);
+    int32_t titleOff = *(int32_t *)((uint8_t *)infoMeta + 0x18);
+
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t nestedSceneOff = *(int32_t *)((uint8_t *)elMeta + 0x68);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    void **elementsField = (void **)(scenePtr + elementsOff);
+    void *arrStorage = *elementsField;
+    if (!arrStorage) return;
+
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + hdrOff;
+
+    BOOL needsUnique = NO;
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint8_t *)(elPtr + typeOff) == 2) {
+            needsUnique = YES;
+            break;
+        }
+    }
+    if (!needsUnique) return;
+
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    arrStorage = *elementsField;
+    if (!arrStorage) return;
+    count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    basePtr = (uint8_t *)arrStorage + hdrOff;
+
+    void **sceneVWT = *(void ***)((uint8_t *)sceneMeta - 8);
+    typedef void *(*AssignWithCopyFn)(void *, void *, void *);
+    AssignWithCopyFn assignCopy = (AssignWithCopyFn)sceneVWT[3];
+
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        if (*(uint8_t *)(elPtr + typeOff) != 2) continue;
+        uint64_t eid = *(uint64_t *)(elPtr + idOff);
+        if (eid != sourceElId) {
+            NSString *nestedTitle = AMReadSwiftStringToNSString(elPtr + nestedSceneOff + infoOff + titleOff);
+            NSString *tag = AMExtractCompTag(nestedTitle);
+            if ([tag isEqualToString:compTag]) {
+                assignCopy(elPtr + nestedSceneOff, (void *)srcSceneCopy, sceneMeta);
+                int64_t curMod = *(int64_t *)(elPtr + modSerialOff);
+                int64_t baseMod = (curMod > srcModSerial) ? curMod : srcModSerial;
+                *(int64_t *)(elPtr + modSerialOff) = baseMod + (++gAMCompSyncModBump);
+                gAMCompSyncCtx.didMutate = YES;
+                continue;
+            }
+        }
+        AMPropagateCompRecursive(elPtr + nestedSceneOff, sourceElId, compTag, srcSceneCopy, srcModSerial, depth + 1, sceneMeta, infoMeta, elMeta, slide);
+    }
+}
+
+static void AMCompSyncEditCallback(void *scenePtr) {
+    if (!scenePtr || gAMCompSyncCtx.sourceElId == 0) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void *(*CopyFn)(void *, void *, void *);
+    typedef void (*DestroyFn)(void *, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    void *infoMeta = ((MetaFn)(0x1003c5d54ULL + (uintptr_t)slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta || !infoMeta || !elMeta) return;
+
+    uint8_t *srcEl = AMFindElementByIdRecursive((uint8_t *)scenePtr, gAMCompSyncCtx.sourceElId, 0, sceneMeta, elMeta);
+    if (!srcEl) return;
+
+    int32_t infoOff = *(int32_t *)((uint8_t *)sceneMeta + 0x10);
+    int32_t titleOff = *(int32_t *)((uint8_t *)infoMeta + 0x18);
+    int32_t nestedSceneOff = *(int32_t *)((uint8_t *)elMeta + 0x68);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    NSString *srcTitle = AMReadSwiftStringToNSString(srcEl + nestedSceneOff + infoOff + titleOff);
+    NSString *compTag = AMExtractCompTag(srcTitle);
+    if (!compTag.length) return;
+
+    int64_t srcModSerial = *(int64_t *)(srcEl + modSerialOff);
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *srcSceneCopy = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!srcSceneCopy) return;
+
+    ((CopyFn)(0x100019e78ULL + (uintptr_t)slide))(srcEl + nestedSceneOff, srcSceneCopy, sceneMeta);
+    AMPropagateCompRecursive((uint8_t *)scenePtr, gAMCompSyncCtx.sourceElId, compTag, srcSceneCopy, srcModSerial, 0, sceneMeta, infoMeta, elMeta, slide);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(srcSceneCopy, sceneMeta);
+    free(srcSceneCopy);
+}
+
+static void AMSyncCompositionFromElement(void *holder, uint64_t editedElId, intptr_t slide) {
+    if (!holder || editedElId == 0 || gAMCompSyncInFlight) return;
+    gAMCompSyncInFlight = YES;
+    gAMCompSyncCtx.sourceElId = editedElId;
+    gAMCompSyncCtx.didMutate = NO;
+
+    struct { uint64_t cb, holderPtr, fn; } peArgs = {
+        (uint64_t)AMCompSyncEditCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&peArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+
+    BOOL didMutate = gAMCompSyncCtx.didMutate;
+    gAMCompSyncInFlight = NO;
+    if (didMutate) {
+        int64_t curTime = AMReadHolderCurrentTime(holder, slide);
+        AMPuppetSeekHolderToTimeMs(holder, curTime);
+    }
+}
+
+static void AMHook_editNavNestedViewDidLoad(id self, SEL _cmd) {
+    if (gOrigEditNavNestedViewDidLoad) {
+        ((void (*)(id, SEL))gOrigEditNavNestedViewDidLoad)(self, _cmd);
+    }
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(self, slide);
+    if (holder) {
+        uint64_t topId = AMReadHolderDeepestNestedElId(holder, slide);
+        if (topId != 0) {
+            gAMLastEditedNestedElId = topId;
+            gAMLastEditedHolder = holder;
+        }
+        AMSwiftRelease(holder, slide);
+    }
+}
+
+static void AMHook_editNavNestedDidSelect(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *ip) {
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(self, slide);
+    uint64_t beforeTopId = holder ? AMReadHolderDeepestNestedElId(holder, slide) : 0;
+
+    if (gOrigEditNavNestedDidSelect) {
+        ((void (*)(id, SEL, id, id))gOrigEditNavNestedDidSelect)(self, _cmd, cv, ip);
+    }
+
+    if (holder) {
+        uint64_t afterTopId = AMReadHolderDeepestNestedElId(holder, slide);
+        if (beforeTopId != 0 && afterTopId != beforeTopId) {
+            gAMLastEditedNestedElId = 0;
+            AMSyncCompositionFromElement(holder, beforeTopId, slide);
+        } else if (afterTopId != 0) {
+            gAMLastEditedNestedElId = afterTopId;
+            gAMLastEditedHolder = holder;
+        }
+        AMSwiftRelease(holder, slide);
+    }
+}
+
+static void AMHook_projHolderExecSaveSync(id self, SEL _cmd) {
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = (__bridge void *)self;
+    if (holder && gAMLastEditedNestedElId != 0 && gAMLastEditedHolder == holder) {
+        AMSyncCompositionFromElement(holder, gAMLastEditedNestedElId, slide);
+    }
+    if (gOrigProjHolderExecSaveSync) {
+        ((void (*)(id, SEL))gOrigProjHolderExecSaveSync)(self, _cmd);
+    }
+}
+
+static UIImage *AMDrawAdjustmentLayerIcon(void) {
+    CGSize sz = CGSizeMake(32.0, 32.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor whiteColor] setStroke];
+        [[UIColor whiteColor] setFill];
+        CGContextSetLineWidth(ctx, 2.0);
+        CGRect circle = CGRectMake(5.0, 5.0, 22.0, 22.0);
+        CGContextStrokeEllipseInRect(ctx, circle);
+        CGContextSaveGState(ctx);
+        CGContextAddEllipseInRect(ctx, circle);
+        CGContextClip(ctx);
+        CGContextFillRect(ctx, CGRectMake(5.0, 5.0, 11.0, 22.0));
+        CGContextRestoreGState(ctx);
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *AMDrawCompositionIcon(void) {
+    CGSize sz = CGSizeMake(32.0, 32.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor whiteColor] setStroke];
+        [[UIColor whiteColor] setFill];
+        CGContextSetLineWidth(ctx, 1.8);
+        UIBezierPath *outer = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(4.0, 6.0, 24.0, 20.0) cornerRadius:3.0];
+        [outer stroke];
+        // Filmstrip / comp inner layers icon
+        CGContextFillRect(ctx, CGRectMake(8.0, 10.0, 16.0, 2.5));
+        CGContextFillRect(ctx, CGRectMake(8.0, 14.8, 16.0, 2.5));
+        CGContextFillRect(ctx, CGRectMake(8.0, 19.6, 16.0, 2.5));
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static void *AMReadObjectLibraryHolder(id vc, intptr_t slide) {
+    if (!vc) return NULL;
+    Ivar iv = class_getInstanceVariable([vc class], "holder");
+    if (iv) {
+        void *h = *(void **)((uint8_t *)(__bridge void *)vc + ivar_getOffset(iv));
+        if (h) return h;
+    }
+    ptrdiff_t off = *(ptrdiff_t *)(0x10333f588ULL + (uintptr_t)slide);
+    return *(void **)((uint8_t *)(__bridge void *)vc + off);
+}
+
+static void AMCloseAddObjectDrawer(UIViewController *vc) {
+    if (!vc) return;
+    if (vc.presentingViewController) {
+        [vc dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
+    // Walk up container views to tap the native 'X' close button if embedded in LibraryPanelVC
+    UIView *root = vc.view;
+    while (root.superview && root.superview.bounds.size.height < [UIScreen mainScreen].bounds.size.height * 0.9) {
+        root = root.superview;
+    }
+    UIView *container = root.superview ?: root;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:container];
+    while (queue.count > 0) {
+        UIView *cur = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([cur isKindOfClass:[UIButton class]]) {
+            UIButton *b = (UIButton *)cur;
+            for (id t in b.allTargets) {
+                NSArray<NSString *> *acts = [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside];
+                for (NSString *a in acts) {
+                    if ([a containsString:@"Close"] || [a containsString:@"close"] || [a containsString:@"Dismiss"]) {
+                        [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        return;
+                    }
+                }
+            }
+        }
+        for (UIView *sub in cur.subviews) [queue addObject:sub];
+    }
+}
+
+static NSInteger AMHook_objLibNumItems(id self, SEL _cmd, UICollectionView *cv, NSInteger section) {
+    NSInteger orig = 0;
+    if (gOrigObjLibNumItems) {
+        orig = ((NSInteger (*)(id, SEL, id, NSInteger))gOrigObjLibNumItems)(self, _cmd, cv, section);
+    }
+    return orig + 2;
+}
+
+static CGSize AMHook_objLibSizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
+    NSInteger total = [cv numberOfItemsInSection:ip.section];
+    if (total <= 4 && gOrigObjLibSizeForItem) {
+        return ((CGSize (*)(id, SEL, id, id, id))gOrigObjLibSizeForItem)(self, _cmd, cv, layout, ip);
+    }
+    CGFloat w = cv.bounds.size.width;
+    CGFloat h = cv.bounds.size.height;
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    CGFloat spacingX = 8.0, spacingY = 8.0;
+    if ([layout isKindOfClass:[UICollectionViewFlowLayout class]]) {
+        UICollectionViewFlowLayout *fl = (UICollectionViewFlowLayout *)layout;
+        insets = fl.sectionInset;
+        spacingX = fl.minimumInteritemSpacing;
+        spacingY = fl.minimumLineSpacing;
+    }
+    CGFloat availW = MAX(120.0, w - insets.left - insets.right - spacingX * 2.0);
+    CGFloat availH = MAX(100.0, h - insets.top - insets.bottom - spacingY);
+    CGFloat cellW = floor(availW / 3.0);
+    CGFloat cellH = floor(availH / 2.0);
+    return CGSizeMake(cellW, cellH);
+}
+
+static UICollectionViewCell *AMHook_objLibCellForItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *ip) {
+    NSInteger origCount = gOrigObjLibNumItems ? ((NSInteger (*)(id, SEL, id, NSInteger))gOrigObjLibNumItems)(self, @selector(collectionView:numberOfItemsInSection:), cv, ip.section) : 4;
+    if (ip.item < origCount && gOrigObjLibCellForItem) {
+        UICollectionViewCell *cell = ((UICollectionViewCell *(*)(id, SEL, id, id))gOrigObjLibCellForItem)(self, _cmd, cv, ip);
+        if (cell.reuseIdentifier.length) {
+            gAMObjLibReuseId = cell.reuseIdentifier;
+        }
+        return cell;
+    }
+
+    NSString *reuseId = gAMObjLibReuseId.length ? gAMObjLibReuseId : @"kObjectLibraryCell";
+    UICollectionViewCell *cell = [cv dequeueReusableCellWithReuseIdentifier:reuseId forIndexPath:ip];
+    BOOL isAdj = (ip.item == origCount);
+
+    if ([cell respondsToSelector:@selector(titleLabel)]) {
+        UILabel *lbl = ((UILabel *(*)(id, SEL))objc_msgSend)(cell, @selector(titleLabel));
+        lbl.text = isAdj ? @"Adjustment Layer" : @"Composition";
+        lbl.numberOfLines = 2;
+        lbl.adjustsFontSizeToFitWidth = YES;
+        lbl.minimumScaleFactor = 0.75;
+    }
+    if ([cell respondsToSelector:@selector(thumbnailImageView)]) {
+        UIImageView *iv = ((UIImageView *(*)(id, SEL))objc_msgSend)(cell, @selector(thumbnailImageView));
+        iv.image = isAdj ? AMDrawAdjustmentLayerIcon() : AMDrawCompositionIcon();
+        iv.tintColor = [UIColor whiteColor];
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+    }
+    return cell;
+}
+
+static void AMHook_objLibDidSelectItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *ip) {
+    NSInteger origCount = gOrigObjLibNumItems ? ((NSInteger (*)(id, SEL, id, NSInteger))gOrigObjLibNumItems)(self, @selector(collectionView:numberOfItemsInSection:), cv, ip.section) : 4;
+    if (ip.item < origCount) {
+        if (gOrigObjLibDidSelectItem) {
+            ((void (*)(id, SEL, id, id))gOrigObjLibDidSelectItem)(self, _cmd, cv, ip);
+        }
+        return;
+    }
+
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMReadObjectLibraryHolder(self, slide);
+    if (!holder) return;
+
+    if (ip.item == origCount) {
+        // Adjustment Layer
+        AMCreateAdjustmentLayerInHolder(holder, slide);
+        if (@available(iOS 10.0, *)) {
+            UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [h impactOccurred];
+        }
+        AMCloseAddObjectDrawer((UIViewController *)self);
+    } else {
+        // Composition: reuse Empty Group creation then tag as Composition
+        NSSet<NSNumber *> *beforeIds = AMCollectCurrentSceneElementIds(holder, slide);
+        NSInteger emptyGroupIdx = 1; // Row 0 col 1 in 2x2 ObjectLibrary grid
+        NSIndexPath *groupIp = [NSIndexPath indexPathForItem:emptyGroupIdx inSection:ip.section];
+        if (gOrigObjLibDidSelectItem) {
+            ((void (*)(id, SEL, id, id))gOrigObjLibDidSelectItem)(self, _cmd, cv, groupIp);
+        }
+        AMTagNewGroupAsComposition(holder, beforeIds, slide);
+        if (@available(iOS 10.0, *)) {
+            UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [h impactOccurred];
+        }
+    }
+}
+
+static void AMMultiSelectorOnTapPreCompose(id self, SEL _cmd, id sender) {
+    (void)_cmd;
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMSwiftWeakLoadHolder(self, slide);
+    NSSet<NSNumber *> *beforeIds = holder ? AMCollectCurrentSceneElementIds(holder, slide) : [NSSet set];
+
+    if (gOrigMultiSelectorOnTapGroup) {
+        ((void (*)(id, SEL, id))gOrigMultiSelectorOnTapGroup)(self, @selector(onTapGroup:), sender);
+    }
+
+    if (holder) {
+        AMTagNewGroupAsComposition(holder, beforeIds, slide);
+        AMSwiftRelease(holder, slide);
+        if (@available(iOS 10.0, *)) {
+            UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [h impactOccurred];
+        }
+    }
+}
+
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
     @autoreleasepool {
@@ -38157,6 +39170,40 @@ static void AlightMotionModsInit(void) {
                     (IMP)AMHook_multiSelectorOnTapExcludeGroup,
                     &gOrigMultiSelectorOnTapExcludeGroup);
 
+    // Module 32: AE Adjustment Layer, Composition & Pre-Compose
+    Class multiNavCls = objc_getClass("_TtC12AlightMotion18MultiSelectorNavVC");
+    if (multiNavCls) {
+        class_addMethod(multiNavCls, @selector(am_onTapPreCompose:), (IMP)AMMultiSelectorOnTapPreCompose, "v@:@");
+    }
+    AMSwizzleMethod(@"_TtC12AlightMotion20ObjectLibraryPanelVC",
+                    @"collectionView:numberOfItemsInSection:",
+                    (IMP)AMHook_objLibNumItems,
+                    &gOrigObjLibNumItems);
+    AMSwizzleMethod(@"_TtC12AlightMotion20ObjectLibraryPanelVC",
+                    @"collectionView:layout:sizeForItemAtIndexPath:",
+                    (IMP)AMHook_objLibSizeForItem,
+                    &gOrigObjLibSizeForItem);
+    AMSwizzleMethod(@"_TtC12AlightMotion20ObjectLibraryPanelVC",
+                    @"collectionView:cellForItemAtIndexPath:",
+                    (IMP)AMHook_objLibCellForItem,
+                    &gOrigObjLibCellForItem);
+    AMSwizzleMethod(@"_TtC12AlightMotion20ObjectLibraryPanelVC",
+                    @"collectionView:didSelectItemAtIndexPath:",
+                    (IMP)AMHook_objLibDidSelectItem,
+                    &gOrigObjLibDidSelectItem);
+    AMSwizzleMethod(@"_TtC12AlightMotion20EditNavNestedSceneVC",
+                    @"viewDidLoad",
+                    (IMP)AMHook_editNavNestedViewDidLoad,
+                    &gOrigEditNavNestedViewDidLoad);
+    AMSwizzleMethod(@"_TtC12AlightMotion20EditNavNestedSceneVC",
+                    @"collectionView:didSelectItemAtIndexPath:",
+                    (IMP)AMHook_editNavNestedDidSelect,
+                    &gOrigEditNavNestedDidSelect);
+    AMSwizzleMethod(@"_TtC12AlightMotion13ProjectHolder",
+                    @"executePendingSaveProjectSync",
+                    (IMP)AMHook_projHolderExecSaveSync,
+                    &gOrigProjHolderExecSaveSync);
+
     // Module 7: Puppet Tool (EditingPanelVC native cards, Timeline KeyframeView diamonds, Metal uniform hook)
     [AMPuppetStore shared];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -38295,7 +39342,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.12-3";
+                static NSString *const kAMModBuildVersion = @"2026.12.12-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
