@@ -29993,8 +29993,9 @@ static AMTSFUniformLayout gAMTimeSliceLayout;
 static AMMBLooksUniformLayout gAMMBLooksLayout;
 static AMRSMBUniformLayout gAMRSMBLayout;
 static AMGlitchifyUniformLayout gAMGlitchifyLayout;
-static AMDGFPSORecord gAMDeepGlowPSOs[32];
+static AMDGFPSORecord gAMDeepGlowPSOs[64];
 static int gAMDeepGlowPSOCount = 0;
+static int gAMDeepGlowPSONext = 0;
 
 static void AMParseACShaderParams(NSString *source, void (^onField)(NSString *name, AMDGFFieldSpec spec)) {
     if (source.length == 0 || !onField) return;
@@ -30299,8 +30300,13 @@ static void AMCustomShaderRegisterRenderPSO(MTLRenderPipelineDescriptor *desc, i
             break;
         }
     }
-    if (!found && gAMDeepGlowPSOCount < 32) {
-        gAMDeepGlowPSOs[gAMDeepGlowPSOCount++] = { ptr, blendEnabled, kind };
+    if (!found) {
+        if (gAMDeepGlowPSOCount < 64) {
+            gAMDeepGlowPSOs[gAMDeepGlowPSOCount++] = { ptr, blendEnabled, kind };
+        } else {
+            gAMDeepGlowPSOs[gAMDeepGlowPSONext] = { ptr, blendEnabled, kind };
+            gAMDeepGlowPSONext = (gAMDeepGlowPSONext + 1) % 64;
+        }
     }
     os_unfair_lock_unlock(&gAMDeepGlowLock);
     __atomic_store_n(&gAMDeepGlowAnyPSOActive, 1, __ATOMIC_RELEASE);
@@ -30736,21 +30742,21 @@ static NSString *const kAMDeepGlowMSLSource =
     @"fragment float4 dgf_postprocess_frag(\n"
     @"    DGFVertOut in [[stage_in]],\n"
     @"    texture2d<float, access::sample> srcTex   [[texture(0)]],\n"
-    @"    texture2d<float, access::read>   preTex   [[texture(1)]],\n"
-    @"    texture2d<float, access::read>   accumTex [[texture(2)]],\n"
+    @"    texture2d<float, access::sample> preTex   [[texture(1)]],\n"
+    @"    texture2d<float, access::sample> accumTex [[texture(2)]],\n"
     @"    constant DGFPostParams& p [[buffer(0)]])\n"
     @"{\n"
     @"    constexpr sampler sampZero(coord::normalized, address::clamp_to_zero, filter::linear);\n"
+    @"    constexpr sampler sampEdge(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     @"    float2 uv = in.pos.xy / float2(float(p.width), float(p.height));\n"
-    @"    uint2 gid = uint2(clamp(int2(in.pos.xy), int2(0), int2(int(p.width) - 1, int(p.height) - 1)));\n"
     @"    if (p.mode == 0u) {\n"
     @"        return srcTex.sample(sampZero, uv);\n"
     @"    }\n"
     @"    if (p.mode == 1u) {\n"
-    @"        float3 c = preTex.read(gid).rgb;\n"
+    @"        float3 c = preTex.sample(sampEdge, uv).rgb;\n"
     @"        return float4(c, 1.0f);\n"
     @"    }\n"
-    @"    float3 rgb = accumTex.read(gid).rgb;\n"
+    @"    float3 rgb = accumTex.sample(sampEdge, uv).rgb;\n"
     @"    if (p.isScreen != 0u) {\n"
     @"        rgb *= p.exposure;\n"
     @"    }\n"
@@ -31020,7 +31026,7 @@ static AMDGFPyramidSet *AMDGFCheckoutPyramid(id<MTLDevice> dev, uint32_t w, uint
             break;
         }
     }
-    if (!found && gAMDGFPyramidPool.count >= 2) {
+    if (!found && gAMDGFPyramidPool.count >= 1) {
         NSInteger oldestIdx = 0;
         uint64_t oldestStamp = UINT64_MAX;
         for (NSInteger i = 0; i < (NSInteger)gAMDGFPyramidPool.count; ++i) {
@@ -31050,7 +31056,7 @@ static void AMDGFReturnPyramid(AMDGFPyramidSet *set) {
     os_unfair_lock_lock(&gAMDeepGlowLock);
     if (!gAMDGFPyramidPool) gAMDGFPyramidPool = [NSMutableArray array];
     set->stamp = ++gAMDGFStampCounter;
-    if (gAMDGFPyramidPool.count >= 2) {
+    if (gAMDGFPyramidPool.count >= 1) {
         NSInteger oldestIdx = 0;
         uint64_t oldestStamp = UINT64_MAX;
         for (NSInteger i = 0; i < (NSInteger)gAMDGFPyramidPool.count; ++i) {
@@ -31098,7 +31104,8 @@ static inline void AMDGFDispatch2D(id<MTLComputeCommandEncoder> ce, id<MTLComput
     if (th > 16) th = 16;
     if (th == 0) th = 1;
     [ce setComputePipelineState:cps];
-    [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+    [ce dispatchThreadgroups:MTLSizeMake((w + tw - 1) / tw, (h + th - 1) / th, 1)
+       threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
 }
 
 struct AMDeepGlowPendingState {
@@ -31195,6 +31202,7 @@ static BOOL AMGlitchifyHasValidMagic(const uint8_t *buf, NSUInteger len) {
 }
 
 static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &state) {
+    @try {
     id<MTLCommandBuffer> cb = state.cmdBuf;
     id<MTLTexture> srcTex = state.srcTex;
     id<MTLTexture> dstTex = state.dstTex;
@@ -31203,6 +31211,13 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
     uint32_t W = (uint32_t)dstTex.width;
     uint32_t H = (uint32_t)dstTex.height;
     if (W == 0 || H == 0) return;
+
+    // Cap internal glow pyramid resolution to prevent export OOM/Jetsam on 4K + 1.0 overdraw
+    static constexpr uint32_t kAMDGFMaxPyrDim = 1920u;
+    uint32_t maxDim = (W > H) ? W : H;
+    float pyrScale = (maxDim > kAMDGFMaxPyrDim) ? ((float)kAMDGFMaxPyrDim / (float)maxDim) : 1.0f;
+    uint32_t pw = (maxDim > kAMDGFMaxPyrDim) ? (uint32_t)fmaxf(1.0f, roundf((float)W * pyrScale)) : W;
+    uint32_t ph = (maxDim > kAMDGFMaxPyrDim) ? (uint32_t)fmaxf(1.0f, roundf((float)H * pyrScale)) : H;
 
     AMDGFUniformLayout lay;
     os_unfair_lock_lock(&gAMDeepGlowLock);
@@ -31256,7 +31271,7 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
 
     BOOL isScreen = (blendMode == 0);
     BOOL viewSource = (viewMode == 0);
-    float effRadius = radius * downsampleScale * 0.5f;
+    float effRadius = radius * downsampleScale * 0.5f * pyrScale;
 
     auto encodePostPass = [&](uint32_t mode, id<MTLTexture> preTex, id<MTLTexture> accumTex) {
         DGFPostParams pp;
@@ -31299,8 +31314,15 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
         return;
     }
 
-    AMDGFPyramidSet *pool = AMDGFCheckoutPyramid(dev, W, H);
+    AMDGFPyramidSet *pool = AMDGFCheckoutPyramid(dev, pw, ph);
     if (!pool) return;
+
+    auto releasePoolOnComplete = [&](AMDGFPyramidSet *p) {
+        if (!p) return;
+        [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> _cb) {
+            AMDGFReturnPyramid(p);
+        }];
+    };
 
     // -------------------------------------------------------------------------
     // PASS 1: PreProcess (CA, Premult, Threshold, Gamma, Exposure)
@@ -31313,8 +31335,8 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
     }
 
     DGFPreParams preP;
-    preP.width = W;
-    preP.height = H;
+    preP.width = pw;
+    preP.height = ph;
     preP.threshold = threshold;
     preP.invThreshold = (threshold > 0.0f) ? (1.0f / threshold) : 0.0f;
     preP.thresholdSmooth = thresholdSmooth;
@@ -31336,12 +31358,12 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
         [ce setTexture:srcTex atIndex:0];
         [ce setTexture:pool->preBuf atIndex:1];
         [ce setBytes:&preP length:sizeof(preP) atIndex:0];
-        AMDGFDispatch2D(ce, bank.cpsPre, W, H);
+        AMDGFDispatch2D(ce, bank.cpsPre, pw, ph);
 
         if (viewSource) {
             [ce endEncoding];
             encodePostPass(1u, pool->preBuf, nil);
-            AMDGFReturnPyramid(pool);
+            releasePoolOnComplete(pool);
             return;
         }
 
@@ -31376,8 +31398,8 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
 
             int lvl = 0;
             while (lvl < 7 && (refSigma / (float)(1 << (lvl + 1))) >= 1.8f) {
-                uint32_t nw = W >> (lvl + 1);
-                uint32_t nh = H >> (lvl + 1);
+                uint32_t nw = pw >> (lvl + 1);
+                uint32_t nh = ph >> (lvl + 1);
                 if (nw < 8 || nh < 8) break;
                 ++lvl;
             }
@@ -31387,8 +31409,8 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
         }
 
         // Build pyramid levels 1..maxPyrLevel once
-        uint32_t lvlW[8] = { W };
-        uint32_t lvlH[8] = { H };
+        uint32_t lvlW[8] = { pw };
+        uint32_t lvlH[8] = { ph };
         for (int lvl = 1; lvl <= maxPyrLevel; ++lvl) {
             uint32_t nw = lvlW[lvl - 1] / 2; if (nw < 1) nw = 1;
             uint32_t nh = lvlH[lvl - 1] / 2; if (nh < 1) nh = 1;
@@ -31396,7 +31418,7 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
             lvlH[lvl] = nh;
             if (!pool->pyramid[lvl]) {
                 pool->pyramid[lvl] = AMDGFMakePrivateRGBA16F(dev, nw, nh);
-                if (!pool->pyramid[lvl]) { [ce endEncoding]; AMDGFReturnPyramid(pool); return; }
+                if (!pool->pyramid[lvl]) { [ce endEncoding]; releasePoolOnComplete(pool); return; }
             }
             id<MTLTexture> prevTex = (lvl == 1) ? pool->preBuf : pool->pyramid[lvl - 1];
             [ce setTexture:prevTex atIndex:0];
@@ -31422,7 +31444,7 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
         for (int k = 0; k < numIter; ++k) {
             int lvl = octaves[k].lvl;
             if (!ensureLevelWorkTextures(lvl)) {
-                [ce endEncoding]; AMDGFReturnPyramid(pool); return;
+                [ce endEncoding]; releasePoolOnComplete(pool); return;
             }
             uint32_t lw = lvlW[lvl];
             uint32_t lh = lvlH[lvl];
@@ -31450,7 +31472,7 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
             AMDGFDispatch2D(ce, useRotated ? bank.cpsBlurDir : bank.cpsBlurH, lw, lh);
 
             BOOL firstAtLvl = !levelHasData[lvl];
-            id<MTLTexture> accumIn = pool->levelAccum[lvl];
+            id<MTLTexture> accumIn = firstAtLvl ? pool->scratchB[lvl] : pool->levelAccum[lvl];
             id<MTLTexture> accumOut = firstAtLvl ? pool->levelAccum[lvl] : pool->scratchB[lvl];
 
             DGFBlurParams bpV;
@@ -31481,12 +31503,12 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
         for (int lvl = maxPyrLevel; lvl >= 1; --lvl) {
             if (!levelHasData[lvl]) continue;
             if (!ensureLevelWorkTextures(lvl - 1)) {
-                [ce endEncoding]; AMDGFReturnPyramid(pool); return;
+                [ce endEncoding]; releasePoolOnComplete(pool); return;
             }
             BOOL firstDst = !levelHasData[lvl - 1];
             uint32_t dw = lvlW[lvl - 1];
             uint32_t dh = lvlH[lvl - 1];
-            id<MTLTexture> fineIn = pool->levelAccum[lvl - 1];
+            id<MTLTexture> fineIn = firstDst ? pool->scratchB[lvl - 1] : pool->levelAccum[lvl - 1];
             id<MTLTexture> fineOut = firstDst ? pool->levelAccum[lvl - 1] : pool->scratchB[lvl - 1];
 
             DGFUpsampleParams up;
@@ -31515,8 +31537,11 @@ static void AMDeepGlowFastExecuteOnCommandBuffer(const AMDeepGlowPendingState &s
     // -------------------------------------------------------------------------
     // PASS 3: PostProcess (Exposure, Gamma, Dither, Tint, Unmult, Composite)
     // -------------------------------------------------------------------------
-    encodePostPass(2u, pool->preBuf, pool->levelAccum[0]);
-    AMDGFReturnPyramid(pool);
+    if (pool->levelAccum[0]) {
+        encodePostPass(2u, pool->preBuf, pool->levelAccum[0]);
+    }
+    releasePoolOnComplete(pool);
+    } @catch (__unused NSException *ex) {}
 }
 
 // ============================================================================
@@ -36471,6 +36496,7 @@ static BOOL AMDGFShouldInterceptDraw(id enc) {
     if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) == 0, 1)) return NO;
     if (gAMDeepGlowEncState.enc != enc || gAMDeepGlowEncState.effectKind == 0) return NO;
     if (!gAMDeepGlowEncState.srcTex || !gAMDeepGlowEncState.dstTex || !gAMDeepGlowEncState.hasParams) return NO;
+    if (gAMDeepGlowEncState.dstTex.textureType != MTLTextureType2D || gAMDeepGlowEncState.dstTex.sampleCount != 1) return NO;
     if (gAMDeepGlowEncState.effectKind == 1) {
         if (!AMDeepGlowHasValidMagic(gAMDeepGlowEncState.paramsBuf, gAMDeepGlowEncState.paramsLen)) return NO;
     } else if (gAMDeepGlowEncState.effectKind == 2) {
@@ -39614,7 +39640,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.13-1";
+                static NSString *const kAMModBuildVersion = @"2026.12.13-2";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
