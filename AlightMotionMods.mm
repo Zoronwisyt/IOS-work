@@ -38043,7 +38043,7 @@ static NSSet<NSNumber *> *AMCollectCurrentSceneElementIds(void *holder, intptr_t
         }
     }
 
-    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(sceneBuf, sceneMeta);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(sceneBuf, (void *)(0x1003c6b10ULL + (uintptr_t)slide));
     free(sceneBuf);
     return ids;
 }
@@ -38116,7 +38116,7 @@ static BOOL AMCreateAdjustmentLayerInHolder(void *holder, intptr_t slide) {
             if ([lbl hasPrefix:@"Adjustment Layer"]) adjCount++;
         }
     }
-    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(sceneBuf, sceneMeta);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(sceneBuf, (void *)(0x1003c6b10ULL + (uintptr_t)slide));
     free(sceneBuf);
 
     int64_t curTime = AMReadHolderCurrentTime(holder, slide);
@@ -38307,7 +38307,7 @@ static BOOL AMCreateAdjustmentLayerInHolder(void *holder, intptr_t slide) {
                   "x16", "x17", "x20", "x30", "memory",
                   "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
             );
-            ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(efBuf, efMeta);
+            ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(efBuf, (void *)(0x100459f90ULL + (uintptr_t)slide));
             free(efBuf);
         }
     }
@@ -38315,7 +38315,7 @@ static BOOL AMCreateAdjustmentLayerInHolder(void *holder, intptr_t slide) {
     // 5. Add element to SceneHolder
     AMCallSceneHolderAddElement(holder, elBuf, slide);
 
-    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(elBuf, elMeta);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(elBuf, (void *)(0x1003e0404ULL + (uintptr_t)slide));
     free(elBuf);
     return YES;
 }
@@ -38593,9 +38593,9 @@ static void AMCompSyncEditCallback(void *scenePtr) {
     uint8_t *srcSceneCopy = (uint8_t *)calloc(1, sceneSize + 32);
     if (!srcSceneCopy) return;
 
-    ((CopyFn)(0x100019e78ULL + (uintptr_t)slide))(srcEl + nestedSceneOff, srcSceneCopy, sceneMeta);
+    ((CopyFn)(0x100019e78ULL + (uintptr_t)slide))(srcEl + nestedSceneOff, srcSceneCopy, (void *)(0x1003c6b10ULL + (uintptr_t)slide));
     AMPropagateCompRecursive((uint8_t *)scenePtr, gAMCompSyncCtx.sourceElId, compTag, srcSceneCopy, srcModSerial, 0, sceneMeta, infoMeta, elMeta, slide);
-    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(srcSceneCopy, sceneMeta);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(srcSceneCopy, (void *)(0x1003c6b10ULL + (uintptr_t)slide));
     free(srcSceneCopy);
 }
 
@@ -38856,7 +38856,14 @@ static void AMHook_objLibDidSelectItem(id self, SEL _cmd, UICollectionView *cv, 
         if (gOrigObjLibDidSelectItem) {
             ((void (*)(id, SEL, id, id))gOrigObjLibDidSelectItem)(self, _cmd, cv, groupIp);
         }
-        AMTagNewGroupAsComposition(holder, beforeIds, slide);
+        NSString *tagged = AMTagNewGroupAsComposition(holder, beforeIds, slide);
+        if (!tagged) {
+            AMSwiftRetain(holder, slide);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AMTagNewGroupAsComposition(holder, beforeIds, slide);
+                AMSwiftRelease(holder, slide);
+            });
+        }
         if (@available(iOS 10.0, *)) {
             UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
             [h impactOccurred];
@@ -39342,7 +39349,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.12-4";
+                static NSString *const kAMModBuildVersion = @"2026.12.12-5";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
