@@ -38986,7 +38986,6 @@ static NSString *AMFormatExportETA(double seconds) {
 
     UIProgressView *pv = nil;
     UILabel *rl = nil;
-    UILabel *wl = nil;
     if ([vc respondsToSelector:@selector(progressView)]) {
         id obj = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(progressView));
         if ([obj isKindOfClass:[UIProgressView class]]) pv = (UIProgressView *)obj;
@@ -38994,10 +38993,6 @@ static NSString *AMFormatExportETA(double seconds) {
     if ([vc respondsToSelector:@selector(progressRateLabel)]) {
         id obj = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(progressRateLabel));
         if ([obj isKindOfClass:[UILabel class]]) rl = (UILabel *)obj;
-    }
-    if ([vc respondsToSelector:@selector(warningLabel)]) {
-        id obj = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(warningLabel));
-        if ([obj isKindOfClass:[UILabel class]]) wl = (UILabel *)obj;
     }
 
     UIView *superview = rl.superview ?: pv.superview ?: vc.view;
@@ -39011,12 +39006,10 @@ static NSString *AMFormatExportETA(double seconds) {
         eta.translatesAutoresizingMaskIntoConstraints = NO;
         eta.textAlignment = NSTextAlignmentCenter;
         eta.numberOfLines = 1;
-        CGFloat pt = (rl && rl.font.pointSize > 1.0) ? MAX(12.0, rl.font.pointSize - 1.0) : 13.0;
-        eta.font = [UIFont monospacedDigitSystemFontOfSize:pt weight:UIFontWeightMedium];
+        eta.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightMedium];
         eta.textColor = rl.textColor ? [rl.textColor colorWithAlphaComponent:0.78] : [UIColor colorWithWhite:1.0 alpha:0.78];
         [superview addSubview:eta];
 
-        [superview layoutIfNeeded];
         UIView *anchorX = (UIView *)pv ?: (UIView *)rl ?: superview;
         [NSLayoutConstraint activateConstraints:@[
             [eta.centerXAnchor constraintEqualToAnchor:anchorX.centerXAnchor],
@@ -39024,24 +39017,12 @@ static NSString *AMFormatExportETA(double seconds) {
             [eta.trailingAnchor constraintLessThanOrEqualToAnchor:superview.trailingAnchor constant:-16.0]
         ]];
 
-        BOOL placeBelowRate = NO;
         if (rl && rl.superview == superview) {
-            if (!wl || wl.superview != superview) {
-                placeBelowRate = YES;
-            } else {
-                CGFloat gap = CGRectGetMinY(wl.frame) - CGRectGetMaxY(rl.frame);
-                placeBelowRate = (gap >= 24.0);
-            }
-        }
-        if (placeBelowRate) {
-            [eta.topAnchor constraintEqualToAnchor:rl.bottomAnchor constant:4.0].active = YES;
+            [eta.topAnchor constraintEqualToAnchor:rl.bottomAnchor constant:3.0].active = YES;
+        } else if (pv && pv.superview == superview) {
+            [eta.topAnchor constraintEqualToAnchor:pv.bottomAnchor constant:24.0].active = YES;
         } else {
-            UIView *topTarget = (UIView *)pv ?: (UIView *)rl;
-            if (topTarget && topTarget.superview == superview) {
-                [eta.bottomAnchor constraintEqualToAnchor:topTarget.topAnchor constant:-6.0].active = YES;
-            } else {
-                [eta.centerYAnchor constraintEqualToAnchor:superview.centerYAnchor constant:24.0].active = YES;
-            }
+            [eta.centerYAnchor constraintEqualToAnchor:superview.centerYAnchor constant:24.0].active = YES;
         }
     }
 
