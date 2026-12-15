@@ -445,6 +445,28 @@ static NSString *AMFixEffectShaderMSL(NSString *source) {
                                     withString:@"float4 _amLN = float4(in.texCoord, 0, 1) * shaderInUniforms->screenToLayer; shaderIn.layerNorm = _amLN.xy / ((fabs(_amLN.w) > 1e-5f) ? _amLN.w : 1.0f);"
                                        options:0
                                          range:NSMakeRange(0, ms.length)] > 0);
+    if ([ms containsString:@"amHollowRawFallback"] && [ms containsString:@"AC_ShaderWrapper"]) {
+        NSRange bodyStart = [ms rangeOfString:@"amHollowRawFallback"];
+        NSRange retRange = (bodyStart.location != NSNotFound)
+            ? [ms rangeOfString:@"return vec4(0.0);" options:0 range:NSMakeRange(bodyStart.location, MIN((NSUInteger)120, ms.length - bodyStart.location))]
+            : NSMakeRange(NSNotFound, 0);
+        if (retRange.location != NSNotFound) {
+            [ms replaceCharactersInRange:retRange withString:@"return (amRawLayerTex.get_width() > 1) ? vec4(amRawLayerTex.sample(textureSampler, tc)) : vec4(0.0);"];
+            [ms replaceOccurrencesOfString:@"AC_FragShaderInput ac__ac;\n"
+                                withString:@"AC_FragShaderInput ac__ac;\n    texture2d<half> amRawLayerTex;\n"
+                                   options:0
+                                     range:NSMakeRange(0, ms.length)];
+            [ms replaceOccurrencesOfString:@"const device AC_FragShaderInput *shaderInUniforms [[ buffer(1)]]"
+                                withString:@"const device AC_FragShaderInput *shaderInUniforms [[ buffer(1)]],\n    texture2d<half> amRawLayerTex [[texture(1)]]"
+                                   options:0
+                                     range:NSMakeRange(0, ms.length)];
+            [ms replaceOccurrencesOfString:@"wrapper.main();"
+                                withString:@"wrapper.amRawLayerTex = amRawLayerTex;\n    wrapper.main();"
+                                   options:0
+                                     range:NSMakeRange(0, ms.length)];
+            changed = YES;
+        }
+    }
     return changed ? [ms copy] : source;
 }
 
@@ -459,6 +481,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
         else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
         else if ([source containsString:@"amRSMBMagic"]) customKind = 4;
         else if ([source containsString:@"amGlitchifyMagic"]) customKind = 5;
+        else if ([source containsString:@"amHollowRawFallback"]) customKind = 6;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -519,6 +542,7 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
         else if ([source containsString:@"amMBLooksMagic"]) customKind = 3;
         else if ([source containsString:@"amRSMBMagic"]) customKind = 4;
         else if ([source containsString:@"amGlitchifyMagic"]) customKind = 5;
+        else if ([source containsString:@"amHollowRawFallback"]) customKind = 6;
     }
     if (customKind != 0) {
         AMCustomShaderRegisterSource(source, customKind);
@@ -36497,6 +36521,75 @@ static id<MTLRenderCommandEncoder> AMHook_mtlCmdBufRenderEncoderWithDesc(id self
     return enc;
 }
 
+struct AMHollowTexSlot {
+    const void *dstPtr;
+    __weak id<MTLTexture> srcTex;
+};
+static os_unfair_lock gAMHollowTexRingLock = OS_UNFAIR_LOCK_INIT;
+static AMHollowTexSlot gAMHollowTexRing[16] = {};
+static int gAMHollowTexRingNext = 0;
+static id<MTLTexture> gAMHollowDummyTex = nil;
+
+static void AMHollowRecordLayerTex(id<MTLTexture> dstTex, id<MTLTexture> srcTex) {
+    if (!dstTex || !srcTex || dstTex == srcTex) return;
+    const void *dstPtr = (__bridge const void *)dstTex;
+    os_unfair_lock_lock(&gAMHollowTexRingLock);
+    for (int i = 0; i < 16; ++i) {
+        if (gAMHollowTexRing[i].dstPtr == dstPtr) {
+            gAMHollowTexRing[i].srcTex = srcTex;
+            os_unfair_lock_unlock(&gAMHollowTexRingLock);
+            return;
+        }
+    }
+    gAMHollowTexRing[gAMHollowTexRingNext].dstPtr = dstPtr;
+    gAMHollowTexRing[gAMHollowTexRingNext].srcTex = srcTex;
+    gAMHollowTexRingNext = (gAMHollowTexRingNext + 1) & 15;
+    os_unfair_lock_unlock(&gAMHollowTexRingLock);
+}
+
+static id<MTLTexture> AMHollowLookupLayerTex(id<MTLTexture> inputTex) {
+    if (!inputTex) return nil;
+    const void *key = (__bridge const void *)inputTex;
+    id<MTLTexture> found = nil;
+    os_unfair_lock_lock(&gAMHollowTexRingLock);
+    for (int i = 0; i < 16; ++i) {
+        if (gAMHollowTexRing[i].dstPtr == key) {
+            id<MTLTexture> s = gAMHollowTexRing[i].srcTex;
+            if (s && s != inputTex) found = s;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gAMHollowTexRingLock);
+    return found;
+}
+
+static id<MTLTexture> AMHollowDummyTexForDevice(id<MTLDevice> dev) {
+    if (gAMHollowDummyTex) return gAMHollowDummyTex;
+    if (!dev) return nil;
+    os_unfair_lock_lock(&gAMHollowTexRingLock);
+    if (!gAMHollowDummyTex) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:1
+                                                                                     height:1
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        gAMHollowDummyTex = [dev newTextureWithDescriptor:td];
+    }
+    id<MTLTexture> t = gAMHollowDummyTex;
+    os_unfair_lock_unlock(&gAMHollowTexRingLock);
+    return t;
+}
+
+static void AMHollowBindRawTex(id self, id<MTLTexture> inputTex) {
+    if (!gOrigMTLEncSetFragmentTexture) return;
+    id<MTLTexture> raw = AMHollowLookupLayerTex(inputTex);
+    id<MTLTexture> bindTex = raw ? raw : AMHollowDummyTexForDevice(((id<MTLRenderCommandEncoder>)self).device);
+    if (bindTex) {
+        ((void (*)(id, SEL, id<MTLTexture>, NSUInteger))gOrigMTLEncSetFragmentTexture)(self, @selector(setFragmentTexture:atIndex:), bindTex, 1);
+    }
+}
+
 static void AMHook_mtlEncSetRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> pso) {
     if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) != 0, 0) &&
         gAMDeepGlowEncState.enc == self) {
@@ -36505,6 +36598,9 @@ static void AMHook_mtlEncSetRenderPipelineState(id self, SEL _cmd, id<MTLRenderP
         gAMDeepGlowEncState.effectKind = kind;
         if (kind != 0) {
             gAMDeepGlowEncState.blendEnabled = blend;
+        }
+        if (kind == 6 && gAMDeepGlowEncState.srcTex) {
+            AMHollowBindRawTex(self, gAMDeepGlowEncState.srcTex);
         }
     }
     if (gOrigMTLEncSetRenderPipelineState) {
@@ -36516,6 +36612,11 @@ static void AMHook_mtlEncSetFragmentTexture(id self, SEL _cmd, id<MTLTexture> te
     if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) != 0, 0) &&
         gAMDeepGlowEncState.enc == self && index == 0) {
         gAMDeepGlowEncState.srcTex = tex;
+        if (gAMDeepGlowEncState.effectKind == 6) {
+            AMHollowBindRawTex(self, tex);
+        } else if (gAMDeepGlowEncState.dstTex && tex && tex != gAMDeepGlowEncState.dstTex) {
+            AMHollowRecordLayerTex(gAMDeepGlowEncState.dstTex, tex);
+        }
     }
     if (gOrigMTLEncSetFragmentTexture) {
         ((void (*)(id, SEL, id<MTLTexture>, NSUInteger))gOrigMTLEncSetFragmentTexture)(self, _cmd, tex, index);
@@ -39654,7 +39755,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.14-2";
+                static NSString *const kAMModBuildVersion = @"2026.12.14-3";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
