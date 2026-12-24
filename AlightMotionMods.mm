@@ -975,11 +975,14 @@ static void AMTrackPlayerIfPreview(AVPlayer *player, AVPlayerItem *item) {
     }
 }
 
+static void AMOnPreviewItemReplacedForNestedRestore(AVPlayer *player, AVPlayerItem *item);
+
 static void AMHook_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) {
     if (gOrigReplaceCurrentItem) {
         ((void (*)(id, SEL, AVPlayerItem *))gOrigReplaceCurrentItem)(self, _cmd, item);
     }
     AMTrackPlayerIfPreview((AVPlayer *)self, item);
+    AMOnPreviewItemReplacedForNestedRestore((AVPlayer *)self, item);
 }
 
 static void *AMHook_initWithPlayerItem(void *selfPtr, SEL _cmd, AVPlayerItem *item) {
@@ -38741,6 +38744,93 @@ static const uintptr_t kAMNestedStateLastHolder   = 0x410ULL;
 static const uintptr_t kAMNestedStateLastDepth    = 0x418ULL;
 static const uintptr_t kAMNestedStateLastTime     = 0x420ULL;
 static uint64_t gAMNestedRestoreGen = 0;
+static volatile BOOL gAMNestedPendingSeekActive = NO;
+static int64_t gAMNestedPendingSeekTimeMs = 0;
+static uint64_t gAMNestedPendingSeekGen = 0;
+static CFAbsoluteTime gAMNestedPendingSeekDeadline = 0;
+
+static void AMOnPreviewItemReplacedForNestedRestore(AVPlayer *player, AVPlayerItem *item) {
+    if (!gAMNestedPendingSeekActive || !player || !item) return;
+    if (player != gActivePreviewPlayer && !AMItemUsesAMCompositor(item)) return;
+    if (CFAbsoluteTimeGetCurrent() > gAMNestedPendingSeekDeadline) {
+        gAMNestedPendingSeekActive = NO;
+        return;
+    }
+    if (player.rate != 0.0f) {
+        gAMNestedPendingSeekActive = NO;
+        return;
+    }
+    uint64_t gen = gAMNestedPendingSeekGen;
+    int64_t targetMs = gAMNestedPendingSeekTimeMs;
+    if (targetMs < 0) return;
+
+    CMTime target = CMTimeMake(targetMs, 1000);
+    [player seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+
+    __weak AVPlayer *weakPlayer = player;
+    __weak AVPlayerItem *weakItem = item;
+    const int64_t delaysMs[] = { 30, 100, 220, 400, 700, 1100 };
+    for (size_t i = 0; i < sizeof(delaysMs) / sizeof(delaysMs[0]); ++i) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaysMs[i] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (!gAMNestedPendingSeekActive || gAMNestedRestoreGen != gen) return;
+            if (CFAbsoluteTimeGetCurrent() > gAMNestedPendingSeekDeadline) {
+                gAMNestedPendingSeekActive = NO;
+                return;
+            }
+            AVPlayer *p = weakPlayer;
+            AVPlayerItem *it = weakItem;
+            if (!p || !it || p.currentItem != it) return;
+            if (p.rate != 0.0f) {
+                gAMNestedPendingSeekActive = NO;
+                return;
+            }
+            CMTime cur = p.currentTime;
+            double curMs = CMTIME_IS_NUMERIC(cur) ? (CMTimeGetSeconds(cur) * 1000.0) : -1.0;
+            if (curMs < 0.0 || fabs(curMs - (double)targetMs) > 20.0) {
+                [p seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+            } else if (it.status == AVPlayerItemStatusReadyToPlay) {
+                gAMNestedPendingSeekActive = NO;
+            }
+        });
+    }
+}
+
+static void AMForceSeekScenePlayers(void *holder, int64_t timeMs, intptr_t slide) {
+    if (!holder || timeMs < 0) return;
+    uint8_t *h = (uint8_t *)holder;
+    ptrdiff_t obsOff = *(ptrdiff_t *)(0x103332370ULL + (uintptr_t)slide);
+    void *obsArr = *(void **)(h + obsOff);
+    if (!obsArr || (((uintptr_t)obsArr >> 62) != 0)) return;
+    int64_t cnt = *(int64_t *)((uint8_t *)obsArr + 0x10);
+    if (cnt <= 0 || cnt >= 64) return;
+    typedef void *(*WeakLoadObjFn)(void *);
+    WeakLoadObjFn weakLoad = (WeakLoadObjFn)(0x1025bb9ecULL + (uintptr_t)slide);
+    uintptr_t notifyFn = (uintptr_t)(0x10021c7dcULL + (uintptr_t)slide);
+    for (int64_t i = 0; i < cnt; ++i) {
+        void *box = *(void **)((uint8_t *)obsArr + 0x20 + i * 8);
+        if (!box) continue;
+        void *obs = weakLoad((uint8_t *)box + 0x10);
+        if (!obs) continue;
+        // Invalidate ScenePlayer cached lastSeekTimeMs (+0x80) so 0x10021c7dc cannot skip AVPlayer seek
+        // Use -100000 (never INT64_MIN) because 0x10043cf14 executes `negs x8, x0` with overflow trap
+        *(int64_t *)((uint8_t *)obs + 0x80) = -100000LL;
+        struct { uint64_t t, o, fn; } nArgs = { (uint64_t)timeMs, (uint64_t)obs, (uint64_t)notifyFn };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x0,  [x9, #0]\n"
+            "ldr x20, [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&nArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+        );
+        AMSwiftRelease(obs, slide);
+    }
+}
 
 static NSInteger AMReadHolderNestedDepth(void *holder, intptr_t slide) {
     if (!holder || (uintptr_t)holder <= 0x100000000ULL) return 0;
@@ -38793,11 +38883,14 @@ static void AMNotifyHolderDelegatesTime(void *holder, int64_t timeMs, intptr_t s
     if (!holder || timeMs < 0) return;
     uint8_t *h = (uint8_t *)holder;
     ptrdiff_t stateOff = *(ptrdiff_t *)(0x1033e5518ULL + (uintptr_t)slide);
-    uint8_t state = *(uint8_t *)(h + stateOff);
+    uint8_t realState = *(uint8_t *)(h + stateOff);
+    // TimelineVC +0x40 (0x1008efb14) ignores state 2/3/4 (paused) and only updates
+    // cached currentTime + scrolls timeline on state 0 (or 5).
+    uint8_t notifyState = 0;
     ptrdiff_t dispTimeOff = *(ptrdiff_t *)(0x1033323d0ULL + (uintptr_t)slide);
     ptrdiff_t dispStateOff = *(ptrdiff_t *)(0x1033323d8ULL + (uintptr_t)slide);
     *(int64_t *)(h + dispTimeOff) = timeMs;
-    *(uint8_t *)(h + dispStateOff) = state;
+    *(uint8_t *)(h + dispStateOff) = realState;
 
     int64_t frameIdx = AMComputeHolderFrameIndex(holder, timeMs, slide);
 
@@ -38825,7 +38918,7 @@ static void AMNotifyHolderDelegatesTime(void *holder, int64_t timeMs, intptr_t s
             if (fn) {
                 void *ty = getType(obj);
                 struct { uint64_t st, tMs, fr, ty, wt, obj, fn; } dArgs = {
-                    (uint64_t)state, (uint64_t)timeMs, (uint64_t)frameIdx,
+                    (uint64_t)notifyState, (uint64_t)timeMs, (uint64_t)frameIdx,
                     (uint64_t)ty, (uint64_t)wt, (uint64_t)obj, (uint64_t)fn
                 };
                 __asm__ volatile(
@@ -38852,36 +38945,84 @@ static void AMNotifyHolderDelegatesTime(void *holder, int64_t timeMs, intptr_t s
 }
 
 static void AMApplyRestoredTimeOnce(void *holder, int64_t savedTimeMs, intptr_t slide) {
+    if (!holder || savedTimeMs < 0) return;
+    uint8_t *h = (uint8_t *)holder;
+    ptrdiff_t seekFlagOff = *(ptrdiff_t *)(0x1033e54d8ULL + (uintptr_t)slide);
+    ptrdiff_t seekTimeOff = *(ptrdiff_t *)(0x1033e5508ULL + (uintptr_t)slide);
     ptrdiff_t pTimeOff = *(ptrdiff_t *)(0x1033e54f0ULL + (uintptr_t)slide);
     ptrdiff_t cpTimeOff = *(ptrdiff_t *)(0x1033e54f8ULL + (uintptr_t)slide);
-    *(int64_t *)((uint8_t *)holder + pTimeOff) = savedTimeMs;
-    *(int64_t *)((uint8_t *)holder + cpTimeOff) = savedTimeMs;
-    AMPuppetSeekHolderToTimeMs(holder, savedTimeMs);
+    *(uint8_t *)(h + seekFlagOff) = 1;
+    *(int64_t *)(h + seekTimeOff) = savedTimeMs;
+    *(int64_t *)(h + pTimeOff) = savedTimeMs;
+    *(int64_t *)(h + cpTimeOff) = savedTimeMs;
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t hPtr, fn; } sArgs = {
+        (uint64_t)holder, (uint64_t)(0x100395650ULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x20, [x9, #0]\n"
+        "ldr x16, [x9, #8]\n"
+        "blr x16\n"
+        :
+        : "r"(&sArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+
+    AMForceSeekScenePlayers(holder, savedTimeMs, slide);
     AMNotifyHolderDelegatesTime(holder, savedTimeMs, slide);
+
+    AVPlayer *player = gActivePreviewPlayer;
+    if (player && player.rate == 0.0f) {
+        [player seekToTime:CMTimeMake(savedTimeMs, 1000) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    }
 }
 
 static void AMRestoreHolderTimeAfterGroupExit(void *holder, NSInteger targetDepth, int64_t savedTimeMs, intptr_t slide) {
     if (!holder || savedTimeMs < 0) return;
     uint64_t gen = ++gAMNestedRestoreGen;
+    gAMNestedPendingSeekTimeMs = savedTimeMs;
+    gAMNestedPendingSeekGen = gen;
+    gAMNestedPendingSeekDeadline = CFAbsoluteTimeGetCurrent() + 2.5;
+    gAMNestedPendingSeekActive = YES;
+
     AMApplyRestoredTimeOnce(holder, savedTimeMs, slide);
 
-    AMSwiftRetain(holder, slide);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gAMNestedRestoreGen == gen && AMReadHolderNestedDepth(holder, slide) == targetDepth) {
-            AMApplyRestoredTimeOnce(holder, savedTimeMs, slide);
-        }
-        AMSwiftRelease(holder, slide);
-    });
-
-    AMSwiftRetain(holder, slide);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (gAMNestedRestoreGen == gen && AMReadHolderNestedDepth(holder, slide) == targetDepth) {
-            if (AMReadHolderCurrentTime(holder, slide) != savedTimeMs) {
-                AMApplyRestoredTimeOnce(holder, savedTimeMs, slide);
+    const int64_t delaysMs[] = { 0, 60, 180, 400 };
+    for (size_t i = 0; i < sizeof(delaysMs) / sizeof(delaysMs[0]); ++i) {
+        AMSwiftRetain(holder, slide);
+        void (^blk)(void) = ^{
+            if (gAMNestedRestoreGen == gen && AMReadHolderNestedDepth(holder, slide) == targetDepth) {
+                AVPlayer *player = gActivePreviewPlayer;
+                if (player && player.rate != 0.0f) {
+                    gAMNestedPendingSeekActive = NO;
+                } else {
+                    BOOL needSeek = (i == 0) || (AMReadHolderCurrentTime(holder, slide) != savedTimeMs);
+                    if (!needSeek && player) {
+                        CMTime cur = player.currentTime;
+                        double curMs = CMTIME_IS_NUMERIC(cur) ? (CMTimeGetSeconds(cur) * 1000.0) : -1.0;
+                        if (curMs < 0.0 || fabs(curMs - (double)savedTimeMs) > 20.0) {
+                            needSeek = YES;
+                        }
+                    }
+                    if (needSeek) {
+                        AMApplyRestoredTimeOnce(holder, savedTimeMs, slide);
+                    }
+                }
             }
+            AMSwiftRelease(holder, slide);
+        };
+        if (delaysMs[i] == 0) {
+            dispatch_async(dispatch_get_main_queue(), blk);
+        } else {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaysMs[i] * NSEC_PER_MSEC)), dispatch_get_main_queue(), blk);
         }
-        AMSwiftRelease(holder, slide);
-    });
+    }
 }
 
 static void AMHook_editNavNestedViewDidLoad(id self, SEL _cmd) {
@@ -43113,7 +43254,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.24-3";
+                static NSString *const kAMModBuildVersion = @"2026.12.24-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
