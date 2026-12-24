@@ -11284,6 +11284,14 @@ typedef struct {
 
 static AMMultiParentEditContext gAMMultiParentCtx;
 
+static BOOL AMIsValidProjectHolder(void *h, intptr_t slide) {
+    uintptr_t addr = (uintptr_t)h;
+    if (addr <= 0x100000000ULL || addr >= 0x0000800000000000ULL || (addr & 7) != 0) return NO;
+    Class expected = (Class)(0x103332430ULL + (uintptr_t)slide);
+    if (addr == (uintptr_t)expected) return NO;
+    return object_getClass((__bridge id)h) == expected;
+}
+
 static void *AMSwiftWeakLoadHolder(id navVC, intptr_t slide) {
     if (!navVC) return NULL;
     Ivar iv = class_getInstanceVariable([navVC class], "holder");
@@ -11291,7 +11299,8 @@ static void *AMSwiftWeakLoadHolder(id navVC, intptr_t slide) {
     ptrdiff_t off = ivar_getOffset(iv);
     void *weakSlot = (uint8_t *)(__bridge void *)navVC + off;
     typedef void *(*WeakLoadStrongFn)(void *);
-    return ((WeakLoadStrongFn)(0x1025bba7cULL + slide))(weakSlot);
+    void *h = ((WeakLoadStrongFn)(0x1025bba7cULL + slide))(weakSlot);
+    return AMIsValidProjectHolder(h, slide) ? h : NULL;
 }
 
 static void AMSwiftRetain(void *obj, intptr_t slide) {
@@ -12064,14 +12073,51 @@ static UIImage *AMBuildTextParentIcon(void) {
 
 static void *AMLoadInspectorHolder(id inspectorVC, intptr_t slide) {
     if (!inspectorVC) return NULL;
-    void *holder = AMSwiftWeakLoadHolder(inspectorVC, slide);
-    if (holder) return holder;
-    Ivar iv = class_getInstanceVariable([inspectorVC class], "holder");
-    if (!iv) return NULL;
-    void *raw = *(void **)((uint8_t *)(__bridge void *)inspectorVC + ivar_getOffset(iv));
-    if (raw && ((uintptr_t)raw > 0x100000000ULL) && ((uintptr_t)raw < 0x0000800000000000ULL) && (((uintptr_t)raw & 7) == 0)) {
-        AMSwiftRetain(raw, slide);
-        return raw;
+    static Class sEditNavPanelCls = Nil;
+    static Class sMultiSelNavCls = Nil;
+    static Class sEditNavNestedCls = Nil;
+    static Class sProjPreviewCls = Nil;
+    static Class sEditingInspCls = Nil;
+    static Class sEditTextPanelCls = Nil;
+    static Class sEditTextInspCls = Nil;
+    static Class sEditingPanelCls = Nil;
+    static Class sLayerParentingCls = Nil;
+    static Class sObjLibPanelCls = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sEditNavPanelCls = NSClassFromString(@"_TtC12AlightMotion14EditNavPanelVC");
+        sMultiSelNavCls = NSClassFromString(@"_TtC12AlightMotion18MultiSelectorNavVC");
+        sEditNavNestedCls = NSClassFromString(@"_TtC12AlightMotion20EditNavNestedSceneVC");
+        sProjPreviewCls = NSClassFromString(@"_TtC12AlightMotion18ProjectPreviewView");
+        sEditingInspCls = NSClassFromString(@"_TtC12AlightMotion18EditingInspectorVC");
+        sEditTextPanelCls = NSClassFromString(@"_TtC12AlightMotion15EditTextPanelVC");
+        sEditTextInspCls = NSClassFromString(@"_TtC12AlightMotion19EditTextInspectorVC");
+        sEditingPanelCls = NSClassFromString(@"_TtC12AlightMotion14EditingPanelVC");
+        sLayerParentingCls = NSClassFromString(@"_TtC12AlightMotion16LayerParentingVC");
+        sObjLibPanelCls = NSClassFromString(@"_TtC12AlightMotion20ObjectLibraryPanelVC");
+    });
+
+    if ((sEditNavPanelCls && [inspectorVC isKindOfClass:sEditNavPanelCls]) ||
+        (sMultiSelNavCls && [inspectorVC isKindOfClass:sMultiSelNavCls]) ||
+        (sEditNavNestedCls && [inspectorVC isKindOfClass:sEditNavNestedCls]) ||
+        (sProjPreviewCls && [inspectorVC isKindOfClass:sProjPreviewCls])) {
+        return AMSwiftWeakLoadHolder(inspectorVC, slide);
+    }
+
+    if ((sEditingInspCls && [inspectorVC isKindOfClass:sEditingInspCls]) ||
+        (sEditTextPanelCls && [inspectorVC isKindOfClass:sEditTextPanelCls]) ||
+        (sEditTextInspCls && [inspectorVC isKindOfClass:sEditTextInspCls]) ||
+        (sEditingPanelCls && [inspectorVC isKindOfClass:sEditingPanelCls]) ||
+        (sLayerParentingCls && [inspectorVC isKindOfClass:sLayerParentingCls]) ||
+        (sObjLibPanelCls && [inspectorVC isKindOfClass:sObjLibPanelCls])) {
+        Ivar iv = class_getInstanceVariable([inspectorVC class], "holder");
+        if (!iv) return NULL;
+        void *raw = *(void **)((uint8_t *)(__bridge void *)inspectorVC + ivar_getOffset(iv));
+        if (AMIsValidProjectHolder(raw, slide)) {
+            AMSwiftRetain(raw, slide);
+            return raw;
+        }
+        return NULL;
     }
     return NULL;
 }
@@ -12278,6 +12324,8 @@ static void AMHook_editNavPanelViewDidLoad(id self, SEL _cmd) {
     if (gOrigEditNavPanelViewDidLoad) {
         ((void (*)(id, SEL))gOrigEditNavPanelViewDidLoad)(self, _cmd);
     }
+    Class navCls = NSClassFromString(@"_TtC12AlightMotion14EditNavPanelVC");
+    if (!navCls || ![self isKindOfClass:navCls]) return;
     gAMActiveEditingInspectorVC = (UIViewController *)self;
     AMUpdateTextParentButtonForInspector(self);
 }
@@ -12286,6 +12334,8 @@ static void AMHook_editNavPanelViewWillAppear(id self, SEL _cmd, BOOL animated) 
     if (gOrigEditNavPanelViewWillAppear) {
         ((void (*)(id, SEL, BOOL))gOrigEditNavPanelViewWillAppear)(self, _cmd, animated);
     }
+    Class navCls = NSClassFromString(@"_TtC12AlightMotion14EditNavPanelVC");
+    if (!navCls || ![self isKindOfClass:navCls]) return;
     gAMActiveEditingInspectorVC = (UIViewController *)self;
     AMUpdateTextParentButtonForInspector(self);
     AMTriggerTextParentSyncForVC(self);
@@ -12295,6 +12345,8 @@ static void AMHook_editNavPanelViewDidLayoutSubviews(id self, SEL _cmd) {
     if (gOrigEditNavPanelViewDidLayoutSubviews) {
         ((void (*)(id, SEL))gOrigEditNavPanelViewDidLayoutSubviews)(self, _cmd);
     }
+    Class navCls = NSClassFromString(@"_TtC12AlightMotion14EditNavPanelVC");
+    if (!navCls || ![self isKindOfClass:navCls]) return;
     gAMActiveEditingInspectorVC = (UIViewController *)self;
     AMUpdateTextParentButtonForInspector(self);
 }
@@ -20641,6 +20693,8 @@ static void AMHook_editingPanelViewWillAppear(id self, SEL _cmd, BOOL animated) 
     if (gOrigEditingPanelViewWillAppear) {
         ((void (*)(id, SEL, BOOL))gOrigEditingPanelViewWillAppear)(self, _cmd, animated);
     }
+    Class epCls = NSClassFromString(@"_TtC12AlightMotion14EditingPanelVC");
+    if (!epCls || ![self isKindOfClass:epCls]) return;
     AMEditingPanelTabBox *box = objc_getAssociatedObject(self, kAMEditingPanelTabBoxKey);
     if (box && box.collectionView) {
         NSInteger orig = AMEditingPanelOrigCount(self, box.collectionView, 0);
@@ -20653,6 +20707,8 @@ static void AMHook_editingPanelViewWillDisappear(id self, SEL _cmd, BOOL animate
     if (gOrigEditingPanelViewWillDisappear) {
         ((void (*)(id, SEL, BOOL))gOrigEditingPanelViewWillDisappear)(self, _cmd, animated);
     }
+    Class epCls = NSClassFromString(@"_TtC12AlightMotion14EditingPanelVC");
+    if (!epCls || ![self isKindOfClass:epCls]) return;
     AMEditingPanelTabBox *box = objc_getAssociatedObject(self, kAMEditingPanelTabBoxKey);
     if (box && box.arrowButton) {
         box.arrowButton.hidden = YES;
@@ -28110,7 +28166,14 @@ static void AMSwizzleMethod(NSString *className, NSString *selName, IMP replacem
     SEL sel = NSSelectorFromString(selName);
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
-    *outOrig = method_setImplementation(m, replacement);
+    IMP origImp = method_getImplementation(m);
+    const char *types = method_getTypeEncoding(m);
+    if (class_addMethod(cls, sel, replacement, types)) {
+        if (outOrig) *outOrig = origImp;
+    } else {
+        IMP prev = method_setImplementation(m, replacement);
+        if (outOrig) *outOrig = prev;
+    }
 }
 
 // ============================================================================
@@ -39621,7 +39684,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.14-4";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
@@ -39634,6 +39697,11 @@ static void AlightMotionModsInit(void) {
                     NSDictionary *info = (NSDictionary *)obj;
                     NSString *remoteVer = [info[@"version"] isKindOfClass:[NSString class]] ? info[@"version"] : nil;
                     if (!remoteVer.length || [remoteVer isEqualToString:kAMModBuildVersion]) return;
+                    if ([remoteVer compare:kAMModBuildVersion options:NSNumericSearch] != NSOrderedDescending) return;
+                    NSInteger remoteBuild = [info[@"buildVersion"] respondsToSelector:@selector(integerValue)]
+                        ? [info[@"buildVersion"] integerValue] : 0;
+                    NSInteger localBuild = [[[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] integerValue];
+                    if (remoteBuild > 0 && localBuild > 0 && remoteBuild <= localBuild) return;
                     NSString *notes = [info[@"notes"] isKindOfClass:[NSString class]] ? info[@"notes"] : @"New build synced on GitHub.";
                     NSString *dlStr = [info[@"downloadURL"] isKindOfClass:[NSString class]] ? info[@"downloadURL"] : @"https://github.com/Zoronwisyt/Very-Good-IPA/releases/latest/download/AlightMotion_Modded.ipa";
                     dispatch_async(dispatch_get_main_queue(), ^{
