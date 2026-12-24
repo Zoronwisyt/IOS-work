@@ -40201,8 +40201,12 @@ static BOOL AMAlignApplyAction(UIViewController * _Nullable controlBarVC,
     int32_t infoOff = *(int32_t *)((uint8_t *)sceneMeta + 0x10);
     int32_t widthOff = *(int32_t *)((uint8_t *)infoMeta + 0x1c);
     int32_t heightOff = *(int32_t *)((uint8_t *)infoMeta + 0x20);
+    int32_t expWidthOff = *(int32_t *)((uint8_t *)infoMeta + 0x24);
+    int32_t expHeightOff = *(int32_t *)((uint8_t *)infoMeta + 0x28);
     int64_t canvasW = *(int64_t *)(sceneBuf + infoOff + widthOff);
     int64_t canvasH = *(int64_t *)(sceneBuf + infoOff + heightOff);
+    if (canvasW <= 0) canvasW = *(int64_t *)(sceneBuf + infoOff + expWidthOff);
+    if (canvasH <= 0) canvasH = *(int64_t *)(sceneBuf + infoOff + expHeightOff);
     if (canvasW <= 0) canvasW = 1080;
     if (canvasH <= 0) canvasH = 1920;
 
@@ -40271,10 +40275,13 @@ static BOOL AMAlignApplyAction(UIViewController * _Nullable controlBarVC,
         return NO;
     }
 
-    float compL = -(float)canvasW * 0.5f;
-    float compR = (float)canvasW * 0.5f;
-    float compT = -(float)canvasH * 0.5f;
-    float compB = (float)canvasH * 0.5f;
+    // Alight Motion scene canvas space is [0, canvasW] x [0, canvasH]
+    // (top-left = (0,0), center = (canvasW/2, canvasH/2), bottom-right = (canvasW, canvasH)),
+    // matching Element.boundingRect (0x100402f34) and canvas guide snapping (0x1006aacd8).
+    float compL = 0.0f;
+    float compR = (float)canvasW;
+    float compT = 0.0f;
+    float compB = (float)canvasH;
 
     std::vector<AMAlignDelta> deltas;
     BOOL useComp = alignToComp;
@@ -40405,11 +40412,14 @@ static BOOL AMAlignApplyAction(UIViewController * _Nullable controlBarVC,
 
     AMSwiftRelease(holder, slide);
     if (outMsg) {
+        NSString *scopeStr = useComp
+            ? [NSString stringWithFormat:@"Comp %lldx%lld", (long long)canvasW, (long long)canvasH]
+            : @"Selection";
         *outMsg = [NSString stringWithFormat:@"%@ • %lu layer%@ (%@)",
                    AMAlignActionLabel(action),
                    (unsigned long)items.size(),
                    items.size() == 1 ? @"" : @"s",
-                   useComp ? @"Comp" : @"Selection"];
+                   scopeStr];
     }
     return YES;
 }
@@ -42889,7 +42899,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-6";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-7";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
