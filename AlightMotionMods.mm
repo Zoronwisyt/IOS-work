@@ -754,7 +754,7 @@ typedef id<MTLCommandQueue> (*AMOrigMTLNewCommandQueueFn)(id, SEL) NS_RETURNS_RE
 static id<MTLCommandQueue> AMHook_mtlNewCommandQueue(id self, SEL _cmd) NS_RETURNS_RETAINED {
     id<MTLDevice> dev = (id<MTLDevice>)self;
     if ([dev respondsToSelector:@selector(newCommandQueueWithMaxCommandBufferCount:)]) {
-        id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:256];
+        id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:128];
         if (q) return q;
     }
     return gOrigMTLNewCommandQueue
@@ -784,7 +784,7 @@ static id<MTLHeap> AMGetOrCreatePrivateScratchHeapLocked(id<MTLDevice> dev, NSUI
     } else if (physMem > 4800000000ULL) {
         targetSize = 64U * 1024U * 1024U;
     } else if (physMem > 3700000000ULL) {
-        targetSize = 48U * 1024U * 1024U;
+        targetSize = 32U * 1024U * 1024U;
     }
     if (targetSize > avail / 6) {
         targetSize = (NSUInteger)((avail / 8) & ~(size_t)0xFFFFF);
@@ -1468,6 +1468,8 @@ static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
 
 static void AMCompositorFinishInFlightRequest(id req);
 
+static volatile int64_t gAMPreviewFramesSinceCVFlush = 0;
+
 static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef frame) {
     BOOL isExport = NO;
     if (frame) {
@@ -1484,6 +1486,9 @@ static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef fram
     AMAdaptiveResRecordFinish(self, isExport);
     if (gOrigAVCompReqFinishFrame) {
         ((void (*)(id, SEL, CVPixelBufferRef))gOrigAVCompReqFinishFrame)(self, _cmd, frame);
+    }
+    if (!isExport && (__atomic_add_fetch(&gAMPreviewFramesSinceCVFlush, 1, __ATOMIC_RELAXED) % 60) == 0) {
+        AMFlushCapturedCVMetalTextureCache();
     }
     AMCompositorFinishInFlightRequest(self);
     AMNotifyCompositorRequestFinished();
@@ -20725,6 +20730,7 @@ static void AMHook_keyframeViewDrawRect(id self, SEL _cmd, CGRect rect) {
     if (gOrigKeyframeViewDrawRect) {
         ((void (*)(id, SEL, CGRect))gOrigKeyframeViewDrawRect)(self, _cmd, rect);
     }
+    if (__builtin_expect(!__atomic_load_n(&gAMPuppetAnySlotActive, __ATOMIC_RELAXED) && !gAMPuppetPanelVisible, 1)) return;
     Class cls = [self class];
     Ivar ivId = class_getInstanceVariable(cls, "elementId");
     Ivar ivScale = class_getInstanceVariable(cls, "timeScaleFactor");
@@ -42941,7 +42947,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-8";
+                static NSString *const kAMModBuildVersion = @"2026.12.24-1";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
