@@ -41153,6 +41153,8 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
 @property (nonatomic, strong) UILabel *countPillLabel;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *tabBtns;
 @property (nonatomic, assign) NSInteger activeTab;
+@property (nonatomic, strong) UIView *bodyHost;
+@property (nonatomic, strong) UIView *patDetailHost;
 
 // Tab 0: Style
 @property (nonatomic, strong) UIView *styleContainer;
@@ -41326,16 +41328,16 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [tabStack addArrangedSubview:tb];
     }
 
-    // Shared collapsing tab body stack
-    UIStackView *bodyStack = [[UIStackView alloc] init];
-    bodyStack.translatesAutoresizingMaskIntoConstraints = NO;
-    bodyStack.axis = UILayoutConstraintAxisVertical;
-    bodyStack.spacing = 0.0;
-    [_cardView addSubview:bodyStack];
+    // Single-child tab body host (prevents UIStackView hidden-height overlap)
+    _bodyHost = [[UIView alloc] init];
+    _bodyHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _bodyHost.clipsToBounds = YES;
+    [_cardView addSubview:_bodyHost];
 
     // ── TAB 0: STYLE ──
     _styleContainer = [[UIView alloc] init];
     _styleContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _styleContainer.clipsToBounds = YES;
 
     UIStackView *actionBar = [[UIStackView alloc] init];
     actionBar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -41423,11 +41425,11 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [rowsStack.trailingAnchor constraintEqualToAnchor:_styleContainer.trailingAnchor],
         [rowsStack.bottomAnchor constraintEqualToAnchor:_styleContainer.bottomAnchor],
     ]];
-    [bodyStack addArrangedSubview:_styleContainer];
 
     // ── TAB 1: ALIGN ──
     _alignContainer = [[UIView alloc] init];
     _alignContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _alignContainer.clipsToBounds = YES;
 
     UIView *alignCard = [[UIView alloc] init];
     alignCard.translatesAutoresizingMaskIntoConstraints = NO;
@@ -41566,11 +41568,11 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [alignHint.trailingAnchor constraintEqualToAnchor:alignCard.trailingAnchor constant:-12.0],
         [alignHint.bottomAnchor constraintEqualToAnchor:alignCard.bottomAnchor constant:-12.0],
     ]];
-    [bodyStack addArrangedSubview:_alignContainer];
 
     // ── TAB 2: MARKERS & UNGROUP ──
     _markersContainer = [[UIView alloc] init];
     _markersContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _markersContainer.clipsToBounds = YES;
 
     UIView *dupCard = [[UIView alloc] init];
     dupCard.translatesAutoresizingMaskIntoConstraints = NO;
@@ -41609,14 +41611,15 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     [patSegBg addSubview:_patEveryBtn];
     [patSegBg addSubview:_patAltBtn];
 
-    UIStackView *patDetailStack = [[UIStackView alloc] init];
-    patDetailStack.translatesAutoresizingMaskIntoConstraints = NO;
-    patDetailStack.axis = UILayoutConstraintAxisVertical;
-    [dupCard addSubview:patDetailStack];
+    _patDetailHost = [[UIView alloc] init];
+    _patDetailHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _patDetailHost.clipsToBounds = YES;
+    [dupCard addSubview:_patDetailHost];
 
     // Pattern 0 info row
     _patEveryInfoView = [[UIView alloc] init];
     _patEveryInfoView.translatesAutoresizingMaskIntoConstraints = NO;
+    _patEveryInfoView.clipsToBounds = YES;
     _patEveryInfoView.backgroundColor = AMInputSurfaceColor();
     _patEveryInfoView.layer.cornerRadius = 10.0;
     _patEveryInfoView.layer.borderWidth = 0.75;
@@ -41635,11 +41638,11 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [_patEveryLabel.trailingAnchor constraintEqualToAnchor:_patEveryInfoView.trailingAnchor constant:-10.0],
         [_patEveryLabel.centerYAnchor constraintEqualToAnchor:_patEveryInfoView.centerYAnchor],
     ]];
-    [patDetailStack addArrangedSubview:_patEveryInfoView];
 
     // Pattern 1 slot rows
     _patAltSlotsView = [[UIView alloc] init];
     _patAltSlotsView.translatesAutoresizingMaskIntoConstraints = NO;
+    _patAltSlotsView.clipsToBounds = YES;
 
     auto makeSlotRow = [&](NSInteger slotIdx, NSString *tagText, UILabel **outLabel) -> UIView * {
         UIView *row = [[UIView alloc] init];
@@ -41712,7 +41715,6 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [slotRow2.trailingAnchor constraintEqualToAnchor:_patAltSlotsView.trailingAnchor],
         [slotRow2.bottomAnchor constraintEqualToAnchor:_patAltSlotsView.bottomAnchor],
     ]];
-    [patDetailStack addArrangedSubview:_patAltSlotsView];
 
     _dupRunBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     _dupRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -41781,11 +41783,11 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [_patAltBtn.bottomAnchor constraintEqualToAnchor:patSegBg.bottomAnchor constant:-2.0],
         [_patEveryBtn.widthAnchor constraintEqualToAnchor:_patAltBtn.widthAnchor],
 
-        [patDetailStack.topAnchor constraintEqualToAnchor:patSegBg.bottomAnchor constant:10.0],
-        [patDetailStack.leadingAnchor constraintEqualToAnchor:dupCard.leadingAnchor constant:12.0],
-        [patDetailStack.trailingAnchor constraintEqualToAnchor:dupCard.trailingAnchor constant:-12.0],
+        [_patDetailHost.topAnchor constraintEqualToAnchor:patSegBg.bottomAnchor constant:10.0],
+        [_patDetailHost.leadingAnchor constraintEqualToAnchor:dupCard.leadingAnchor constant:12.0],
+        [_patDetailHost.trailingAnchor constraintEqualToAnchor:dupCard.trailingAnchor constant:-12.0],
 
-        [_dupRunBtn.topAnchor constraintEqualToAnchor:patDetailStack.bottomAnchor constant:10.0],
+        [_dupRunBtn.topAnchor constraintEqualToAnchor:_patDetailHost.bottomAnchor constant:10.0],
         [_dupRunBtn.leadingAnchor constraintEqualToAnchor:dupCard.leadingAnchor constant:12.0],
         [_dupRunBtn.trailingAnchor constraintEqualToAnchor:dupCard.trailingAnchor constant:-12.0],
         [_dupRunBtn.heightAnchor constraintEqualToConstant:38.0],
@@ -41807,7 +41809,6 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [_ungroupRunBtn.widthAnchor constraintEqualToConstant:82.0],
         [_ungroupRunBtn.heightAnchor constraintEqualToConstant:34.0],
     ]];
-    [bodyStack addArrangedSubview:_markersContainer];
 
     // Toast / footer bar
     _toastBar = [[UIView alloc] init];
@@ -41881,11 +41882,11 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [tabStack.topAnchor constraintEqualToAnchor:tabBarBg.topAnchor constant:3.0],
         [tabStack.bottomAnchor constraintEqualToAnchor:tabBarBg.bottomAnchor constant:-3.0],
 
-        [bodyStack.topAnchor constraintEqualToAnchor:tabBarBg.bottomAnchor constant:12.0],
-        [bodyStack.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
-        [bodyStack.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+        [_bodyHost.topAnchor constraintEqualToAnchor:tabBarBg.bottomAnchor constant:12.0],
+        [_bodyHost.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
+        [_bodyHost.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
 
-        [_toastBar.topAnchor constraintEqualToAnchor:bodyStack.bottomAnchor constant:12.0],
+        [_toastBar.topAnchor constraintEqualToAnchor:_bodyHost.bottomAnchor constant:12.0],
         [_toastBar.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
         [_toastBar.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
         [_toastBar.bottomAnchor constraintEqualToAnchor:_cardView.bottomAnchor constant:-14.0],
@@ -41901,9 +41902,23 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
 }
 
 - (void)applyTabVisibility {
-    _styleContainer.hidden = (_activeTab != 0);
-    _alignContainer.hidden = (_activeTab != 1);
-    _markersContainer.hidden = (_activeTab != 2);
+    UIView *activeView = (_activeTab == 0) ? _styleContainer : ((_activeTab == 1) ? _alignContainer : _markersContainer);
+    NSArray<UIView *> *allTabs = @[_styleContainer, _alignContainer, _markersContainer];
+    for (UIView *v in allTabs) {
+        if (v != activeView && v.superview != nil) {
+            [v removeFromSuperview];
+        }
+    }
+    if (activeView.superview != _bodyHost) {
+        activeView.hidden = NO;
+        [_bodyHost addSubview:activeView];
+        [NSLayoutConstraint activateConstraints:@[
+            [activeView.topAnchor constraintEqualToAnchor:_bodyHost.topAnchor],
+            [activeView.bottomAnchor constraintEqualToAnchor:_bodyHost.bottomAnchor],
+            [activeView.leadingAnchor constraintEqualToAnchor:_bodyHost.leadingAnchor],
+            [activeView.trailingAnchor constraintEqualToAnchor:_bodyHost.trailingAnchor],
+        ]];
+    }
     for (NSInteger i = 0; i < (NSInteger)_tabBtns.count; i++) {
         [self styleSegmentButton:_tabBtns[(NSUInteger)i] active:(i == _activeTab)];
     }
@@ -41932,11 +41947,9 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     gAMToolsLastTab = _activeTab;
     UISelectionFeedbackGenerator *h = [[UISelectionFeedbackGenerator alloc] init];
     [h selectionChanged];
-    [UIView animateWithDuration:0.16 animations:^{
-        [self applyTabVisibility];
-        [self.view layoutIfNeeded];
-    }];
+    [self applyTabVisibility];
     [self refreshUIState];
+    [self.view layoutIfNeeded];
 }
 
 - (void)onTapAlignTarget:(UIButton *)btn {
@@ -42138,8 +42151,21 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     }
     [self styleSegmentButton:_patEveryBtn active:(gAMDupPattern == 0)];
     [self styleSegmentButton:_patAltBtn active:(gAMDupPattern == 1)];
-    _patEveryInfoView.hidden = (gAMDupPattern != 0);
-    _patAltSlotsView.hidden = (gAMDupPattern != 1);
+    UIView *activePatView = (gAMDupPattern == 0) ? _patEveryInfoView : _patAltSlotsView;
+    UIView *inactivePatView = (gAMDupPattern == 0) ? _patAltSlotsView : _patEveryInfoView;
+    if (inactivePatView.superview != nil) {
+        [inactivePatView removeFromSuperview];
+    }
+    if (activePatView.superview != _patDetailHost) {
+        activePatView.hidden = NO;
+        [_patDetailHost addSubview:activePatView];
+        [NSLayoutConstraint activateConstraints:@[
+            [activePatView.topAnchor constraintEqualToAnchor:_patDetailHost.topAnchor],
+            [activePatView.bottomAnchor constraintEqualToAnchor:_patDetailHost.bottomAnchor],
+            [activePatView.leadingAnchor constraintEqualToAnchor:_patDetailHost.leadingAnchor],
+            [activePatView.trailingAnchor constraintEqualToAnchor:_patDetailHost.trailingAnchor],
+        ]];
+    }
 
     if (selCount == 0) {
         _patEveryLabel.text = @"Select 1 or more layers on the timeline to paste at every marker.";
@@ -42863,7 +42889,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-5";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-6";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
