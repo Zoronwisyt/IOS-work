@@ -1927,6 +1927,7 @@ static void AMRefreshVisibleQualityButtonAsync(void) {
     });
 }
 
+static UIButton * _Nullable AMAttachCopyPasteToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack);
 static void AMAttachMultiplayerToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack);
 static void AMMultiplayerNotifySelectedLayer(uint64_t layerId);
 
@@ -1971,7 +1972,8 @@ static void AMHook_previewControlBarViewDidLoad(id self, SEL _cmd) {
     }
 
     objc_setAssociatedObject(self, kAMQualityButtonAssocKey, qBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    AMAttachMultiplayerToolbarButton((UIViewController *)self, qBtn, stack);
+    UIButton *cpBtn = AMAttachCopyPasteToolbarButton((UIViewController *)self, qBtn, stack);
+    AMAttachMultiplayerToolbarButton((UIViewController *)self, cpBtn ?: qBtn, stack);
 }
 
 // ============================================================================
@@ -39212,6 +39214,1377 @@ static void AMHook_exportVCOnTapCancel(id self, SEL _cmd, id sender) {
     }
 }
 
+// ============================================================================
+// Module 31: Quick Copy & Paste Properties Toolbar Button & Popup UI
+//   - Attaches a compact button immediately next to Preview Quality in
+//     PreviewControlBarVC.stackView.
+//   - Independent per-category copy/paste slots backed by Alight Motion's
+//     native Pasteboard / LayerStylePasteboard (undo/redo + live redraw):
+//       0: Color & Fill
+//       1: Border & Shadow
+//       2: Blending & Opacity
+//       3: Move & Transform
+//       4: Effects
+// ============================================================================
+
+static NSString *const kAMCopyPasteStateChangedNote = @"AMModCopyPasteStateChanged";
+static const void *kAMCopyPasteBtnAssocKey = &kAMCopyPasteBtnAssocKey;
+static const void *kAMCopyPasteDotAssocKey = &kAMCopyPasteDotAssocKey;
+static const void *kAMCopyPasteVCAssocKey = &kAMCopyPasteVCAssocKey;
+static const NSUInteger kAMCopyPasteCategoryCount = 5;
+
+typedef struct {
+    BOOL valid;
+    BOOL selected;
+    uint64_t sourceId;
+    uint8_t *optElBuf;
+} AMStyleClipSlot;
+
+static AMStyleClipSlot gAMStyleSlots[kAMCopyPasteCategoryCount] = {};
+
+static void *AMCPGetOptElementMeta(intptr_t slide) {
+    typedef void *(*GetOptMetaFn)(void *, void *);
+    return ((GetOptMetaFn)(0x100009ee4ULL + slide))(
+        (void *)(0x1033246f0ULL + slide),
+        (void *)(0x1026cfc30ULL + slide)
+    );
+}
+
+static void *AMCPGetPasteboardLayerStyle(intptr_t slide, ptrdiff_t *outElOff) {
+    typedef void (*SwiftOnceFn)(void *, void *);
+    void *token = (void *)(0x10330af10ULL + slide);
+    if (*(int64_t *)token != -1) {
+        ((SwiftOnceFn)(0x1025bb7e8ULL + slide))(token, (void *)(0x1009b8e44ULL + slide));
+    }
+    void *pb = *(void **)(0x1033e61b0ULL + slide);
+    if (!pb) return NULL;
+    void *ls = *(void **)((uint8_t *)pb + 0x10);
+    if (outElOff) *outElOff = *(ptrdiff_t *)(0x1033e61b8ULL + slide);
+    return ls;
+}
+
+static void AMCPClearSlot(NSUInteger type, intptr_t slide) {
+    if (type >= kAMCopyPasteCategoryCount) return;
+    AMStyleClipSlot *slot = &gAMStyleSlots[type];
+    if (slot->optElBuf) {
+        void *optMeta = AMCPGetOptElementMeta(slide);
+        if (optMeta) {
+            typedef void (*DestroyFn)(void *, void *);
+            ((DestroyFn)(0x1000199c0ULL + slide))(slot->optElBuf, optMeta);
+        }
+        free(slot->optElBuf);
+        slot->optElBuf = NULL;
+    }
+    slot->valid = NO;
+    slot->selected = NO;
+    slot->sourceId = 0;
+}
+
+static void AMCPClearAllSlots(void) {
+    intptr_t slide = AMMainBinarySlide();
+    for (NSUInteger i = 0; i < kAMCopyPasteCategoryCount; i++) {
+        AMCPClearSlot(i, slide);
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:kAMCopyPasteStateChangedNote object:nil];
+}
+
+static BOOL AMCPHasAnyCopiedSlot(void) {
+    for (NSUInteger i = 0; i < kAMCopyPasteCategoryCount; i++) {
+        if (gAMStyleSlots[i].valid && gAMStyleSlots[i].optElBuf) return YES;
+    }
+    return NO;
+}
+
+static NSUInteger AMCPCopiedSlotCount(void) {
+    NSUInteger n = 0;
+    for (NSUInteger i = 0; i < kAMCopyPasteCategoryCount; i++) {
+        if (gAMStyleSlots[i].valid && gAMStyleSlots[i].optElBuf) n++;
+    }
+    return n;
+}
+
+static NSUInteger AMCPSelectedCopiedSlotCount(void) {
+    NSUInteger n = 0;
+    for (NSUInteger i = 0; i < kAMCopyPasteCategoryCount; i++) {
+        if (gAMStyleSlots[i].valid && gAMStyleSlots[i].optElBuf && gAMStyleSlots[i].selected) n++;
+    }
+    return n;
+}
+
+static void *AMCPBuildStylesArrayForElement(const void *elPtr, intptr_t slide) {
+    if (!elPtr) return NULL;
+    struct { uint64_t a0, a20, fn, ret; } args = {
+        0ULL, (uint64_t)elPtr, (uint64_t)(0x1009b4a3cULL + slide), 0ULL
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x0,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        "mov x9, %0\n"
+        "str x0,  [x9, #24]\n"
+        :
+        : "r"(&args)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    return (void *)args.ret;
+}
+
+static uint32_t AMCPReadEnabledMaskFromStylesArray(void *stylesArr, intptr_t slide) {
+    if (!stylesArr) return 0;
+    uintptr_t raw = (uintptr_t)stylesArr;
+    if ((raw & 0xc000000000000001ULL) != 0) {
+        return 0x1F; // Bridged array fallback: assume standard categories enabled
+    }
+    (void)slide;
+    const uint8_t *arr = (const uint8_t *)(raw & ~7ULL);
+    int64_t cnt = *(const int64_t *)(arr + 0x10);
+    uint32_t mask = 0;
+    for (int64_t i = 0; i < cnt && i < 64; i++) {
+        const uint8_t *item = *(const uint8_t *const *)(arr + 0x20 + (size_t)i * 8);
+        if (!item) continue;
+        uint8_t type = item[0x10];
+        uint8_t enabled = item[0x11];
+        if (type < 32 && enabled) {
+            mask |= (1u << type);
+        }
+    }
+    return mask;
+}
+
+static void AMCPSetLayerStyleSelected(void *layerStyle, uint8_t type, BOOL selected, intptr_t slide) {
+    if (!layerStyle) return;
+    struct { uint64_t a0, a1, a20, fn; } args = {
+        (uint64_t)(selected ? 1 : 0), (uint64_t)type, (uint64_t)layerStyle, (uint64_t)(0x1009b8f60ULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x0,  [x9, #0]\n"
+        "ldr x1,  [x9, #8]\n"
+        "ldr x20, [x9, #16]\n"
+        "ldr x16, [x9, #24]\n"
+        "blr x16\n"
+        :
+        : "r"(&args)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+}
+
+static void AMCPCallNativePaste(void *layerStyle, void *holder, intptr_t slide) {
+    if (!layerStyle || !holder) return;
+    struct { uint64_t a0, a20, fn; } args = {
+        (uint64_t)holder, (uint64_t)layerStyle, (uint64_t)(0x1009b9088ULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x0,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&args)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+}
+
+static void *AMCPResolveActiveHolder(UIViewController * _Nullable controlBarVC, intptr_t slide) {
+    if (controlBarVC) {
+        void *h = AMSwiftWeakLoadHolder(controlBarVC, slide);
+        if (h) return h;
+    }
+    return AMCopyActiveHolderOnMain(slide);
+}
+
+static BOOL AMCPCopyElementSnapshotForSelection(UIViewController * _Nullable controlBarVC,
+                                                uint32_t requestedMask,
+                                                uint32_t *outCopiedMask,
+                                                uint32_t *outAvailableMask,
+                                                NSUInteger *outSelCount,
+                                                uint64_t *outSourceId) {
+    if (outCopiedMask) *outCopiedMask = 0;
+    if (outAvailableMask) *outAvailableMask = 0;
+    if (outSelCount) *outSelCount = 0;
+    if (outSourceId) *outSourceId = 0;
+
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) return NO;
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    if (outSelCount) *outSelCount = selCount;
+    if (selCount != 1 || !selIds) {
+        if (selIds) free(selIds);
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    uint64_t targetId = selIds[0];
+    free(selIds);
+    if (outSourceId) *outSourceId = targetId;
+
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*CopyFn)(void *, void *, void *);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef void (*StoreTagFn)(void *, uint32_t, uint32_t, void *);
+    typedef void (*BridgeReleaseFn)(void *);
+    typedef void (*BeginAccessFn)(void *, void *, uintptr_t, void *);
+    typedef void (*EndAccessFn)(void *);
+    typedef void (*AssignOptFn)(void *, void *);
+
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + slide))(0);
+    void *optMeta = AMCPGetOptElementMeta(slide);
+    if (!sceneMeta || !elMeta || !optMeta) {
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    size_t elSize = *(size_t *)((uint8_t *)elVWT + 0x40);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    StoreTagFn storeEnumTag = *(StoreTagFn *)((uint8_t *)elVWT + 0x38);
+
+    void *optVWT = *(void **)((uint8_t *)optMeta - 8);
+    size_t optSize = *(size_t *)((uint8_t *)optVWT + 0x40);
+
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) {
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    // holder.currentScene (0x10039109c)
+    struct { uint64_t a8, a20, fn; } sArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&sArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+
+    // scene.indexOfElement(id) (0x1003c3b30)
+    struct { uint64_t a0, a20, fn, r0, r1; } fArgs = {
+        targetId, (uint64_t)sceneBuf, (uint64_t)(0x1003c3b30ULL + slide), 0, 1
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x0,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        "mov x9, %0\n"
+        "str x0,  [x9, #24]\n"
+        "str x1,  [x9, #32]\n"
+        :
+        : "r"(&fArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+
+    BOOL didCopy = NO;
+    if ((fArgs.r1 & 1) == 0) {
+        int64_t idx = (int64_t)fArgs.r0;
+        void *arrStorage = *(void **)(sceneBuf + elementsOff);
+        if (arrStorage && idx >= 0) {
+            int64_t cnt = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+            if (idx < cnt) {
+                size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+                uint8_t *elPtr = (uint8_t *)arrStorage + hdrOff + (size_t)idx * elStride;
+
+                void *stylesArr = AMCPBuildStylesArrayForElement(elPtr, slide);
+                uint32_t availMask = AMCPReadEnabledMaskFromStylesArray(stylesArr, slide);
+                if (outAvailableMask) *outAvailableMask = availMask;
+
+                if (requestedMask != 0) {
+                    uint8_t *optSrc = (uint8_t *)calloc(1, std::max(elSize, optSize) + 32);
+                    if (optSrc) {
+                        ((CopyFn)(0x100019e78ULL + slide))(elPtr, optSrc, elMeta);
+                        storeEnumTag(optSrc, 0, 1, elMeta);
+
+                        uint32_t copiedMask = 0;
+                        for (NSUInteger t = 0; t < kAMCopyPasteCategoryCount; t++) {
+                            if (((requestedMask >> t) & 1u) == 0) continue;
+                            if (((availMask >> t) & 1u) == 0) continue;
+
+                            AMCPClearSlot(t, slide);
+                            uint8_t *slotBuf = (uint8_t *)calloc(1, optSize + 32);
+                            if (!slotBuf) continue;
+                            ((CopyFn)(0x100019e78ULL + slide))(optSrc, slotBuf, optMeta);
+                            gAMStyleSlots[t].valid = YES;
+                            gAMStyleSlots[t].selected = YES;
+                            gAMStyleSlots[t].sourceId = targetId;
+                            gAMStyleSlots[t].optElBuf = slotBuf;
+                            copiedMask |= (1u << t);
+                        }
+                        if (outCopiedMask) *outCopiedMask = copiedMask;
+                        didCopy = (copiedMask != 0);
+
+                        // Also keep native Pasteboard.shared.layerStyle in sync when copying
+                        if (didCopy) {
+                            ptrdiff_t elFieldOff = 0;
+                            void *ls = AMCPGetPasteboardLayerStyle(slide, &elFieldOff);
+                            if (ls && elFieldOff > 0) {
+                                uint8_t accessBuf[0x30] = {};
+                                void *elField = (uint8_t *)ls + elFieldOff;
+                                ((BeginAccessFn)(0x1025bb3f8ULL + slide))(elField, accessBuf, 0x21, NULL);
+                                AMSwiftRetain(ls, slide);
+                                ((AssignOptFn)(0x1006d2ef8ULL + slide))(optSrc, elField);
+                                ((EndAccessFn)(0x1025bb560ULL + slide))(accessBuf);
+
+                                void *newStyles = AMCPBuildStylesArrayForElement(optSrc, slide);
+                                if (newStyles) {
+                                    void *oldStyles = *(void **)((uint8_t *)ls + 0x10);
+                                    *(void **)((uint8_t *)ls + 0x10) = newStyles;
+                                    if (oldStyles) ((BridgeReleaseFn)(0x1025bb404ULL + slide))(oldStyles);
+                                }
+                                AMSwiftRelease(ls, slide);
+                            }
+                        }
+
+                        ((DestroyFn)(0x1000199c0ULL + slide))(optSrc, optMeta);
+                        free(optSrc);
+                    }
+                } else {
+                    didCopy = YES;
+                }
+
+                if (stylesArr) {
+                    ((BridgeReleaseFn)(0x1025bb404ULL + slide))(stylesArr);
+                }
+            }
+        }
+    }
+
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, sceneMeta);
+    free(sceneBuf);
+    AMSwiftRelease(holder, slide);
+
+    if (requestedMask != 0 && didCopy) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:kAMCopyPasteStateChangedNote object:nil];
+    }
+    return didCopy;
+}
+
+static uint32_t AMCPQuerySelectionState(UIViewController * _Nullable controlBarVC, NSUInteger *outSelCount, uint64_t *outSelId) {
+    uint32_t availMask = 0;
+    NSUInteger selCount = 0;
+    uint64_t selId = 0;
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) {
+        if (outSelCount) *outSelCount = 0;
+        if (outSelId) *outSelId = 0;
+        return 0;
+    }
+    uint64_t *selIds = NULL;
+    AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    if (selCount >= 1 && selIds) selId = selIds[0];
+    if (selIds) free(selIds);
+    AMSwiftRelease(holder, slide);
+
+    if (selCount == 1) {
+        AMCPCopyElementSnapshotForSelection(controlBarVC, 0, NULL, &availMask, NULL, NULL);
+    }
+    if (outSelCount) *outSelCount = selCount;
+    if (outSelId) *outSelId = selId;
+    return availMask;
+}
+
+static BOOL AMCPPasteSlotsToSelection(UIViewController * _Nullable controlBarVC,
+                                      uint32_t requestedMask,
+                                      uint32_t *outPastedMask,
+                                      NSUInteger *outSelCount) {
+    if (outPastedMask) *outPastedMask = 0;
+    if (outSelCount) *outSelCount = 0;
+    if (requestedMask == 0) return NO;
+
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) return NO;
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    if (selIds) free(selIds);
+    if (outSelCount) *outSelCount = selCount;
+    if (selCount == 0) {
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    ptrdiff_t elFieldOff = 0;
+    void *ls = AMCPGetPasteboardLayerStyle(slide, &elFieldOff);
+    void *optMeta = AMCPGetOptElementMeta(slide);
+    if (!ls || elFieldOff <= 0 || !optMeta) {
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    typedef void (*CopyFn)(void *, void *, void *);
+    typedef void (*DestroyFn)(void *, void *);
+    typedef void (*BridgeRetainFn)(void *);
+    typedef void (*BridgeReleaseFn)(void *);
+    typedef void (*BeginAccessFn)(void *, void *, uintptr_t, void *);
+    typedef void (*EndAccessFn)(void *);
+    typedef void (*AssignOptFn)(void *, void *);
+
+    void *optVWT = *(void **)((uint8_t *)optMeta - 8);
+    size_t optSize = *(size_t *)((uint8_t *)optVWT + 0x40);
+    uint8_t *savedOpt = (uint8_t *)calloc(1, optSize + 32);
+    if (!savedOpt) {
+        AMSwiftRelease(holder, slide);
+        return NO;
+    }
+
+    AMSwiftRetain(ls, slide);
+    void *elField = (uint8_t *)ls + elFieldOff;
+    uint8_t accessBuf[0x30] = {};
+    ((BeginAccessFn)(0x1025bb3f8ULL + slide))(elField, accessBuf, 0x0, NULL);
+    ((CopyFn)(0x100019e78ULL + slide))(elField, savedOpt, optMeta);
+    ((EndAccessFn)(0x1025bb560ULL + slide))(accessBuf);
+
+    void *savedStyles = *(void **)((uint8_t *)ls + 0x10);
+    if (savedStyles) ((BridgeRetainFn)(0x1025bb41cULL + slide))(savedStyles);
+
+    // Group requested valid slots by sourceId so categories from the same layer apply atomically
+    uint32_t remaining = 0;
+    for (NSUInteger t = 0; t < kAMCopyPasteCategoryCount; t++) {
+        if (((requestedMask >> t) & 1u) && gAMStyleSlots[t].valid && gAMStyleSlots[t].optElBuf) {
+            remaining |= (1u << t);
+        }
+    }
+
+    uint32_t pastedMask = 0;
+    while (remaining != 0) {
+        NSUInteger leader = 0;
+        for (NSUInteger t = 0; t < kAMCopyPasteCategoryCount; t++) {
+            if ((remaining >> t) & 1u) { leader = t; break; }
+        }
+        uint64_t srcId = gAMStyleSlots[leader].sourceId;
+        uint8_t *srcOpt = gAMStyleSlots[leader].optElBuf;
+        uint32_t batchMask = 0;
+        for (NSUInteger t = 0; t < kAMCopyPasteCategoryCount; t++) {
+            if (((remaining >> t) & 1u) && gAMStyleSlots[t].sourceId == srcId) {
+                batchMask |= (1u << t);
+            }
+        }
+        remaining &= ~batchMask;
+
+        uint8_t wAccess[0x30] = {};
+        ((BeginAccessFn)(0x1025bb3f8ULL + slide))(elField, wAccess, 0x21, NULL);
+        ((AssignOptFn)(0x1006d2ef8ULL + slide))(srcOpt, elField);
+        ((EndAccessFn)(0x1025bb560ULL + slide))(wAccess);
+
+        void *tempStyles = AMCPBuildStylesArrayForElement(srcOpt, slide);
+        if (tempStyles) {
+            void *prev = *(void **)((uint8_t *)ls + 0x10);
+            *(void **)((uint8_t *)ls + 0x10) = tempStyles;
+            if (prev) ((BridgeReleaseFn)(0x1025bb404ULL + slide))(prev);
+
+            for (uint8_t type = 0; type <= 6; type++) {
+                BOOL on = (type < kAMCopyPasteCategoryCount) && (((batchMask >> type) & 1u) != 0);
+                AMCPSetLayerStyleSelected(ls, type, on, slide);
+            }
+
+            AMCPCallNativePaste(ls, holder, slide);
+            pastedMask |= batchMask;
+        }
+    }
+
+    // Restore original native pasteboard state
+    uint8_t rAccess[0x30] = {};
+    ((BeginAccessFn)(0x1025bb3f8ULL + slide))(elField, rAccess, 0x21, NULL);
+    ((AssignOptFn)(0x1006d2ef8ULL + slide))(savedOpt, elField);
+    ((EndAccessFn)(0x1025bb560ULL + slide))(rAccess);
+    ((DestroyFn)(0x1000199c0ULL + slide))(savedOpt, optMeta);
+    free(savedOpt);
+
+    void *curStyles = *(void **)((uint8_t *)ls + 0x10);
+    *(void **)((uint8_t *)ls + 0x10) = savedStyles;
+    if (curStyles) ((BridgeReleaseFn)(0x1025bb404ULL + slide))(curStyles);
+
+    AMSwiftRelease(ls, slide);
+    AMSwiftRelease(holder, slide);
+
+    if (outPastedMask) *outPastedMask = pastedMask;
+    if (pastedMask != 0) {
+        AMForceImmediatePreviewRedraw();
+    }
+    return pastedMask != 0;
+}
+
+static UIColor *AMCPAccentForType(NSUInteger type) {
+    switch (type) {
+        case 0: return [UIColor colorWithRed:0.957 green:0.447 blue:0.714 alpha:1.0]; // Color & Fill (#F472B6)
+        case 1: return [UIColor colorWithRed:0.376 green:0.647 blue:0.980 alpha:1.0]; // Border & Shadow (#60A5FA)
+        case 2: return [UIColor colorWithRed:0.655 green:0.545 blue:0.980 alpha:1.0]; // Blending & Opacity (#A78BFA)
+        case 3: return AMAccentGreenColor();                                          // Move & Transform (#34D399)
+        case 4: return [UIColor colorWithRed:0.984 green:0.749 blue:0.141 alpha:1.0]; // Effects (#FBBF24)
+        default: return AMAccentGreenColor();
+    }
+}
+
+static NSString *AMCPTitleForType(NSUInteger type) {
+    switch (type) {
+        case 0: return @"Color & Fill";
+        case 1: return @"Border & Shadow";
+        case 2: return @"Blending & Opacity";
+        case 3: return @"Move & Transform";
+        case 4: return @"Effects";
+        default: return @"Property";
+    }
+}
+
+static NSString *AMCPSubtitleForType(NSUInteger type) {
+    switch (type) {
+        case 0: return @"Fill color, gradient & tint";
+        case 1: return @"Stroke width, color & shadow";
+        case 2: return @"Blend mode & layer opacity";
+        case 3: return @"Position, scale, rotation & pivot";
+        case 4: return @"Effect stack & keyframes";
+        default: return @"";
+    }
+}
+
+static NSString *AMCPSymbolForType(NSUInteger type) {
+    switch (type) {
+        case 0: return @"paintpalette.fill";
+        case 1: return @"square.dashed";
+        case 2: return @"circle.lefthalf.filled";
+        case 3: return @"arrow.up.and.down.and.arrow.left.and.right";
+        case 4: return @"sparkles";
+        default: return @"square.on.square";
+    }
+}
+
+@interface AMCopyPasteRowView : UIView
+@property (nonatomic, assign) NSUInteger propType;
+@property (nonatomic, strong) UIView *checkRing;
+@property (nonatomic, strong) UIImageView *checkIcon;
+@property (nonatomic, strong) UIView *iconTile;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UILabel *statusBadge;
+@property (nonatomic, strong) UIButton *copyBtn;
+@property (nonatomic, strong) UIButton *pasteBtn;
+@property (nonatomic, copy) void (^onTapToggle)(NSUInteger type);
+@property (nonatomic, copy) void (^onTapCopy)(NSUInteger type);
+@property (nonatomic, copy) void (^onTapPaste)(NSUInteger type);
+- (instancetype)initWithType:(NSUInteger)type;
+@end
+
+@implementation AMCopyPasteRowView
+
+- (instancetype)initWithType:(NSUInteger)type {
+    self = [super initWithFrame:CGRectZero];
+    if (!self) return nil;
+    _propType = type;
+    UIColor *accent = AMCPAccentForType(type);
+
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.backgroundColor = AMSurfaceColor();
+    self.layer.cornerRadius = 14.0;
+    self.layer.borderWidth = 1.0;
+    self.layer.borderColor = AMBorderColor().CGColor;
+    self.clipsToBounds = YES;
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleRowTap)];
+    [self addGestureRecognizer:tap];
+
+    _checkRing = [[UIView alloc] init];
+    _checkRing.translatesAutoresizingMaskIntoConstraints = NO;
+    _checkRing.layer.cornerRadius = 9.0;
+    _checkRing.layer.borderWidth = 1.5;
+    _checkRing.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    _checkRing.backgroundColor = [UIColor clearColor];
+    [self addSubview:_checkRing];
+
+    _checkIcon = [[UIImageView alloc] init];
+    _checkIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:9.5 weight:UIImageSymbolWeightBold];
+        _checkIcon.image = [UIImage systemImageNamed:@"checkmark" withConfiguration:cfg];
+    }
+    _checkIcon.tintColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0];
+    _checkIcon.contentMode = UIViewContentModeScaleAspectFit;
+    _checkIcon.hidden = YES;
+    [_checkRing addSubview:_checkIcon];
+
+    _iconTile = [[UIView alloc] init];
+    _iconTile.translatesAutoresizingMaskIntoConstraints = NO;
+    _iconTile.backgroundColor = [accent colorWithAlphaComponent:0.16];
+    _iconTile.layer.cornerRadius = 10.0;
+    _iconTile.layer.borderWidth = 0.75;
+    _iconTile.layer.borderColor = [accent colorWithAlphaComponent:0.35].CGColor;
+    [self addSubview:_iconTile];
+
+    _iconView = [[UIImageView alloc] init];
+    _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold];
+        _iconView.image = [UIImage systemImageNamed:AMCPSymbolForType(type) withConfiguration:cfg];
+    }
+    _iconView.tintColor = accent;
+    _iconView.contentMode = UIViewContentModeScaleAspectFit;
+    [_iconTile addSubview:_iconView];
+
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.text = AMCPTitleForType(type);
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.font = AMThemeFont(13.5, UIFontWeightSemibold);
+    [self addSubview:_titleLabel];
+
+    _statusBadge = [[UILabel alloc] init];
+    _statusBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    _statusBadge.font = AMThemeFont(9.5, UIFontWeightBold);
+    _statusBadge.textAlignment = NSTextAlignmentCenter;
+    _statusBadge.layer.cornerRadius = 6.0;
+    _statusBadge.clipsToBounds = YES;
+    [_statusBadge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_statusBadge setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [self addSubview:_statusBadge];
+
+    _subLabel = [[UILabel alloc] init];
+    _subLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _subLabel.text = AMCPSubtitleForType(type);
+    _subLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    _subLabel.font = AMThemeFont(10.5, UIFontWeightRegular);
+    _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self addSubview:_subLabel];
+
+    _copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _copyBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_copyBtn setTitle:@"Copy" forState:UIControlStateNormal];
+    _copyBtn.titleLabel.font = AMThemeFont(11.5, UIFontWeightSemibold);
+    [_copyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _copyBtn.backgroundColor = AMInputSurfaceColor();
+    _copyBtn.layer.cornerRadius = 9.0;
+    _copyBtn.layer.borderWidth = 0.75;
+    _copyBtn.layer.borderColor = AMBorderColor().CGColor;
+    [_copyBtn addTarget:self action:@selector(handleCopyTap) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_copyBtn];
+
+    _pasteBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _pasteBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_pasteBtn setTitle:@"Paste" forState:UIControlStateNormal];
+    _pasteBtn.titleLabel.font = AMThemeFont(11.5, UIFontWeightSemibold);
+    [_pasteBtn setTitleColor:[UIColor colorWithRed:0.06 green:0.09 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
+    _pasteBtn.backgroundColor = accent;
+    _pasteBtn.layer.cornerRadius = 9.0;
+    [_pasteBtn addTarget:self action:@selector(handlePasteTap) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_pasteBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.heightAnchor constraintEqualToConstant:58.0],
+
+        [_checkRing.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:10.0],
+        [_checkRing.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_checkRing.widthAnchor constraintEqualToConstant:18.0],
+        [_checkRing.heightAnchor constraintEqualToConstant:18.0],
+        [_checkIcon.centerXAnchor constraintEqualToAnchor:_checkRing.centerXAnchor],
+        [_checkIcon.centerYAnchor constraintEqualToAnchor:_checkRing.centerYAnchor],
+        [_checkIcon.widthAnchor constraintEqualToConstant:11.0],
+        [_checkIcon.heightAnchor constraintEqualToConstant:11.0],
+
+        [_iconTile.leadingAnchor constraintEqualToAnchor:_checkRing.trailingAnchor constant:8.0],
+        [_iconTile.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_iconTile.widthAnchor constraintEqualToConstant:34.0],
+        [_iconTile.heightAnchor constraintEqualToConstant:34.0],
+        [_iconView.centerXAnchor constraintEqualToAnchor:_iconTile.centerXAnchor],
+        [_iconView.centerYAnchor constraintEqualToAnchor:_iconTile.centerYAnchor],
+        [_iconView.widthAnchor constraintEqualToConstant:18.0],
+        [_iconView.heightAnchor constraintEqualToConstant:18.0],
+
+        [_pasteBtn.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-10.0],
+        [_pasteBtn.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_pasteBtn.widthAnchor constraintEqualToConstant:50.0],
+        [_pasteBtn.heightAnchor constraintEqualToConstant:30.0],
+
+        [_copyBtn.trailingAnchor constraintEqualToAnchor:_pasteBtn.leadingAnchor constant:-6.0],
+        [_copyBtn.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_copyBtn.widthAnchor constraintEqualToConstant:48.0],
+        [_copyBtn.heightAnchor constraintEqualToConstant:30.0],
+
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:_iconTile.trailingAnchor constant:10.0],
+        [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:11.0],
+
+        [_statusBadge.leadingAnchor constraintEqualToAnchor:_titleLabel.trailingAnchor constant:6.0],
+        [_statusBadge.trailingAnchor constraintLessThanOrEqualToAnchor:_copyBtn.leadingAnchor constant:-6.0],
+        [_statusBadge.centerYAnchor constraintEqualToAnchor:_titleLabel.centerYAnchor],
+        [_statusBadge.heightAnchor constraintEqualToConstant:15.0],
+
+        [_subLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
+        [_subLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2.0],
+        [_subLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_copyBtn.leadingAnchor constant:-6.0],
+    ]];
+    return self;
+}
+
+- (void)handleRowTap {
+    if (self.onTapToggle) self.onTapToggle(self.propType);
+}
+
+- (void)handleCopyTap {
+    if (self.onTapCopy) self.onTapCopy(self.propType);
+}
+
+- (void)handlePasteTap {
+    if (self.onTapPaste) self.onTapPaste(self.propType);
+}
+
+- (void)refreshWithHasSelection:(BOOL)hasSingleSel
+                   canPasteAny:(BOOL)canPasteAny
+                   availOnLayer:(BOOL)availOnLayer
+                         copied:(BOOL)copied
+                       selected:(BOOL)selected {
+    UIColor *accent = AMCPAccentForType(self.propType);
+
+    BOOL showCheck = copied && selected;
+    self.checkIcon.hidden = !showCheck;
+    self.checkRing.backgroundColor = showCheck ? accent : [UIColor clearColor];
+    self.checkRing.layer.borderColor = showCheck
+        ? accent.CGColor
+        : (copied ? [accent colorWithAlphaComponent:0.55].CGColor : [UIColor colorWithWhite:1.0 alpha:0.2].CGColor);
+
+    self.layer.borderColor = showCheck
+        ? [accent colorWithAlphaComponent:0.55].CGColor
+        : AMBorderColor().CGColor;
+
+    if (copied) {
+        self.statusBadge.text = @"  READY  ";
+        self.statusBadge.textColor = accent;
+        self.statusBadge.backgroundColor = [accent colorWithAlphaComponent:0.16];
+    } else if (hasSingleSel && !availOnLayer) {
+        self.statusBadge.text = @"  NONE  ";
+        self.statusBadge.textColor = [UIColor colorWithWhite:1.0 alpha:0.4];
+        self.statusBadge.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    } else {
+        self.statusBadge.text = @"  EMPTY  ";
+        self.statusBadge.textColor = [UIColor colorWithWhite:1.0 alpha:0.35];
+        self.statusBadge.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
+    }
+
+    BOOL canCopy = hasSingleSel && availOnLayer;
+    self.copyBtn.enabled = canCopy;
+    self.copyBtn.alpha = canCopy ? 1.0 : 0.38;
+
+    BOOL canPaste = copied && canPasteAny;
+    self.pasteBtn.enabled = canPaste;
+    self.pasteBtn.alpha = canPaste ? 1.0 : 0.28;
+    self.pasteBtn.backgroundColor = canPaste ? accent : AMInputSurfaceColor();
+    [self.pasteBtn setTitleColor:(canPaste ? [UIColor colorWithRed:0.06 green:0.09 blue:0.12 alpha:1.0] : [UIColor colorWithWhite:1.0 alpha:0.4])
+                        forState:UIControlStateNormal];
+}
+
+@end
+
+@interface AMCopyPasteSheetVC : UIViewController
+@property (nonatomic, weak) UIViewController *controlBarVC;
+@property (nonatomic, strong) UIView *backdropView;
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UILabel *subtitleLabel;
+@property (nonatomic, strong) UILabel *countPillLabel;
+@property (nonatomic, strong) UIButton *copyAllBtn;
+@property (nonatomic, strong) UIButton *pasteSelBtn;
+@property (nonatomic, strong) UIButton *clearBtn;
+@property (nonatomic, strong) UIView *toastBar;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) NSMutableArray<AMCopyPasteRowView *> *rowViews;
+@property (nonatomic, assign) uint32_t lastAvailMask;
+@property (nonatomic, assign) NSUInteger lastSelCount;
+@property (nonatomic, assign) uint64_t lastSelId;
+@property (nonatomic, assign) BOOL didAnimateIn;
+@end
+
+@implementation AMCopyPasteSheetVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+
+    _backdropView = [[UIView alloc] init];
+    _backdropView.translatesAutoresizingMaskIntoConstraints = NO;
+    _backdropView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.52];
+    _backdropView.alpha = 0.0;
+    [self.view addSubview:_backdropView];
+
+    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTapDismiss)];
+    [_backdropView addGestureRecognizer:dismissTap];
+
+    _cardView = [[UIView alloc] init];
+    _cardView.translatesAutoresizingMaskIntoConstraints = NO;
+    _cardView.backgroundColor = AMBgColor();
+    _cardView.layer.cornerRadius = 22.0;
+    _cardView.layer.borderWidth = 1.0;
+    _cardView.layer.borderColor = AMBorderColor().CGColor;
+    _cardView.layer.shadowColor = [UIColor blackColor].CGColor;
+    _cardView.layer.shadowOpacity = 0.45;
+    _cardView.layer.shadowRadius = 28.0;
+    _cardView.layer.shadowOffset = CGSizeMake(0, 12);
+    _cardView.alpha = 0.0;
+    _cardView.transform = CGAffineTransformMakeScale(0.92, 0.92);
+    [self.view addSubview:_cardView];
+
+    // Top grab pill
+    UIView *grabber = [[UIView alloc] init];
+    grabber.translatesAutoresizingMaskIntoConstraints = NO;
+    grabber.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    grabber.layer.cornerRadius = 2.0;
+    [_cardView addSubview:grabber];
+
+    // Header badge icon
+    UIView *hdrBadge = [[UIView alloc] init];
+    hdrBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    hdrBadge.backgroundColor = [AMAccentGreenColor() colorWithAlphaComponent:0.16];
+    hdrBadge.layer.cornerRadius = 11.0;
+    hdrBadge.layer.borderWidth = 0.75;
+    hdrBadge.layer.borderColor = [AMAccentGreenColor() colorWithAlphaComponent:0.4].CGColor;
+    [_cardView addSubview:hdrBadge];
+
+    UIImageView *hdrIcon = [[UIImageView alloc] init];
+    hdrIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightSemibold];
+        hdrIcon.image = [UIImage systemImageNamed:@"square.on.square.fill" withConfiguration:cfg];
+    }
+    hdrIcon.tintColor = AMAccentGreenColor();
+    hdrIcon.contentMode = UIViewContentModeScaleAspectFit;
+    [hdrBadge addSubview:hdrIcon];
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.text = @"Copy & Paste Style";
+    titleLabel.textColor = [UIColor whiteColor];
+    titleLabel.font = AMThemeFont(16.5, UIFontWeightBold);
+    [_cardView addSubview:titleLabel];
+
+    _subtitleLabel = [[UILabel alloc] init];
+    _subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _subtitleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.58];
+    _subtitleLabel.font = AMThemeFont(11.5, UIFontWeightMedium);
+    [_cardView addSubview:_subtitleLabel];
+
+    _countPillLabel = [[UILabel alloc] init];
+    _countPillLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _countPillLabel.font = AMThemeFont(10.5, UIFontWeightBold);
+    _countPillLabel.textColor = AMAccentGreenColor();
+    _countPillLabel.backgroundColor = [AMAccentGreenColor() colorWithAlphaComponent:0.14];
+    _countPillLabel.layer.cornerRadius = 9.0;
+    _countPillLabel.clipsToBounds = YES;
+    _countPillLabel.textAlignment = NSTextAlignmentCenter;
+    [_countPillLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_cardView addSubview:_countPillLabel];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    closeBtn.backgroundColor = AMCircleBtnColor();
+    closeBtn.layer.cornerRadius = 15.0;
+    closeBtn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12.0 weight:UIImageSymbolWeightBold];
+        [closeBtn setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [closeBtn setTitle:@"X" forState:UIControlStateNormal];
+    }
+    [closeBtn addTarget:self action:@selector(onTapDismiss) forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:closeBtn];
+
+    // Quick action bar
+    UIStackView *actionBar = [[UIStackView alloc] init];
+    actionBar.translatesAutoresizingMaskIntoConstraints = NO;
+    actionBar.axis = UILayoutConstraintAxisHorizontal;
+    actionBar.spacing = 8.0;
+    actionBar.distribution = UIStackViewDistributionFill;
+    [_cardView addSubview:actionBar];
+
+    _copyAllBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _copyAllBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _copyAllBtn.backgroundColor = AMSurfaceColor();
+    _copyAllBtn.layer.cornerRadius = 11.0;
+    _copyAllBtn.layer.borderWidth = 1.0;
+    _copyAllBtn.layer.borderColor = AMBorderColor().CGColor;
+    [_copyAllBtn setTitle:@"  Copy All" forState:UIControlStateNormal];
+    [_copyAllBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _copyAllBtn.titleLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
+    _copyAllBtn.tintColor = [UIColor whiteColor];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12.0 weight:UIImageSymbolWeightSemibold];
+        [_copyAllBtn setImage:[UIImage systemImageNamed:@"doc.on.doc" withConfiguration:cfg] forState:UIControlStateNormal];
+    }
+    [_copyAllBtn addTarget:self action:@selector(onTapCopyAll) forControlEvents:UIControlEventTouchUpInside];
+
+    _pasteSelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _pasteSelBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _pasteSelBtn.backgroundColor = AMAccentGreenColor();
+    _pasteSelBtn.layer.cornerRadius = 11.0;
+    [_pasteSelBtn setTitle:@"  Paste Selected" forState:UIControlStateNormal];
+    [_pasteSelBtn setTitleColor:[UIColor colorWithRed:0.05 green:0.08 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
+    _pasteSelBtn.titleLabel.font = AMThemeFont(12.5, UIFontWeightBold);
+    _pasteSelBtn.tintColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.12 alpha:1.0];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12.0 weight:UIImageSymbolWeightBold];
+        [_pasteSelBtn setImage:[UIImage systemImageNamed:@"doc.on.clipboard.fill" withConfiguration:cfg] forState:UIControlStateNormal];
+    }
+    [_pasteSelBtn addTarget:self action:@selector(onTapPasteSelected) forControlEvents:UIControlEventTouchUpInside];
+
+    _clearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _clearBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _clearBtn.backgroundColor = AMInputSurfaceColor();
+    _clearBtn.layer.cornerRadius = 11.0;
+    _clearBtn.layer.borderWidth = 1.0;
+    _clearBtn.layer.borderColor = AMBorderColor().CGColor;
+    _clearBtn.tintColor = [UIColor colorWithRed:0.98 green:0.44 blue:0.44 alpha:1.0];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightSemibold];
+        [_clearBtn setImage:[UIImage systemImageNamed:@"trash" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [_clearBtn setTitle:@"Clr" forState:UIControlStateNormal];
+    }
+    [_clearBtn addTarget:self action:@selector(onTapClear) forControlEvents:UIControlEventTouchUpInside];
+
+    [actionBar addArrangedSubview:_copyAllBtn];
+    [actionBar addArrangedSubview:_pasteSelBtn];
+    [actionBar addArrangedSubview:_clearBtn];
+
+    // Rows stack
+    UIStackView *rowsStack = [[UIStackView alloc] init];
+    rowsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    rowsStack.axis = UILayoutConstraintAxisVertical;
+    rowsStack.spacing = 8.0;
+    [_cardView addSubview:rowsStack];
+
+    _rowViews = [NSMutableArray arrayWithCapacity:kAMCopyPasteCategoryCount];
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger t = 0; t < kAMCopyPasteCategoryCount; t++) {
+        AMCopyPasteRowView *row = [[AMCopyPasteRowView alloc] initWithType:t];
+        row.onTapToggle = ^(NSUInteger type) { [weakSelf onToggleType:type]; };
+        row.onTapCopy = ^(NSUInteger type) { [weakSelf onCopyType:type]; };
+        row.onTapPaste = ^(NSUInteger type) { [weakSelf onPasteType:type]; };
+        [_rowViews addObject:row];
+        [rowsStack addArrangedSubview:row];
+    }
+
+    // Toast / footer bar
+    _toastBar = [[UIView alloc] init];
+    _toastBar.translatesAutoresizingMaskIntoConstraints = NO;
+    _toastBar.backgroundColor = AMInputSurfaceColor();
+    _toastBar.layer.cornerRadius = 10.0;
+    _toastBar.layer.borderWidth = 0.75;
+    _toastBar.layer.borderColor = AMBorderColor().CGColor;
+    [_cardView addSubview:_toastBar];
+
+    _toastLabel = [[UILabel alloc] init];
+    _toastLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _toastLabel.text = @"Tap a card to include in Paste Selected  •  Undoable";
+    _toastLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    _toastLabel.font = AMThemeFont(11.0, UIFontWeightMedium);
+    _toastLabel.textAlignment = NSTextAlignmentCenter;
+    [_toastBar addSubview:_toastLabel];
+
+    NSLayoutConstraint *cardWidth = [_cardView.widthAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.widthAnchor constant:-28.0];
+    cardWidth.priority = UILayoutPriorityDefaultHigh;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_backdropView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_backdropView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_backdropView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_backdropView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+
+        [_cardView.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [_cardView.centerYAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerYAnchor],
+        cardWidth,
+        [_cardView.widthAnchor constraintLessThanOrEqualToConstant:400.0],
+        [_cardView.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:14.0],
+        [_cardView.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-14.0],
+
+        [grabber.topAnchor constraintEqualToAnchor:_cardView.topAnchor constant:8.0],
+        [grabber.centerXAnchor constraintEqualToAnchor:_cardView.centerXAnchor],
+        [grabber.widthAnchor constraintEqualToConstant:36.0],
+        [grabber.heightAnchor constraintEqualToConstant:4.0],
+
+        [hdrBadge.topAnchor constraintEqualToAnchor:grabber.bottomAnchor constant:12.0],
+        [hdrBadge.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:16.0],
+        [hdrBadge.widthAnchor constraintEqualToConstant:38.0],
+        [hdrBadge.heightAnchor constraintEqualToConstant:38.0],
+        [hdrIcon.centerXAnchor constraintEqualToAnchor:hdrBadge.centerXAnchor],
+        [hdrIcon.centerYAnchor constraintEqualToAnchor:hdrBadge.centerYAnchor],
+
+        [closeBtn.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+        [closeBtn.centerYAnchor constraintEqualToAnchor:hdrBadge.centerYAnchor],
+        [closeBtn.widthAnchor constraintEqualToConstant:30.0],
+        [closeBtn.heightAnchor constraintEqualToConstant:30.0],
+
+        [_countPillLabel.trailingAnchor constraintEqualToAnchor:closeBtn.leadingAnchor constant:-8.0],
+        [_countPillLabel.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [_countPillLabel.heightAnchor constraintEqualToConstant:19.0],
+
+        [titleLabel.leadingAnchor constraintEqualToAnchor:hdrBadge.trailingAnchor constant:11.0],
+        [titleLabel.topAnchor constraintEqualToAnchor:hdrBadge.topAnchor constant:1.0],
+        [titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_countPillLabel.leadingAnchor constant:-8.0],
+
+        [_subtitleLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
+        [_subtitleLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:2.0],
+        [_subtitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:closeBtn.leadingAnchor constant:-8.0],
+
+        [actionBar.topAnchor constraintEqualToAnchor:hdrBadge.bottomAnchor constant:14.0],
+        [actionBar.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
+        [actionBar.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+        [actionBar.heightAnchor constraintEqualToConstant:38.0],
+        [_copyAllBtn.widthAnchor constraintEqualToAnchor:_pasteSelBtn.widthAnchor multiplier:0.78],
+        [_clearBtn.widthAnchor constraintEqualToConstant:40.0],
+
+        [rowsStack.topAnchor constraintEqualToAnchor:actionBar.bottomAnchor constant:12.0],
+        [rowsStack.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
+        [rowsStack.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+
+        [_toastBar.topAnchor constraintEqualToAnchor:rowsStack.bottomAnchor constant:12.0],
+        [_toastBar.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
+        [_toastBar.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+        [_toastBar.bottomAnchor constraintEqualToAnchor:_cardView.bottomAnchor constant:-14.0],
+        [_toastBar.heightAnchor constraintEqualToConstant:32.0],
+
+        [_toastLabel.leadingAnchor constraintEqualToAnchor:_toastBar.leadingAnchor constant:10.0],
+        [_toastLabel.trailingAnchor constraintEqualToAnchor:_toastBar.trailingAnchor constant:-10.0],
+        [_toastLabel.centerYAnchor constraintEqualToAnchor:_toastBar.centerYAnchor],
+    ]];
+
+    [self refreshUIState];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (_didAnimateIn) return;
+    _didAnimateIn = YES;
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [haptic impactOccurred];
+    [UIView animateWithDuration:0.26
+                          delay:0.0
+         usingSpringWithDamping:0.82
+          initialSpringVelocity:0.6
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        self.backdropView.alpha = 1.0;
+        self.cardView.alpha = 1.0;
+        self.cardView.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
+
+- (void)showToast:(NSString *)msg accent:(UIColor *)accent {
+    UIColor *tint = accent ?: [UIColor colorWithWhite:1.0 alpha:0.75];
+    [UIView transitionWithView:self.toastBar
+                      duration:0.18
+                       options:UIViewAnimationOptionTransitionCrossDissolve
+                    animations:^{
+        self.toastLabel.text = msg;
+        self.toastLabel.textColor = tint;
+        self.toastBar.layer.borderColor = [tint colorWithAlphaComponent:0.35].CGColor;
+    } completion:nil];
+}
+
+- (void)refreshUIState {
+    uint64_t selId = 0;
+    NSUInteger selCount = 0;
+    uint32_t availMask = AMCPQuerySelectionState(self.controlBarVC, &selCount, &selId);
+    _lastAvailMask = availMask;
+    _lastSelCount = selCount;
+    _lastSelId = selId;
+
+    BOOL hasSingleSel = (selCount == 1);
+    BOOL canPasteAny = (selCount >= 1);
+    NSUInteger copiedCount = AMCPCopiedSlotCount();
+    NSUInteger selectedCopiedCount = AMCPSelectedCopiedSlotCount();
+
+    if (selCount == 0) {
+        self.subtitleLabel.text = @"Select a layer to copy or paste";
+    } else if (selCount == 1) {
+        self.subtitleLabel.text = [NSString stringWithFormat:@"1 layer selected  •  #%llu", (unsigned long long)(selId % 10000)];
+    } else {
+        self.subtitleLabel.text = [NSString stringWithFormat:@"%lu layers selected (paste ready)", (unsigned long)selCount];
+    }
+
+    self.countPillLabel.text = [NSString stringWithFormat:@"  %lu / 5  ", (unsigned long)copiedCount];
+
+    self.copyAllBtn.enabled = hasSingleSel;
+    self.copyAllBtn.alpha = hasSingleSel ? 1.0 : 0.4;
+
+    BOOL canPasteSel = canPasteAny && (selectedCopiedCount > 0);
+    self.pasteSelBtn.enabled = canPasteSel;
+    self.pasteSelBtn.alpha = canPasteSel ? 1.0 : 0.35;
+    if (selectedCopiedCount > 0) {
+        [self.pasteSelBtn setTitle:[NSString stringWithFormat:@"  Paste (%lu)", (unsigned long)selectedCopiedCount] forState:UIControlStateNormal];
+    } else {
+        [self.pasteSelBtn setTitle:@"  Paste Selected" forState:UIControlStateNormal];
+    }
+
+    self.clearBtn.enabled = (copiedCount > 0);
+    self.clearBtn.alpha = (copiedCount > 0) ? 1.0 : 0.35;
+
+    for (AMCopyPasteRowView *row in self.rowViews) {
+        NSUInteger t = row.propType;
+        BOOL avail = ((availMask >> t) & 1u) != 0;
+        BOOL copied = gAMStyleSlots[t].valid && gAMStyleSlots[t].optElBuf != NULL;
+        BOOL selected = gAMStyleSlots[t].selected;
+        [row refreshWithHasSelection:hasSingleSel
+                         canPasteAny:canPasteAny
+                        availOnLayer:avail
+                              copied:copied
+                            selected:selected];
+    }
+}
+
+- (void)onToggleType:(NSUInteger)type {
+    if (type >= kAMCopyPasteCategoryCount) return;
+    if (!gAMStyleSlots[type].valid) {
+        [self showToast:[NSString stringWithFormat:@"Copy %@ first to select it", AMCPTitleForType(type)]
+                 accent:[UIColor colorWithWhite:1.0 alpha:0.65]];
+        return;
+    }
+    gAMStyleSlots[type].selected = !gAMStyleSlots[type].selected;
+    UISelectionFeedbackGenerator *h = [[UISelectionFeedbackGenerator alloc] init];
+    [h selectionChanged];
+    [self refreshUIState];
+}
+
+- (void)onCopyType:(NSUInteger)type {
+    if (type >= kAMCopyPasteCategoryCount) return;
+    uint32_t copiedMask = 0, availMask = 0;
+    NSUInteger selCount = 0;
+    BOOL ok = AMCPCopyElementSnapshotForSelection(self.controlBarVC, (1u << type), &copiedMask, &availMask, &selCount, NULL);
+    if (ok && ((copiedMask >> type) & 1u)) {
+        UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [h impactOccurred];
+        [self showToast:[NSString stringWithFormat:@"Copied %@", AMCPTitleForType(type)] accent:AMCPAccentForType(type)];
+    } else if (selCount != 1) {
+        [self showToast:@"Select a single layer to copy" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    } else {
+        [self showToast:[NSString stringWithFormat:@"Selected layer has no %@", AMCPTitleForType(type)]
+                 accent:[UIColor colorWithRed:0.98 green:0.44 blue:0.44 alpha:1.0]];
+    }
+    [self refreshUIState];
+}
+
+- (void)onPasteType:(NSUInteger)type {
+    if (type >= kAMCopyPasteCategoryCount) return;
+    uint32_t pastedMask = 0;
+    NSUInteger selCount = 0;
+    BOOL ok = AMCPPasteSlotsToSelection(self.controlBarVC, (1u << type), &pastedMask, &selCount);
+    if (ok && ((pastedMask >> type) & 1u)) {
+        UINotificationFeedbackGenerator *h = [[UINotificationFeedbackGenerator alloc] init];
+        [h notificationOccurred:UINotificationFeedbackTypeSuccess];
+        [self showToast:[NSString stringWithFormat:@"Pasted %@ to %lu layer%@",
+                         AMCPTitleForType(type), (unsigned long)selCount, selCount == 1 ? @"" : @"s"]
+                 accent:AMAccentGreenColor()];
+    } else if (selCount == 0) {
+        [self showToast:@"Select a target layer to paste" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    } else {
+        [self showToast:[NSString stringWithFormat:@"Nothing copied for %@", AMCPTitleForType(type)]
+                 accent:[UIColor colorWithRed:0.98 green:0.44 blue:0.44 alpha:1.0]];
+    }
+    [self refreshUIState];
+}
+
+- (void)onTapCopyAll {
+    uint32_t copiedMask = 0, availMask = 0;
+    NSUInteger selCount = 0;
+    BOOL ok = AMCPCopyElementSnapshotForSelection(self.controlBarVC, 0x1F, &copiedMask, &availMask, &selCount, NULL);
+    if (ok && copiedMask != 0) {
+        int cnt = __builtin_popcount(copiedMask);
+        UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [h impactOccurred];
+        [self showToast:[NSString stringWithFormat:@"Copied %d propert%@ from layer", cnt, cnt == 1 ? @"y" : @"ies"]
+                 accent:AMAccentGreenColor()];
+    } else if (selCount != 1) {
+        [self showToast:@"Select a single layer to copy all" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    } else {
+        [self showToast:@"No copyable properties on this layer" accent:[UIColor colorWithRed:0.98 green:0.44 blue:0.44 alpha:1.0]];
+    }
+    [self refreshUIState];
+}
+
+- (void)onTapPasteSelected {
+    uint32_t mask = 0;
+    for (NSUInteger t = 0; t < kAMCopyPasteCategoryCount; t++) {
+        if (gAMStyleSlots[t].valid && gAMStyleSlots[t].selected) mask |= (1u << t);
+    }
+    if (mask == 0) {
+        [self showToast:@"Copy or select at least one property" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+        return;
+    }
+    uint32_t pastedMask = 0;
+    NSUInteger selCount = 0;
+    BOOL ok = AMCPPasteSlotsToSelection(self.controlBarVC, mask, &pastedMask, &selCount);
+    if (ok && pastedMask != 0) {
+        int cnt = __builtin_popcount(pastedMask);
+        UINotificationFeedbackGenerator *h = [[UINotificationFeedbackGenerator alloc] init];
+        [h notificationOccurred:UINotificationFeedbackTypeSuccess];
+        [self showToast:[NSString stringWithFormat:@"Pasted %d propert%@ to %lu layer%@",
+                         cnt, cnt == 1 ? @"y" : @"ies",
+                         (unsigned long)selCount, selCount == 1 ? @"" : @"s"]
+                 accent:AMAccentGreenColor()];
+    } else if (selCount == 0) {
+        [self showToast:@"Select a target layer to paste" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    } else {
+        [self showToast:@"Paste failed on selected layer" accent:[UIColor colorWithRed:0.98 green:0.44 blue:0.44 alpha:1.0]];
+    }
+    [self refreshUIState];
+}
+
+- (void)onTapClear {
+    AMCPClearAllSlots();
+    UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [h impactOccurred];
+    [self showToast:@"Cleared copied properties" accent:[UIColor colorWithWhite:1.0 alpha:0.65]];
+    [self refreshUIState];
+}
+
+- (void)onTapDismiss {
+    [UIView animateWithDuration:0.18
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseIn
+                     animations:^{
+        self.backdropView.alpha = 0.0;
+        self.cardView.alpha = 0.0;
+        self.cardView.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    } completion:^(BOOL finished) {
+        (void)finished;
+        [self dismissViewControllerAnimated:NO completion:nil];
+    }];
+}
+
+@end
+
+@interface AMCopyPasteToolbarHelper : NSObject
++ (void)onTapButton:(UIButton *)btn;
++ (void)updateButtonDot:(UIButton *)btn;
+@end
+
+@implementation AMCopyPasteToolbarHelper
+
++ (void)onTapButton:(UIButton *)btn {
+    UIViewController *vc = objc_getAssociatedObject(btn, kAMCopyPasteVCAssocKey);
+    UIViewController *presenter = vc;
+    while (presenter.parentViewController && ![presenter isKindOfClass:NSClassFromString(@"_TtC12AlightMotion13ProjectEditVC")]) {
+        presenter = presenter.parentViewController;
+    }
+    if (!presenter) {
+        UIWindow *w = AMMPKeyWindow();
+        presenter = w.rootViewController;
+        while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+    }
+    if (!presenter) return;
+    if (presenter.presentedViewController) {
+        presenter = presenter.presentedViewController;
+    }
+
+    AMCopyPasteSheetVC *sheet = [[AMCopyPasteSheetVC alloc] init];
+    sheet.controlBarVC = vc;
+    sheet.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    sheet.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [presenter presentViewController:sheet animated:NO completion:nil];
+}
+
++ (void)updateButtonDot:(UIButton *)btn {
+    UIView *dot = objc_getAssociatedObject(btn, kAMCopyPasteDotAssocKey);
+    if (!dot) return;
+    BOOL hasCopied = AMCPHasAnyCopiedSlot();
+    dot.backgroundColor = hasCopied ? AMAccentGreenColor() : [UIColor colorWithWhite:1.0 alpha:0.28];
+}
+
+@end
+
+static UIButton * _Nullable AMAttachCopyPasteToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack) {
+    if (!controlBarVC || !anchorBtn) return nil;
+    UIButton *existing = objc_getAssociatedObject(controlBarVC, kAMCopyPasteBtnAssocKey);
+    if (existing) return existing;
+
+    UIButton *cpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    cpBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    cpBtn.accessibilityLabel = @"Copy & Paste Properties";
+    cpBtn.tintColor = [UIColor whiteColor];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightMedium];
+        [cpBtn setImage:[UIImage systemImageNamed:@"square.on.square" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [cpBtn setTitle:@"CP" forState:UIControlStateNormal];
+    }
+
+    UIView *dot = [[UIView alloc] init];
+    dot.translatesAutoresizingMaskIntoConstraints = NO;
+    dot.layer.cornerRadius = 3.0;
+    dot.userInteractionEnabled = NO;
+    [cpBtn addSubview:dot];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [cpBtn.widthAnchor constraintEqualToConstant:30.0],
+        [cpBtn.heightAnchor constraintEqualToConstant:30.0],
+        [dot.widthAnchor constraintEqualToConstant:6.0],
+        [dot.heightAnchor constraintEqualToConstant:6.0],
+        [dot.topAnchor constraintEqualToAnchor:cpBtn.topAnchor constant:4.0],
+        [dot.trailingAnchor constraintEqualToAnchor:cpBtn.trailingAnchor constant:-2.0],
+    ]];
+
+    objc_setAssociatedObject(cpBtn, kAMCopyPasteDotAssocKey, dot, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(cpBtn, kAMCopyPasteVCAssocKey, controlBarVC, OBJC_ASSOCIATION_ASSIGN);
+    [cpBtn addTarget:[AMCopyPasteToolbarHelper class]
+              action:@selector(onTapButton:)
+    forControlEvents:UIControlEventTouchUpInside];
+
+    if (stack && [stack.arrangedSubviews containsObject:anchorBtn]) {
+        NSUInteger idx = [stack.arrangedSubviews indexOfObject:anchorBtn];
+        [stack insertArrangedSubview:cpBtn atIndex:idx + 1];
+    } else if (anchorBtn.superview) {
+        [anchorBtn.superview addSubview:cpBtn];
+        [NSLayoutConstraint activateConstraints:@[
+            [cpBtn.leadingAnchor constraintEqualToAnchor:anchorBtn.trailingAnchor constant:4.0],
+            [cpBtn.centerYAnchor constraintEqualToAnchor:anchorBtn.centerYAnchor],
+        ]];
+    }
+
+    [AMCopyPasteToolbarHelper updateButtonDot:cpBtn];
+    __weak UIButton *weakBtn = cpBtn;
+    [[NSNotificationCenter defaultCenter] addObserverForName:kAMCopyPasteStateChangedNote
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        UIButton *b = weakBtn;
+        if (b) [AMCopyPasteToolbarHelper updateButtonDot:b];
+    }];
+
+    objc_setAssociatedObject(controlBarVC, kAMCopyPasteBtnAssocKey, cpBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return cpBtn;
+}
+
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
     @autoreleasepool {
@@ -39684,7 +41057,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-1";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-2";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
