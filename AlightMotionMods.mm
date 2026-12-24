@@ -40739,14 +40739,56 @@ static BOOL AMMarkersRunMassDuplicate(UIViewController * _Nullable controlBarVC,
     }
     AMToolsDestroySceneBuf(sceneBuf, slide);
 
+    // Adaptive frame-safe snap tolerance (covers 1 frame at 24/30/60fps without collapsing tight beats)
+    int64_t snapTol = 50;
+    if (markers.size() >= 2) {
+        int64_t minGap = INT64_MAX;
+        for (size_t i = 1; i < markers.size(); i++) {
+            int64_t gap = markers[i] - markers[i - 1];
+            if (gap > 0 && gap < minGap) minGap = gap;
+        }
+        if (minGap != INT64_MAX) {
+            snapTol = std::max<int64_t>(15, std::min<int64_t>(50, minGap / 3));
+        }
+    }
+
+    auto findNearestMarkerIdx = [&](int64_t tMs) -> size_t {
+        size_t bestIdx = SIZE_MAX;
+        int64_t bestDiff = snapTol + 1;
+        for (size_t i = 0; i < markers.size(); i++) {
+            int64_t diff = llabs(markers[i] - tMs);
+            if (diff <= snapTol && diff < bestDiff) {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    };
+
+    size_t phaseA = 0;
+    if (pattern == 1) {
+        size_t idxA = findNearestMarkerIdx(minStartA);
+        size_t idxB = findNearestMarkerIdx(minStartB);
+        if (idxA != SIZE_MAX) {
+            phaseA = idxA % 2;
+        } else if (idxB != SIZE_MAX) {
+            phaseA = (idxB + 1) % 2;
+        } else if (minStartA < markers[0] - snapTol) {
+            phaseA = 1;
+        } else {
+            phaseA = 0;
+        }
+    }
+
     std::vector<AMTimeRangeEdit> edits;
     NSUInteger markersPasted = 0;
 
     for (size_t k = 0; k < markers.size(); k++) {
-        const std::vector<uint64_t> &srcIds = (pattern == 0 || (k % 2 == 0)) ? srcA : srcB;
-        int64_t srcMinStart = (pattern == 0 || (k % 2 == 0)) ? minStartA : minStartB;
+        BOOL isA = (pattern == 0) || ((k % 2) == phaseA);
+        const std::vector<uint64_t> &srcIds = isA ? srcA : srcB;
+        int64_t srcMinStart = isA ? minStartA : minStartB;
         int64_t mk = markers[k];
-        if (llabs(mk - srcMinStart) <= 15) continue; // source already starts on this marker
+        if (llabs(mk - srcMinStart) <= snapTol) continue; // source already starts on this marker
 
         NSSet<NSNumber *> *beforeIds = AMCollectCurrentSceneElementIds(holder, slide);
         AMToolsSetSelection(holder, srcIds.data(), srcIds.size(), slide);
@@ -42899,7 +42941,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-7";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-8";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
