@@ -20607,8 +20607,6 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
 }
 
 static NSInteger AMReadHolderNestedDepth(void *holder, intptr_t slide);
-static void AMNestedTimeRecordAtDepth(void *holder, NSInteger depth, int64_t timeMs, BOOL overwrite);
-static NSInteger gAMNestedLastDepth = 0;
 
 static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *indexPath) {
     {
@@ -20695,22 +20693,8 @@ static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView
         return;
     }
 
-    intptr_t nestSlide = AMMainBinarySlide();
-    Ivar nestHolderIvar = class_getInstanceVariable([self class], "holder");
-    void *nestHolder = nestHolderIvar ? *(void **)((uint8_t *)(__bridge void *)self + ivar_getOffset(nestHolderIvar)) : NULL;
-    NSInteger depthBefore = nestHolder ? AMReadHolderNestedDepth(nestHolder, nestSlide) : 0;
-    int64_t timeBefore = nestHolder ? AMReadHolderCurrentTime(nestHolder, nestSlide) : 0;
-
     if (gOrigEditingPanelDidSelectItem) {
         ((void (*)(id, SEL, UICollectionView *, NSIndexPath *))gOrigEditingPanelDidSelectItem)(self, _cmd, cv, indexPath);
-    }
-
-    if (nestHolder) {
-        NSInteger depthAfter = AMReadHolderNestedDepth(nestHolder, nestSlide);
-        if (depthAfter > depthBefore) {
-            AMNestedTimeRecordAtDepth(nestHolder, depthBefore, timeBefore, YES);
-            gAMNestedLastDepth = depthAfter;
-        }
     }
 }
 
@@ -38751,11 +38735,12 @@ static void AMSyncCompositionFromElement(void *holder, uint64_t editedElId, intp
     }
 }
 
-static uintptr_t gAMNestedTimeHolder = 0;
-static int64_t gAMNestedSavedTimes[64] = {0};
-static BOOL gAMNestedSavedValid[64] = {NO};
+static const uintptr_t kAMNestedTimeStateVM       = 0x103539000ULL;
+static const uintptr_t kAMNestedStateGenOff       = 0x008ULL;
+static const uintptr_t kAMNestedStateLastHolder   = 0x410ULL;
+static const uintptr_t kAMNestedStateLastDepth    = 0x418ULL;
+static const uintptr_t kAMNestedStateLastTime     = 0x420ULL;
 static uint64_t gAMNestedRestoreGen = 0;
-static IMP gOrigEditNavNestedNumItems = NULL;
 
 static NSInteger AMReadHolderNestedDepth(void *holder, intptr_t slide) {
     if (!holder || (uintptr_t)holder <= 0x100000000ULL) return 0;
@@ -38768,55 +38753,122 @@ static NSInteger AMReadHolderNestedDepth(void *holder, intptr_t slide) {
     return (NSInteger)cnt;
 }
 
-static void AMNestedTimeResetForHolder(void *holder) {
-    if ((uintptr_t)holder != gAMNestedTimeHolder) {
-        gAMNestedTimeHolder = (uintptr_t)holder;
-        memset(gAMNestedSavedTimes, 0, sizeof(gAMNestedSavedTimes));
-        memset(gAMNestedSavedValid, 0, sizeof(gAMNestedSavedValid));
-        gAMNestedLastDepth = 0;
+static int64_t AMComputeHolderFrameIndex(void *holder, int64_t timeMs, intptr_t slide) {
+    if (!holder || timeMs <= 0) return 0;
+    typedef void *(*MetaFn)(uintptr_t);
+    typedef void (*GetSceneFn)(void *);
+    typedef void (*DestroyFn)(void *, void *);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    void *projMeta = ((MetaFn)(0x1003c5d54ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta || !projMeta) return 0;
+    void *vwt = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sz = *(size_t *)((uint8_t *)vwt + 0x40);
+    if (sz == 0 || sz > 4096) return 0;
+    void *buf = calloc(1, sz + 32);
+    if (!buf) return 0;
+    struct { uint64_t outBuf, hPtr, fn; } gArgs = {
+        (uint64_t)buf, (uint64_t)holder, (uint64_t)(0x10039109cULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&gArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory"
+    );
+    int32_t fpsOff = *(int32_t *)((uint8_t *)projMeta + 0x2c);
+    int64_t fps = *(int64_t *)((uint8_t *)buf + fpsOff);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(buf, (void *)(0x1003c6b10ULL + (uintptr_t)slide));
+    free(buf);
+    if (fps <= 0) return 0;
+    return (int64_t)(((__int128)timeMs * (__int128)fps) / 100000);
+}
+
+static void AMNotifyHolderDelegatesTime(void *holder, int64_t timeMs, intptr_t slide) {
+    if (!holder || timeMs < 0) return;
+    uint8_t *h = (uint8_t *)holder;
+    ptrdiff_t stateOff = *(ptrdiff_t *)(0x1033e5518ULL + (uintptr_t)slide);
+    uint8_t state = *(uint8_t *)(h + stateOff);
+    ptrdiff_t dispTimeOff = *(ptrdiff_t *)(0x1033323d0ULL + (uintptr_t)slide);
+    ptrdiff_t dispStateOff = *(ptrdiff_t *)(0x1033323d8ULL + (uintptr_t)slide);
+    *(int64_t *)(h + dispTimeOff) = timeMs;
+    *(uint8_t *)(h + dispStateOff) = state;
+
+    int64_t frameIdx = AMComputeHolderFrameIndex(holder, timeMs, slide);
+
+    ptrdiff_t delOff = *(ptrdiff_t *)(0x103332368ULL + (uintptr_t)slide);
+    void *delArr = *(void **)(h + delOff);
+    if (!delArr || (((uintptr_t)delArr >> 62) != 0)) return;
+    int64_t cnt = *(int64_t *)((uint8_t *)delArr + 0x10);
+    if (cnt <= 0 || cnt > 128) return;
+
+    typedef void *(*WeakLoadObjFn)(void *);
+    typedef void *(*GetTypeFn)(void *);
+    typedef void (*UnkReleaseFn)(void *);
+    WeakLoadObjFn weakLoad = (WeakLoadObjFn)(0x1025bb9ecULL + (uintptr_t)slide);
+    GetTypeFn getType = (GetTypeFn)(0x1025bb68cULL + (uintptr_t)slide);
+    UnkReleaseFn unkRel = (UnkReleaseFn)(0x1025bb95cULL + (uintptr_t)slide);
+
+    for (int64_t i = 0; i < cnt; ++i) {
+        void *box = *(void **)((uint8_t *)delArr + 0x20 + i * 8);
+        if (!box) continue;
+        void *obj = weakLoad((uint8_t *)box + 0x10);
+        if (!obj) continue;
+        void *wt = *(void **)((uint8_t *)box + 0x18);
+        if (wt) {
+            void *fn = *(void **)((uint8_t *)wt + 0x40);
+            if (fn) {
+                void *ty = getType(obj);
+                struct { uint64_t st, tMs, fr, ty, wt, obj, fn; } dArgs = {
+                    (uint64_t)state, (uint64_t)timeMs, (uint64_t)frameIdx,
+                    (uint64_t)ty, (uint64_t)wt, (uint64_t)obj, (uint64_t)fn
+                };
+                __asm__ volatile(
+                    "mov x9, %0\n"
+                    "ldr x0,  [x9, #0]\n"
+                    "ldr x1,  [x9, #8]\n"
+                    "ldr x2,  [x9, #16]\n"
+                    "ldr x3,  [x9, #24]\n"
+                    "ldr x4,  [x9, #32]\n"
+                    "ldr x20, [x9, #40]\n"
+                    "ldr x16, [x9, #48]\n"
+                    "blr x16\n"
+                    :
+                    : "r"(&dArgs)
+                    : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                      "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                      "x16", "x17", "x20", "x30", "memory",
+                      "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+                );
+            }
+        }
+        unkRel(obj);
     }
 }
 
-static void AMNestedTimeRecordAtDepth(void *holder, NSInteger depth, int64_t timeMs, BOOL overwrite) {
-    AMNestedTimeResetForHolder(holder);
-    if (depth >= 0 && depth < 64 && (overwrite || !gAMNestedSavedValid[depth])) {
-        gAMNestedSavedTimes[depth] = (timeMs < 0) ? 0 : timeMs;
-        gAMNestedSavedValid[depth] = YES;
-    }
-}
-
-static BOOL AMNestedTimePopToDepth(void *holder, NSInteger depthAfter, int64_t *outTimeMs) {
-    if ((uintptr_t)holder != gAMNestedTimeHolder || depthAfter < 0 || depthAfter >= 64) return NO;
-    BOOL ok = gAMNestedSavedValid[depthAfter];
-    if (ok && outTimeMs) {
-        *outTimeMs = gAMNestedSavedTimes[depthAfter];
-    }
-    for (NSInteger i = depthAfter; i < 64; ++i) {
-        gAMNestedSavedValid[i] = NO;
-    }
-    gAMNestedLastDepth = depthAfter;
-    return ok;
+static void AMApplyRestoredTimeOnce(void *holder, int64_t savedTimeMs, intptr_t slide) {
+    ptrdiff_t pTimeOff = *(ptrdiff_t *)(0x1033e54f0ULL + (uintptr_t)slide);
+    ptrdiff_t cpTimeOff = *(ptrdiff_t *)(0x1033e54f8ULL + (uintptr_t)slide);
+    *(int64_t *)((uint8_t *)holder + pTimeOff) = savedTimeMs;
+    *(int64_t *)((uint8_t *)holder + cpTimeOff) = savedTimeMs;
+    AMPuppetSeekHolderToTimeMs(holder, savedTimeMs);
+    AMNotifyHolderDelegatesTime(holder, savedTimeMs, slide);
 }
 
 static void AMRestoreHolderTimeAfterGroupExit(void *holder, NSInteger targetDepth, int64_t savedTimeMs, intptr_t slide) {
     if (!holder || savedTimeMs < 0) return;
     uint64_t gen = ++gAMNestedRestoreGen;
-    ptrdiff_t playerTimeOff = *(ptrdiff_t *)(0x1033e54f8ULL + (uintptr_t)slide);
-    *(int64_t *)((uint8_t *)holder + playerTimeOff) = savedTimeMs;
-    AMPuppetSeekHolderToTimeMs(holder, savedTimeMs);
+    AMApplyRestoredTimeOnce(holder, savedTimeMs, slide);
 
     AMSwiftRetain(holder, slide);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gAMNestedRestoreGen == gen && AMReadHolderNestedDepth(holder, slide) == targetDepth) {
-            if (AMReadHolderCurrentTime(holder, slide) != savedTimeMs) {
-                *(int64_t *)((uint8_t *)holder + playerTimeOff) = savedTimeMs;
-                AMPuppetSeekHolderToTimeMs(holder, savedTimeMs);
-            } else {
-                AVPlayer *player = gActivePreviewPlayer;
-                if (player) {
-                    [player seekToTime:CMTimeMake(savedTimeMs, 1000) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-                }
-            }
+            AMApplyRestoredTimeOnce(holder, savedTimeMs, slide);
         }
         AMSwiftRelease(holder, slide);
     });
@@ -38825,31 +38877,11 @@ static void AMRestoreHolderTimeAfterGroupExit(void *holder, NSInteger targetDept
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         if (gAMNestedRestoreGen == gen && AMReadHolderNestedDepth(holder, slide) == targetDepth) {
             if (AMReadHolderCurrentTime(holder, slide) != savedTimeMs) {
-                *(int64_t *)((uint8_t *)holder + playerTimeOff) = savedTimeMs;
-                AMPuppetSeekHolderToTimeMs(holder, savedTimeMs);
+                AMApplyRestoredTimeOnce(holder, savedTimeMs, slide);
             }
         }
         AMSwiftRelease(holder, slide);
     });
-}
-
-static NSInteger AMHook_editNavNestedNumItems(id self, SEL _cmd, UICollectionView *cv, NSInteger section) {
-    NSInteger res = 0;
-    if (gOrigEditNavNestedNumItems) {
-        res = ((NSInteger (*)(id, SEL, id, NSInteger))gOrigEditNavNestedNumItems)(self, _cmd, cv, section);
-    }
-    intptr_t slide = AMMainBinarySlide();
-    void *holder = AMSwiftWeakLoadHolder(self, slide);
-    if (holder) {
-        AMNestedTimeResetForHolder(holder);
-        NSInteger curDepth = AMReadHolderNestedDepth(holder, slide);
-        if (curDepth > gAMNestedLastDepth) {
-            AMNestedTimeRecordAtDepth(holder, curDepth - 1, AMReadHolderCurrentTime(holder, slide), NO);
-            gAMNestedLastDepth = curDepth;
-        }
-        AMSwiftRelease(holder, slide);
-    }
-    return res;
 }
 
 static void AMHook_editNavNestedViewDidLoad(id self, SEL _cmd) {
@@ -38859,8 +38891,6 @@ static void AMHook_editNavNestedViewDidLoad(id self, SEL _cmd) {
     intptr_t slide = AMMainBinarySlide();
     void *holder = AMSwiftWeakLoadHolder(self, slide);
     if (holder) {
-        AMNestedTimeResetForHolder(holder);
-        gAMNestedLastDepth = AMReadHolderNestedDepth(holder, slide);
         uint64_t topId = AMReadHolderDeepestNestedElId(holder, slide);
         if (topId != 0) {
             gAMLastEditedNestedElId = topId;
@@ -38875,6 +38905,8 @@ static void AMHook_editNavNestedDidSelect(id self, SEL _cmd, UICollectionView *c
     void *holder = AMSwiftWeakLoadHolder(self, slide);
     uint64_t beforeTopId = holder ? AMReadHolderDeepestNestedElId(holder, slide) : 0;
     NSInteger depthBefore = holder ? AMReadHolderNestedDepth(holder, slide) : 0;
+    uint8_t *stateBase = (uint8_t *)(kAMNestedTimeStateVM + (uintptr_t)slide);
+    uint64_t caveGenBefore = *(uint64_t *)(stateBase + kAMNestedStateGenOff);
 
     if (gOrigEditNavNestedDidSelect) {
         ((void (*)(id, SEL, id, id))gOrigEditNavNestedDidSelect)(self, _cmd, cv, ip);
@@ -38891,12 +38923,15 @@ static void AMHook_editNavNestedDidSelect(id self, SEL _cmd, UICollectionView *c
         }
         NSInteger depthAfter = AMReadHolderNestedDepth(holder, slide);
         if (depthAfter < depthBefore) {
-            int64_t savedTimeMs = 0;
-            if (AMNestedTimePopToDepth(holder, depthAfter, &savedTimeMs)) {
-                AMRestoreHolderTimeAfterGroupExit(holder, depthAfter, savedTimeMs, slide);
+            uint64_t caveGenAfter = *(uint64_t *)(stateBase + kAMNestedStateGenOff);
+            void *lastH = *(void **)(stateBase + kAMNestedStateLastHolder);
+            int64_t lastD = *(int64_t *)(stateBase + kAMNestedStateLastDepth);
+            if (caveGenAfter != caveGenBefore && lastH == holder && lastD == (int64_t)depthAfter) {
+                int64_t savedTimeMs = *(int64_t *)(stateBase + kAMNestedStateLastTime);
+                if (savedTimeMs >= 0) {
+                    AMRestoreHolderTimeAfterGroupExit(holder, depthAfter, savedTimeMs, slide);
+                }
             }
-        } else {
-            gAMNestedLastDepth = depthAfter;
         }
         AMSwiftRelease(holder, slide);
     }
@@ -42918,10 +42953,6 @@ static void AlightMotionModsInit(void) {
                     (IMP)AMHook_editNavNestedViewDidLoad,
                     &gOrigEditNavNestedViewDidLoad);
     AMSwizzleMethod(@"_TtC12AlightMotion20EditNavNestedSceneVC",
-                    @"collectionView:numberOfItemsInSection:",
-                    (IMP)AMHook_editNavNestedNumItems,
-                    &gOrigEditNavNestedNumItems);
-    AMSwizzleMethod(@"_TtC12AlightMotion20EditNavNestedSceneVC",
                     @"collectionView:didSelectItemAtIndexPath:",
                     (IMP)AMHook_editNavNestedDidSelect,
                     &gOrigEditNavNestedDidSelect);
@@ -43082,7 +43113,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.24-2";
+                static NSString *const kAMModBuildVersion = @"2026.12.24-3";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
