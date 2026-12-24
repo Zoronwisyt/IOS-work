@@ -39755,6 +39755,1127 @@ static BOOL AMCPPasteSlotsToSelection(UIViewController * _Nullable controlBarVC,
     return pastedMask != 0;
 }
 
+// ============================================================================
+// Module 31B: Align & Distribute + Mass Duplicate to Markers + Mass Ungroup
+// ============================================================================
+
+static NSInteger gAMToolsLastTab = 0; // 0 = Style, 1 = Align, 2 = Markers
+static BOOL gAMAlignToComp = NO;     // NO = Selection, YES = Composition
+static NSInteger gAMDupPattern = 0;  // 0 = Every Marker, 1 = Alternating A/B
+static BOOL gAMDupFitToNextMarker = NO;
+static std::vector<uint64_t> gAMSec1Ids;
+static NSString *gAMSec1Summary = nil;
+static std::vector<uint64_t> gAMSec2Ids;
+static NSString *gAMSec2Summary = nil;
+
+static void AMToolsSetSelection(void *holder, const uint64_t *ids, NSUInteger count, intptr_t slide) {
+    if (!holder) return;
+    uint64_t payload = 0;
+    uint64_t tag = 0x80; // clear
+    if (count == 1 && ids) {
+        payload = ids[0];
+        tag = 0x00;
+    } else if (count > 1 && ids) {
+        typedef void *(*GenericMetaFn)(void *, void *);
+        typedef void *(*AllocObjFn)(void *, size_t, size_t);
+        void *arrMeta = ((GenericMetaFn)(0x100009ee4ULL + (uintptr_t)slide))(
+            (void *)(0x10332d0a0ULL + (uintptr_t)slide),
+            (void *)(0x1026dc060ULL + (uintptr_t)slide)
+        );
+        if (arrMeta) {
+            size_t totalSize = 0x20 + (size_t)count * sizeof(uint64_t);
+            uint8_t *arr = (uint8_t *)((AllocObjFn)(0x1025bb380ULL + (uintptr_t)slide))(arrMeta, totalSize, 7);
+            if (arr) {
+                *(int64_t *)(arr + 0x10) = (int64_t)count;
+                *(int64_t *)(arr + 0x18) = (int64_t)(count << 1);
+                memcpy(arr + 0x20, ids, (size_t)count * sizeof(uint64_t));
+                // 0x100390740 takes @owned (+1) ownership of arr; do not release after call.
+                payload = (uint64_t)arr;
+                tag = 0x40;
+            }
+        }
+    }
+    struct { uint64_t a0, a1, a20, fn; } args = {
+        payload, tag, (uint64_t)holder, (uint64_t)(0x100390740ULL + (uintptr_t)slide)
+    };
+    AMSwiftRetain(holder, slide);
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x0,  [x9, #0]\n"
+        "ldr x1,  [x9, #8]\n"
+        "ldr x20, [x9, #16]\n"
+        "ldr x16, [x9, #24]\n"
+        "blr x16\n"
+        :
+        : "r"(&args)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+}
+
+static void AMToolsCallDuplicateSelection(void *holder, intptr_t slide) {
+    if (!holder) return;
+    struct { uint64_t a20, fn; } args = {
+        (uint64_t)holder, (uint64_t)(0x10035af64ULL + (uintptr_t)slide)
+    };
+    AMSwiftRetain(holder, slide);
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x20, [x9, #0]\n"
+        "ldr x16, [x9, #8]\n"
+        "blr x16\n"
+        :
+        : "r"(&args)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+}
+
+static void AMToolsCallUngroupSelection(void *holder, intptr_t slide) {
+    if (!holder) return;
+    struct { uint64_t a20, fn; } args = {
+        (uint64_t)holder, (uint64_t)(0x100371974ULL + (uintptr_t)slide)
+    };
+    AMSwiftRetain(holder, slide);
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x20, [x9, #0]\n"
+        "ldr x16, [x9, #8]\n"
+        "blr x16\n"
+        :
+        : "r"(&args)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+}
+
+static uint8_t *AMToolsCopyCurrentSceneBuf(void *holder, intptr_t slide, void **outSceneMeta) {
+    if (!holder) return NULL;
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta) return NULL;
+    if (outSceneMeta) *outSceneMeta = sceneMeta;
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    size_t sceneSize = *(size_t *)((uint8_t *)sceneVWT + 0x40);
+    uint8_t *sceneBuf = (uint8_t *)calloc(1, sceneSize + 32);
+    if (!sceneBuf) return NULL;
+
+    AMSwiftRetain(holder, slide);
+    struct { uint64_t a8, a20, fn; } sArgs = {
+        (uint64_t)sceneBuf, (uint64_t)holder, (uint64_t)(0x10039109cULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldr x8,  [x9, #0]\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&sArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    AMSwiftRelease(holder, slide);
+    return sceneBuf;
+}
+
+static void AMToolsDestroySceneBuf(uint8_t *sceneBuf, intptr_t slide) {
+    if (!sceneBuf) return;
+    typedef void (*DestroyFn)(void *, void *);
+    ((DestroyFn)(0x1000199c0ULL + (uintptr_t)slide))(sceneBuf, (void *)(0x1003c6b10ULL + (uintptr_t)slide));
+    free(sceneBuf);
+}
+
+static BOOL AMToolsIsUngroupableGroup(const uint8_t *elPtr, void *elMeta, void *sceneMeta, void *uuidMeta, intptr_t slide) {
+    (void)slide;
+    if (!elPtr || !elMeta || !sceneMeta || !uuidMeta) return NO;
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t nestedSceneOff = *(int32_t *)((uint8_t *)elMeta + 0x68);
+    int32_t linkedUuidOff = *(int32_t *)((uint8_t *)elMeta + 0x6c);
+
+    if (elPtr[typeOff] != 2) return NO; // 2 == "scene" (group)
+
+    typedef unsigned (*GetEnumTagSPFn)(const void *, unsigned, void *);
+    void *uuidVWT = *(void **)((uint8_t *)uuidMeta - 8);
+    void *sceneVWT = *(void **)((uint8_t *)sceneMeta - 8);
+    GetEnumTagSPFn uuidGetTag = *(GetEnumTagSPFn *)((uint8_t *)uuidVWT + 0x30);
+    GetEnumTagSPFn sceneGetTag = *(GetEnumTagSPFn *)((uint8_t *)sceneVWT + 0x30);
+    if (!uuidGetTag || !sceneGetTag) return NO;
+
+    unsigned linkedTag = uuidGetTag(elPtr + linkedUuidOff, 1, uuidMeta);
+    if (linkedTag != 1) return NO; // must be .none (not a linked comp)
+
+    unsigned nestedTag = sceneGetTag(elPtr + nestedSceneOff, 1, sceneMeta);
+    if (nestedTag != 0) return NO; // must be .some (has embedded nested scene)
+
+    return YES;
+}
+
+static void AMToolsReadBookmarksSorted(void *holder, intptr_t slide, std::vector<int64_t> &outMarkers) {
+    outMarkers.clear();
+    void *sceneMeta = NULL;
+    uint8_t *sceneBuf = AMToolsCopyCurrentSceneBuf(holder, slide, &sceneMeta);
+    if (!sceneBuf || !sceneMeta) {
+        if (sceneBuf) free(sceneBuf);
+        return;
+    }
+    int32_t bmOff = *(int32_t *)((uint8_t *)sceneMeta + 0x14);
+    void *bmDict = *(void **)(sceneBuf + bmOff);
+    if (bmDict && (uintptr_t)bmDict > 0x100000000ULL) {
+        int64_t bmCount = *(int64_t *)((uint8_t *)bmDict + 0x10);
+        uint8_t scale = *(uint8_t *)((uint8_t *)bmDict + 0x20);
+        if (bmCount > 0 && scale < 30) {
+            uint64_t cap = 1ULL << scale;
+            const int64_t *keys = *(const int64_t **)((uint8_t *)bmDict + 0x30);
+            const uint64_t *bitmap = (const uint64_t *)((uint8_t *)bmDict + 0x40);
+            if (keys) {
+                for (uint64_t b = 0; b < cap; ++b) {
+                    if ((bitmap[b >> 6] >> (b & 63)) & 1ULL) {
+                        int64_t tMs = keys[b];
+                        if (tMs >= 0) outMarkers.push_back(tMs);
+                    }
+                }
+            }
+        }
+    }
+    AMToolsDestroySceneBuf(sceneBuf, slide);
+
+    if (outMarkers.size() > 1) {
+        std::sort(outMarkers.begin(), outMarkers.end());
+        std::vector<int64_t> dedup;
+        dedup.reserve(outMarkers.size());
+        for (int64_t t : outMarkers) {
+            if (dedup.empty() || (t - dedup.back()) > 1) {
+                dedup.push_back(t);
+            }
+        }
+        outMarkers.swap(dedup);
+    }
+}
+
+static void AMToolsInspectSelection(UIViewController * _Nullable controlBarVC,
+                                    NSUInteger *outSelCount,
+                                    NSUInteger *outGroupCount,
+                                    NSUInteger *outMarkerCount,
+                                    NSString **outSummary) {
+    if (outSelCount) *outSelCount = 0;
+    if (outGroupCount) *outGroupCount = 0;
+    if (outMarkerCount) *outMarkerCount = 0;
+    if (outSummary) *outSummary = @"None";
+
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) return;
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    if (outSelCount) *outSelCount = selCount;
+
+    std::vector<int64_t> markers;
+    AMToolsReadBookmarksSorted(holder, slide, markers);
+    if (outMarkerCount) *outMarkerCount = markers.size();
+
+    if (selCount > 0 && selIds) {
+        typedef void *(*MetaFn)(uintptr_t);
+        void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+        void *uuidMeta = ((MetaFn)(0x1025b23d4ULL + (uintptr_t)slide))(0);
+        void *sceneMeta = NULL;
+        uint8_t *sceneBuf = AMToolsCopyCurrentSceneBuf(holder, slide, &sceneMeta);
+        NSUInteger grpCount = 0;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+
+        if (sceneBuf && sceneMeta && elMeta) {
+            int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+            void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+            uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+            size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+            int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+            int32_t labelOff = *(int32_t *)((uint8_t *)elMeta + 0x20);
+            void *arrStorage = *(void **)(sceneBuf + elementsOff);
+            if (arrStorage) {
+                int64_t cnt = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+                size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+                const uint8_t *basePtr = (const uint8_t *)arrStorage + hdrOff;
+                for (int64_t i = 0; i < cnt; i++) {
+                    const uint8_t *elPtr = basePtr + (size_t)i * elStride;
+                    uint64_t eid = *(const uint64_t *)(elPtr + idOff);
+                    if (!AMIsIdInList(eid, selIds, selCount)) continue;
+                    if (AMToolsIsUngroupableGroup(elPtr, elMeta, sceneMeta, uuidMeta, slide)) {
+                        grpCount++;
+                    }
+                    if (names.count < 2) {
+                        NSString *lbl = AMReadSwiftStringToNSString(elPtr + labelOff);
+                        if (lbl.length == 0) lbl = [NSString stringWithFormat:@"#%llu", (unsigned long long)(eid % 1000)];
+                        [names addObject:lbl];
+                    }
+                }
+            }
+        }
+        if (sceneBuf) AMToolsDestroySceneBuf(sceneBuf, slide);
+        if (outGroupCount) *outGroupCount = grpCount;
+        if (outSummary) {
+            if (names.count == 0) {
+                *outSummary = [NSString stringWithFormat:@"%lu layer%@", (unsigned long)selCount, selCount == 1 ? @"" : @"s"];
+            } else if (selCount == 1) {
+                *outSummary = names[0];
+            } else if (selCount == 2 && names.count >= 2) {
+                *outSummary = [NSString stringWithFormat:@"%@, %@", names[0], names[1]];
+            } else {
+                *outSummary = [NSString stringWithFormat:@"%@ +%lu", names[0], (unsigned long)(selCount - 1)];
+            }
+        }
+    }
+
+    if (selIds) free(selIds);
+    AMSwiftRelease(holder, slide);
+}
+
+// --- Align & Distribute Engine ---
+
+typedef NS_ENUM(NSInteger, AMAlignAction) {
+    AMAlignLeft = 0,
+    AMAlignCenterH = 1,
+    AMAlignRight = 2,
+    AMAlignTop = 3,
+    AMAlignCenterV = 4,
+    AMAlignBottom = 5,
+    AMDistributeTop = 6,
+    AMDistributeCenterV = 7,
+    AMDistributeBottom = 8,
+    AMDistributeLeft = 9,
+    AMDistributeCenterH = 10,
+    AMDistributeRight = 11,
+};
+
+struct AMAlignRectItem {
+    uint64_t eid;
+    float left;
+    float top;
+    float right;
+    float bottom;
+};
+
+struct AMAlignDelta {
+    uint64_t eid;
+    float dx;
+    float dy;
+};
+
+static std::vector<AMAlignDelta> gAMAlignPendingDeltas;
+
+static void AMAlignEditCallback(void *scenePtr) {
+    if (!scenePtr || gAMAlignPendingDeltas.empty()) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    void **elementsField = (void **)((uint8_t *)scenePtr + elementsOff);
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    void *arrStorage = *elementsField;
+    if (!arrStorage) return;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + hdrOff;
+    uintptr_t translateFn = (uintptr_t)(0x1003171e4ULL + (uintptr_t)slide);
+
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        uint64_t eid = *(uint64_t *)(elPtr + idOff);
+        for (const AMAlignDelta &d : gAMAlignPendingDeltas) {
+            if (d.eid != eid) continue;
+            if (fabsf(d.dx) < 0.0005f && fabsf(d.dy) < 0.0005f) break;
+            struct { uint64_t x20Ptr, fn; float dx, dy; } tArgs = {
+                (uint64_t)(elPtr + 0x30), (uint64_t)translateFn, d.dx, d.dy
+            };
+            __asm__ volatile(
+                "mov x9, %0\n"
+                "ldr x20, [x9, #0]\n"
+                "ldr x16, [x9, #8]\n"
+                "ldr s0,  [x9, #16]\n"
+                "ldr s1,  [x9, #20]\n"
+                "blr x16\n"
+                :
+                : "r"(&tArgs)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                  "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                  "x16", "x17", "x20", "x30", "memory",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+            );
+            *(uint64_t *)(elPtr + modSerialOff) += 1;
+            break;
+        }
+    }
+}
+
+static NSString *AMAlignActionLabel(AMAlignAction action) {
+    switch (action) {
+        case AMAlignLeft: return @"Left";
+        case AMAlignCenterH: return @"Horizontal Center";
+        case AMAlignRight: return @"Right";
+        case AMAlignTop: return @"Top";
+        case AMAlignCenterV: return @"Vertical Center";
+        case AMAlignBottom: return @"Bottom";
+        case AMDistributeTop: return @"Distribute Top";
+        case AMDistributeCenterV: return @"Distribute V-Center";
+        case AMDistributeBottom: return @"Distribute Bottom";
+        case AMDistributeLeft: return @"Distribute Left";
+        case AMDistributeCenterH: return @"Distribute H-Center";
+        case AMDistributeRight: return @"Distribute Right";
+        default: return @"Align";
+    }
+}
+
+static BOOL AMAlignApplyAction(UIViewController * _Nullable controlBarVC,
+                               AMAlignAction action,
+                               BOOL alignToComp,
+                               NSString **outMsg) {
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) {
+        if (outMsg) *outMsg = @"Editor not active";
+        return NO;
+    }
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    if (selCount == 0 || !selIds) {
+        if (selIds) free(selIds);
+        AMSwiftRelease(holder, slide);
+        if (outMsg) *outMsg = @"Select 1 or more layers";
+        return NO;
+    }
+
+    typedef void *(*MetaFn)(uintptr_t);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    void *infoMeta = ((MetaFn)(0x1003c5d54ULL + (uintptr_t)slide))(0);
+    void *sceneMeta = NULL;
+    uint8_t *sceneBuf = AMToolsCopyCurrentSceneBuf(holder, slide, &sceneMeta);
+    if (!sceneBuf || !sceneMeta || !elMeta || !infoMeta) {
+        if (sceneBuf) free(sceneBuf);
+        free(selIds);
+        AMSwiftRelease(holder, slide);
+        if (outMsg) *outMsg = @"Scene unavailable";
+        return NO;
+    }
+
+    int32_t infoOff = *(int32_t *)((uint8_t *)sceneMeta + 0x10);
+    int32_t widthOff = *(int32_t *)((uint8_t *)infoMeta + 0x1c);
+    int32_t heightOff = *(int32_t *)((uint8_t *)infoMeta + 0x20);
+    int64_t canvasW = *(int64_t *)(sceneBuf + infoOff + widthOff);
+    int64_t canvasH = *(int64_t *)(sceneBuf + infoOff + heightOff);
+    if (canvasW <= 0) canvasW = 1080;
+    if (canvasH <= 0) canvasH = 1920;
+
+    int64_t curTime = AMReadHolderCurrentTime(holder, slide);
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t typeOff = *(int32_t *)((uint8_t *)elMeta + 0x10);
+    int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
+    int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+
+    std::vector<AMAlignRectItem> items;
+    void *arrStorage = *(void **)(sceneBuf + elementsOff);
+    uintptr_t boundsFn = (uintptr_t)(0x100402f34ULL + (uintptr_t)slide);
+
+    if (arrStorage) {
+        int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        uint8_t *basePtr = (uint8_t *)arrStorage + hdrOff;
+        for (int64_t i = 0; i < count; i++) {
+            uint8_t *elPtr = basePtr + (size_t)i * elStride;
+            uint64_t eid = *(uint64_t *)(elPtr + idOff);
+            if (!AMIsIdInList(eid, selIds, selCount)) continue;
+            if (elPtr[typeOff] == 4) continue; // skip audio layers
+
+            int64_t st = *(int64_t *)(elPtr + startOff);
+            int64_t en = *(int64_t *)(elPtr + endOff);
+            float tNorm = (en > st) ? (float)(curTime - st) / (float)(en - st) : 0.0f;
+
+            struct { uint64_t scenePtr, elPtr, fn; float t, r0, r1, r2, r3; } bArgs = {
+                (uint64_t)sceneBuf, (uint64_t)elPtr, (uint64_t)boundsFn, tNorm, 0, 0, 0, 0
+            };
+            __asm__ volatile(
+                "mov x9, %0\n"
+                "ldr x0,  [x9, #0]\n"
+                "ldr x20, [x9, #8]\n"
+                "ldr x16, [x9, #16]\n"
+                "ldr s0,  [x9, #24]\n"
+                "blr x16\n"
+                "mov x9, %0\n"
+                "str s0, [x9, #28]\n"
+                "str s1, [x9, #32]\n"
+                "str s2, [x9, #36]\n"
+                "str s3, [x9, #40]\n"
+                :
+                : "r"(&bArgs)
+                : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                  "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                  "x16", "x17", "x20", "x30", "memory",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+            );
+            if (isfinite(bArgs.r0) && isfinite(bArgs.r1) && isfinite(bArgs.r2) && isfinite(bArgs.r3)) {
+                items.push_back({ eid, bArgs.r0, bArgs.r1, bArgs.r2, bArgs.r3 });
+            }
+        }
+    }
+
+    AMToolsDestroySceneBuf(sceneBuf, slide);
+    free(selIds);
+
+    if (items.empty()) {
+        AMSwiftRelease(holder, slide);
+        if (outMsg) *outMsg = @"Select visible layer(s) to align";
+        return NO;
+    }
+
+    float compL = -(float)canvasW * 0.5f;
+    float compR = (float)canvasW * 0.5f;
+    float compT = -(float)canvasH * 0.5f;
+    float compB = (float)canvasH * 0.5f;
+
+    std::vector<AMAlignDelta> deltas;
+    BOOL useComp = alignToComp;
+
+    if (action <= AMAlignBottom) {
+        useComp = alignToComp || (items.size() == 1);
+        float refL = compL, refR = compR, refT = compT, refB = compB;
+        if (!useComp) {
+            refL = items[0].left;
+            refR = items[0].right;
+            refT = items[0].top;
+            refB = items[0].bottom;
+            for (const AMAlignRectItem &it : items) {
+                refL = std::min(refL, it.left);
+                refR = std::max(refR, it.right);
+                refT = std::min(refT, it.top);
+                refB = std::max(refB, it.bottom);
+            }
+        }
+        float refCX = (refL + refR) * 0.5f;
+        float refCY = (refT + refB) * 0.5f;
+        for (const AMAlignRectItem &it : items) {
+            float dx = 0.0f, dy = 0.0f;
+            switch (action) {
+                case AMAlignLeft:    dx = refL - it.left; break;
+                case AMAlignCenterH: dx = refCX - (it.left + it.right) * 0.5f; break;
+                case AMAlignRight:   dx = refR - it.right; break;
+                case AMAlignTop:     dy = refT - it.top; break;
+                case AMAlignCenterV: dy = refCY - (it.top + it.bottom) * 0.5f; break;
+                case AMAlignBottom:  dy = refB - it.bottom; break;
+                default: break;
+            }
+            if (fabsf(dx) >= 0.0005f || fabsf(dy) >= 0.0005f) {
+                deltas.push_back({ it.eid, dx, dy });
+            }
+        }
+    } else {
+        if (!alignToComp && items.size() < 3) {
+            AMSwiftRelease(holder, slide);
+            if (outMsg) *outMsg = @"Select 3+ layers (or switch to Comp)";
+            return NO;
+        }
+        if (alignToComp && items.size() < 2) {
+            AMSwiftRelease(holder, slide);
+            if (outMsg) *outMsg = @"Select 2+ layers to distribute";
+            return NO;
+        }
+        BOOL isVert = (action == AMDistributeTop || action == AMDistributeCenterV || action == AMDistributeBottom);
+        auto keyFor = [&](const AMAlignRectItem &it) -> float {
+            switch (action) {
+                case AMDistributeTop:     return it.top;
+                case AMDistributeCenterV: return (it.top + it.bottom) * 0.5f;
+                case AMDistributeBottom:  return it.bottom;
+                case AMDistributeLeft:    return it.left;
+                case AMDistributeCenterH: return (it.left + it.right) * 0.5f;
+                case AMDistributeRight:   return it.right;
+                default: return 0.0f;
+            }
+        };
+        std::vector<size_t> order(items.size());
+        for (size_t i = 0; i < items.size(); i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return keyFor(items[a]) < keyFor(items[b]);
+        });
+        size_t n = order.size();
+        const AMAlignRectItem &first = items[order[0]];
+        const AMAlignRectItem &last = items[order[n - 1]];
+        float startVal = keyFor(first);
+        float endVal = keyFor(last);
+        if (alignToComp) {
+            if (action == AMDistributeTop) {
+                startVal = compT;
+                endVal = compB - (last.bottom - last.top);
+            } else if (action == AMDistributeBottom) {
+                startVal = compT + (first.bottom - first.top);
+                endVal = compB;
+            } else if (action == AMDistributeCenterV) {
+                startVal = compT + (first.bottom - first.top) * 0.5f;
+                endVal = compB - (last.bottom - last.top) * 0.5f;
+            } else if (action == AMDistributeLeft) {
+                startVal = compL;
+                endVal = compR - (last.right - last.left);
+            } else if (action == AMDistributeRight) {
+                startVal = compL + (first.right - first.left);
+                endVal = compR;
+            } else if (action == AMDistributeCenterH) {
+                startVal = compL + (first.right - first.left) * 0.5f;
+                endVal = compR - (last.right - last.left) * 0.5f;
+            }
+        }
+        size_t lo = alignToComp ? 0 : 1;
+        size_t hi = alignToComp ? n : (n - 1);
+        for (size_t i = lo; i < hi; i++) {
+            const AMAlignRectItem &it = items[order[i]];
+            float target = startVal + (endVal - startVal) * ((float)i / (float)(n - 1));
+            float delta = target - keyFor(it);
+            if (fabsf(delta) >= 0.0005f) {
+                deltas.push_back({ it.eid, isVert ? 0.0f : delta, isVert ? delta : 0.0f });
+            }
+        }
+    }
+
+    if (!deltas.empty()) {
+        gAMAlignPendingDeltas = deltas;
+        struct { uint64_t cb, holderPtr, fn; } peArgs = {
+            (uint64_t)AMAlignEditCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + (uintptr_t)slide)
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "mov w0, #4\n"
+            "mov x1, #0\n"
+            "mov w2, #2\n"
+            "ldr x3,  [x9, #0]\n"
+            "mov x4, #0\n"
+            "ldr x20, [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&peArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+        );
+        gAMAlignPendingDeltas.clear();
+        AMForceImmediatePreviewRedraw();
+    }
+
+    AMSwiftRelease(holder, slide);
+    if (outMsg) {
+        *outMsg = [NSString stringWithFormat:@"%@ • %lu layer%@ (%@)",
+                   AMAlignActionLabel(action),
+                   (unsigned long)items.size(),
+                   items.size() == 1 ? @"" : @"s",
+                   useComp ? @"Comp" : @"Selection"];
+    }
+    return YES;
+}
+
+static UIImage *AMAlignIconImage(AMAlignAction action) {
+    CGSize sz = CGSizeMake(22.0, 22.0);
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:sz];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef c = ctx.CGContext;
+        [[UIColor whiteColor] setFill];
+        [[UIColor whiteColor] setStroke];
+        CGFloat lw = 1.4;
+        auto fillR = [&](CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
+            CGContextFillRect(c, CGRectMake(x, y, w, h));
+        };
+        auto lineV = [&](CGFloat x, CGFloat y1, CGFloat y2) {
+            fillR(x - lw * 0.5, y1, lw, y2 - y1);
+        };
+        auto lineH = [&](CGFloat y, CGFloat x1, CGFloat x2) {
+            fillR(x1, y - lw * 0.5, x2 - x1, lw);
+        };
+        switch (action) {
+            case AMAlignLeft:
+                lineV(3.2, 2.5, 19.5);
+                fillR(5.0, 5.2, 8.2, 4.6);
+                fillR(5.0, 12.0, 13.0, 4.6);
+                break;
+            case AMAlignCenterH:
+                lineV(11.0, 2.5, 19.5);
+                fillR(6.2, 5.2, 9.6, 4.6);
+                fillR(4.0, 12.0, 14.0, 4.6);
+                break;
+            case AMAlignRight:
+                lineV(18.8, 2.5, 19.5);
+                fillR(8.8, 5.2, 8.2, 4.6);
+                fillR(4.0, 12.0, 13.0, 4.6);
+                break;
+            case AMAlignTop:
+                lineH(3.2, 2.5, 19.5);
+                fillR(5.2, 5.0, 4.6, 13.0);
+                fillR(12.2, 5.0, 4.6, 8.2);
+                break;
+            case AMAlignCenterV:
+                lineH(11.0, 2.5, 19.5);
+                fillR(5.2, 4.0, 4.6, 14.0);
+                fillR(12.2, 6.2, 4.6, 9.6);
+                break;
+            case AMAlignBottom:
+                lineH(18.8, 2.5, 19.5);
+                fillR(5.2, 4.0, 4.6, 13.0);
+                fillR(12.2, 8.8, 4.6, 8.2);
+                break;
+            case AMDistributeTop:
+                lineH(3.2, 2.5, 19.5);
+                fillR(6.5, 4.8, 9.0, 4.0);
+                lineH(12.2, 2.5, 19.5);
+                fillR(4.5, 13.8, 13.0, 4.5);
+                break;
+            case AMDistributeCenterV:
+                lineH(6.5, 2.5, 19.5);
+                fillR(6.5, 4.5, 9.0, 4.0);
+                lineH(15.2, 2.5, 19.5);
+                fillR(4.5, 12.8, 13.0, 4.8);
+                break;
+            case AMDistributeBottom:
+                fillR(6.5, 4.0, 9.0, 4.2);
+                lineH(9.8, 2.5, 19.5);
+                fillR(4.5, 12.8, 13.0, 4.4);
+                lineH(18.8, 2.5, 19.5);
+                break;
+            case AMDistributeLeft:
+                lineV(3.2, 2.5, 19.5);
+                fillR(4.8, 4.5, 4.4, 13.0);
+                lineV(12.2, 2.5, 19.5);
+                fillR(13.8, 6.5, 4.0, 9.0);
+                break;
+            case AMDistributeCenterH:
+                lineV(6.8, 2.5, 19.5);
+                fillR(4.4, 4.5, 4.8, 13.0);
+                lineV(15.2, 2.5, 19.5);
+                fillR(13.2, 6.5, 4.0, 9.0);
+                break;
+            case AMDistributeRight:
+                fillR(3.8, 4.5, 4.4, 13.0);
+                lineV(9.8, 2.5, 19.5);
+                fillR(12.8, 6.5, 4.2, 9.0);
+                lineV(18.8, 2.5, 19.5);
+                break;
+            default:
+                break;
+        }
+    }];
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+// --- Mass Duplicate to Markers & Mass Ungroup Engine ---
+
+struct AMTimeRangeEdit {
+    uint64_t eid;
+    BOOL isShift;       // YES = shift by deltaMs (optionally fitEndMs > 0); NO = exact [exactStartMs, exactEndMs]
+    int64_t deltaMs;
+    int64_t fitEndMs;
+    int64_t exactStartMs;
+    int64_t exactEndMs;
+};
+
+static std::vector<AMTimeRangeEdit> gAMTimeRangeEdits;
+
+static void AMTimeRangeEditCallback(void *scenePtr) {
+    if (!scenePtr || gAMTimeRangeEdits.empty()) return;
+    intptr_t slide = AMMainBinarySlide();
+    typedef void *(*MetaFn)(uintptr_t);
+    void *sceneMeta = ((MetaFn)(0x1003c6b10ULL + (uintptr_t)slide))(0);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    if (!sceneMeta || !elMeta) return;
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
+    int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+    int32_t modSerialOff = *(int32_t *)((uint8_t *)elMeta + 0xa4);
+
+    void *makeUnique = dlsym(RTLD_DEFAULT, "$sSa36_makeUniqueAndReserveCapacityIfNotUniqueyyF");
+    void **elementsField = (void **)((uint8_t *)scenePtr + elementsOff);
+    if (makeUnique && *elementsField) {
+        struct { uint64_t selfPtr, metaPtr, fnPtr; } uArgs = {
+            (uint64_t)elementsField, (uint64_t)elMeta, (uint64_t)makeUnique
+        };
+        __asm__ volatile(
+            "mov x9, %0\n"
+            "ldr x20, [x9, #0]\n"
+            "ldr x0,  [x9, #8]\n"
+            "ldr x16, [x9, #16]\n"
+            "blr x16\n"
+            :
+            : "r"(&uArgs)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "x20", "x30", "memory"
+        );
+    }
+
+    void *arrStorage = *elementsField;
+    if (!arrStorage) return;
+    int64_t count = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+    size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+    uint8_t *basePtr = (uint8_t *)arrStorage + hdrOff;
+
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t *elPtr = basePtr + (size_t)i * elStride;
+        uint64_t eid = *(uint64_t *)(elPtr + idOff);
+        for (const AMTimeRangeEdit &ed : gAMTimeRangeEdits) {
+            if (ed.eid != eid) continue;
+            if (ed.isShift) {
+                int64_t oldStart = *(int64_t *)(elPtr + startOff);
+                int64_t oldEnd = *(int64_t *)(elPtr + endOff);
+                int64_t dur = std::max<int64_t>(1, oldEnd - oldStart);
+                int64_t newStart = std::max<int64_t>(0, oldStart + ed.deltaMs);
+                int64_t newEnd = (ed.fitEndMs > newStart) ? ed.fitEndMs : (newStart + dur);
+                *(int64_t *)(elPtr + startOff) = newStart;
+                *(int64_t *)(elPtr + endOff) = newEnd;
+            } else {
+                int64_t newStart = std::max<int64_t>(0, ed.exactStartMs);
+                int64_t newEnd = std::max<int64_t>(newStart + 1, ed.exactEndMs);
+                *(int64_t *)(elPtr + startOff) = newStart;
+                *(int64_t *)(elPtr + endOff) = newEnd;
+            }
+            *(uint64_t *)(elPtr + modSerialOff) += 1;
+            break;
+        }
+    }
+}
+
+static void AMToolsCommitTimeRangeEdits(void *holder, const std::vector<AMTimeRangeEdit> &edits, intptr_t slide) {
+    if (!holder || edits.empty()) return;
+    gAMTimeRangeEdits = edits;
+    struct { uint64_t cb, holderPtr, fn; } peArgs = {
+        (uint64_t)AMTimeRangeEditCallback, (uint64_t)holder, (uint64_t)(0x100392588ULL + (uintptr_t)slide)
+    };
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "mov w0, #4\n"
+        "mov x1, #0\n"
+        "mov w2, #2\n"
+        "ldr x3,  [x9, #0]\n"
+        "mov x4, #0\n"
+        "ldr x20, [x9, #8]\n"
+        "ldr x16, [x9, #16]\n"
+        "blr x16\n"
+        :
+        : "r"(&peArgs)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x20", "x30", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    );
+    gAMTimeRangeEdits.clear();
+}
+
+static BOOL AMMarkersCaptureSlot(UIViewController * _Nullable controlBarVC, NSInteger slotIdx, NSString **outMsg) {
+    NSUInteger selCount = 0, grpCount = 0, markerCount = 0;
+    NSString *summary = nil;
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) {
+        if (outMsg) *outMsg = @"Editor not active";
+        return NO;
+    }
+    uint64_t *selIds = NULL;
+    AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    AMSwiftRelease(holder, slide);
+    if (selCount == 0 || !selIds) {
+        if (selIds) free(selIds);
+        if (outMsg) *outMsg = @"Select layer(s) on timeline first";
+        return NO;
+    }
+    AMToolsInspectSelection(controlBarVC, &selCount, &grpCount, &markerCount, &summary);
+    std::vector<uint64_t> captured(selIds, selIds + selCount);
+    free(selIds);
+    if (slotIdx == 0) {
+        gAMSec1Ids = captured;
+        gAMSec1Summary = summary ?: [NSString stringWithFormat:@"%lu layer%@", (unsigned long)selCount, selCount == 1 ? @"" : @"s"];
+    } else {
+        gAMSec2Ids = captured;
+        gAMSec2Summary = summary ?: [NSString stringWithFormat:@"%lu layer%@", (unsigned long)selCount, selCount == 1 ? @"" : @"s"];
+    }
+    if (outMsg) *outMsg = [NSString stringWithFormat:@"Section %ld set: %lu layer%@", (long)(slotIdx + 1), (unsigned long)selCount, selCount == 1 ? @"" : @"s"];
+    return YES;
+}
+
+static BOOL AMMarkersRunMassDuplicate(UIViewController * _Nullable controlBarVC,
+                                      NSInteger pattern,
+                                      BOOL fitGap,
+                                      NSString **outMsg) {
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) {
+        if (outMsg) *outMsg = @"Editor not active";
+        return NO;
+    }
+
+    std::vector<int64_t> markers;
+    AMToolsReadBookmarksSorted(holder, slide, markers);
+    if (markers.empty()) {
+        AMSwiftRelease(holder, slide);
+        if (outMsg) *outMsg = @"No markers found — add bookmarks on timeline";
+        return NO;
+    }
+    if (markers.size() > 200) markers.resize(200);
+
+    uint64_t *origSelIds = NULL;
+    NSUInteger origSelCount = 0;
+    AMReadHolderSelectedIds(holder, slide, &origSelIds, &origSelCount);
+    std::vector<uint64_t> origSelVec;
+    if (origSelIds && origSelCount > 0) origSelVec.assign(origSelIds, origSelIds + origSelCount);
+    if (origSelIds) free(origSelIds);
+
+    typedef void *(*MetaFn)(uintptr_t);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    void *sceneMeta = NULL;
+    uint8_t *sceneBuf = AMToolsCopyCurrentSceneBuf(holder, slide, &sceneMeta);
+    if (!sceneBuf || !sceneMeta || !elMeta) {
+        if (sceneBuf) free(sceneBuf);
+        AMSwiftRelease(holder, slide);
+        if (outMsg) *outMsg = @"Scene unavailable";
+        return NO;
+    }
+
+    int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+    void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+    uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+    size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+    int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
+    int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+
+    auto filterAndMinStart = [&](const std::vector<uint64_t> &raw, std::vector<uint64_t> &validOut) -> int64_t {
+        validOut.clear();
+        int64_t minSt = INT64_MAX;
+        void *arrStorage = *(void **)(sceneBuf + elementsOff);
+        if (!arrStorage || raw.empty()) return 0;
+        int64_t cnt = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+        size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+        const uint8_t *basePtr = (const uint8_t *)arrStorage + hdrOff;
+        for (int64_t i = 0; i < cnt; i++) {
+            const uint8_t *elPtr = basePtr + (size_t)i * elStride;
+            uint64_t eid = *(const uint64_t *)(elPtr + idOff);
+            if (!AMIsIdInList(eid, raw.data(), raw.size())) continue;
+            validOut.push_back(eid);
+            int64_t st = *(const int64_t *)(elPtr + startOff);
+            if (st < minSt) minSt = st;
+        }
+        return (minSt == INT64_MAX) ? 0 : minSt;
+    };
+
+    std::vector<uint64_t> srcA, srcB;
+    int64_t minStartA = 0, minStartB = 0;
+    if (pattern == 0) {
+        minStartA = filterAndMinStart(origSelVec, srcA);
+        if (srcA.empty()) {
+            AMToolsDestroySceneBuf(sceneBuf, slide);
+            AMSwiftRelease(holder, slide);
+            if (outMsg) *outMsg = @"Select layer(s) to duplicate";
+            return NO;
+        }
+    } else {
+        minStartA = filterAndMinStart(gAMSec1Ids, srcA);
+        minStartB = filterAndMinStart(gAMSec2Ids, srcB);
+        if (srcA.empty() || srcB.empty()) {
+            AMToolsDestroySceneBuf(sceneBuf, slide);
+            AMSwiftRelease(holder, slide);
+            if (outMsg) *outMsg = @"Set both Section 1 and Section 2 layers";
+            return NO;
+        }
+    }
+    AMToolsDestroySceneBuf(sceneBuf, slide);
+
+    std::vector<AMTimeRangeEdit> edits;
+    NSUInteger markersPasted = 0;
+
+    for (size_t k = 0; k < markers.size(); k++) {
+        const std::vector<uint64_t> &srcIds = (pattern == 0 || (k % 2 == 0)) ? srcA : srcB;
+        int64_t srcMinStart = (pattern == 0 || (k % 2 == 0)) ? minStartA : minStartB;
+        int64_t mk = markers[k];
+        if (llabs(mk - srcMinStart) <= 15) continue; // source already starts on this marker
+
+        NSSet<NSNumber *> *beforeIds = AMCollectCurrentSceneElementIds(holder, slide);
+        AMToolsSetSelection(holder, srcIds.data(), srcIds.size(), slide);
+        AMToolsCallDuplicateSelection(holder, slide);
+        NSSet<NSNumber *> *afterIds = AMCollectCurrentSceneElementIds(holder, slide);
+
+        int64_t deltaMs = mk - srcMinStart;
+        int64_t fitEndMs = (fitGap && k + 1 < markers.size() && markers[k + 1] > mk) ? markers[k + 1] : -1;
+        BOOL addedAny = NO;
+        for (NSNumber *num in afterIds) {
+            if ([beforeIds containsObject:num]) continue;
+            AMTimeRangeEdit ed = {};
+            ed.eid = [num unsignedLongLongValue];
+            ed.isShift = YES;
+            ed.deltaMs = deltaMs;
+            ed.fitEndMs = fitEndMs;
+            edits.push_back(ed);
+            addedAny = YES;
+        }
+        if (addedAny) markersPasted++;
+    }
+
+    if (!edits.empty()) {
+        AMToolsCommitTimeRangeEdits(holder, edits, slide);
+        AMToolsSetSelection(holder, origSelVec.empty() ? NULL : origSelVec.data(), origSelVec.size(), slide);
+        AMForceImmediatePreviewRedraw();
+        AMSwiftRelease(holder, slide);
+        if (outMsg) {
+            *outMsg = [NSString stringWithFormat:@"Pasted %lu layer%@ across %lu marker%@",
+                       (unsigned long)edits.size(), edits.size() == 1 ? @"" : @"s",
+                       (unsigned long)markersPasted, markersPasted == 1 ? @"" : @"s"];
+        }
+        return YES;
+    }
+
+    AMToolsSetSelection(holder, origSelVec.empty() ? NULL : origSelVec.data(), origSelVec.size(), slide);
+    AMSwiftRelease(holder, slide);
+    if (outMsg) *outMsg = @"All markers already covered";
+    return NO;
+}
+
+struct AMGroupUngroupTarget {
+    uint64_t groupId;
+    int64_t startMs;
+    int64_t endMs;
+};
+
+static BOOL AMMarkersRunMassUngroup(UIViewController * _Nullable controlBarVC, NSString **outMsg) {
+    intptr_t slide = AMMainBinarySlide();
+    void *holder = AMCPResolveActiveHolder(controlBarVC, slide);
+    if (!holder) {
+        if (outMsg) *outMsg = @"Editor not active";
+        return NO;
+    }
+
+    uint64_t *selIds = NULL;
+    NSUInteger selCount = 0;
+    AMReadHolderSelectedIds(holder, slide, &selIds, &selCount);
+    if (selCount == 0 || !selIds) {
+        if (selIds) free(selIds);
+        AMSwiftRelease(holder, slide);
+        if (outMsg) *outMsg = @"Select 1 or more groups to ungroup";
+        return NO;
+    }
+
+    typedef void *(*MetaFn)(uintptr_t);
+    void *elMeta = ((MetaFn)(0x1003e0404ULL + (uintptr_t)slide))(0);
+    void *uuidMeta = ((MetaFn)(0x1025b23d4ULL + (uintptr_t)slide))(0);
+    void *sceneMeta = NULL;
+    uint8_t *sceneBuf = AMToolsCopyCurrentSceneBuf(holder, slide, &sceneMeta);
+    std::vector<AMGroupUngroupTarget> targets;
+
+    if (sceneBuf && sceneMeta && elMeta && uuidMeta) {
+        int32_t elementsOff = *(int32_t *)((uint8_t *)sceneMeta + 0x1c);
+        void *elVWT = *(void **)((uint8_t *)elMeta - 8);
+        uint8_t elAlignMask = *(uint8_t *)((uint8_t *)elVWT + 0x50);
+        size_t elStride = *(size_t *)((uint8_t *)elVWT + 0x48);
+        int32_t startOff = *(int32_t *)((uint8_t *)elMeta + 0x14);
+        int32_t endOff = *(int32_t *)((uint8_t *)elMeta + 0x18);
+        int32_t idOff = *(int32_t *)((uint8_t *)elMeta + 0x1c);
+        void *arrStorage = *(void **)(sceneBuf + elementsOff);
+        if (arrStorage) {
+            int64_t cnt = *(int64_t *)((uint8_t *)arrStorage + 0x10);
+            size_t hdrOff = (0x20 + (size_t)elAlignMask) & ~(size_t)elAlignMask;
+            const uint8_t *basePtr = (const uint8_t *)arrStorage + hdrOff;
+            for (int64_t i = 0; i < cnt; i++) {
+                const uint8_t *elPtr = basePtr + (size_t)i * elStride;
+                uint64_t eid = *(const uint64_t *)(elPtr + idOff);
+                if (!AMIsIdInList(eid, selIds, selCount)) continue;
+                if (!AMToolsIsUngroupableGroup(elPtr, elMeta, sceneMeta, uuidMeta, slide)) continue;
+                int64_t st = *(const int64_t *)(elPtr + startOff);
+                int64_t en = *(const int64_t *)(elPtr + endOff);
+                targets.push_back({ eid, st, en });
+            }
+        }
+    }
+    if (sceneBuf) AMToolsDestroySceneBuf(sceneBuf, slide);
+    free(selIds);
+
+    if (targets.empty()) {
+        AMSwiftRelease(holder, slide);
+        if (outMsg) *outMsg = @"Select 1 or more groups to ungroup";
+        return NO;
+    }
+
+    std::vector<AMTimeRangeEdit> edits;
+    for (const AMGroupUngroupTarget &g : targets) {
+        AMToolsSetSelection(holder, &g.groupId, 1, slide);
+        NSSet<NSNumber *> *beforeIds = AMCollectCurrentSceneElementIds(holder, slide);
+        AMToolsCallUngroupSelection(holder, slide);
+        NSSet<NSNumber *> *afterIds = AMCollectCurrentSceneElementIds(holder, slide);
+        for (NSNumber *num in afterIds) {
+            if ([beforeIds containsObject:num]) continue;
+            AMTimeRangeEdit ed = {};
+            ed.eid = [num unsignedLongLongValue];
+            ed.isShift = NO;
+            ed.exactStartMs = g.startMs;
+            ed.exactEndMs = g.endMs;
+            edits.push_back(ed);
+        }
+    }
+
+    // Clear selection so native inspector never references deleted group IDs
+    AMToolsSetSelection(holder, NULL, 0, slide);
+
+    if (!edits.empty()) {
+        AMToolsCommitTimeRangeEdits(holder, edits, slide);
+    }
+    AMForceImmediatePreviewRedraw();
+    AMSwiftRelease(holder, slide);
+
+    if (outMsg) {
+        *outMsg = [NSString stringWithFormat:@"Ungrouped %lu group%@ -> %lu layer%@ (group length)",
+                   (unsigned long)targets.size(), targets.size() == 1 ? @"" : @"s",
+                   (unsigned long)edits.size(), edits.size() == 1 ? @"" : @"s"];
+    }
+    return YES;
+}
+
 static UIColor *AMCPAccentForType(NSUInteger type) {
     switch (type) {
         case 0: return [UIColor colorWithRed:0.957 green:0.447 blue:0.714 alpha:1.0]; // Color & Fill (#F472B6)
@@ -40026,14 +41147,41 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
 @property (nonatomic, weak) UIViewController *controlBarVC;
 @property (nonatomic, strong) UIView *backdropView;
 @property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIImageView *hdrIcon;
+@property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UILabel *countPillLabel;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *tabBtns;
+@property (nonatomic, assign) NSInteger activeTab;
+
+// Tab 0: Style
+@property (nonatomic, strong) UIView *styleContainer;
 @property (nonatomic, strong) UIButton *cpAllBtn;
 @property (nonatomic, strong) UIButton *pasteSelBtn;
 @property (nonatomic, strong) UIButton *clearBtn;
+@property (nonatomic, strong) NSMutableArray<AMCopyPasteRowView *> *rowViews;
+
+// Tab 1: Align
+@property (nonatomic, strong) UIView *alignContainer;
+@property (nonatomic, strong) UIButton *alignSelBtn;
+@property (nonatomic, strong) UIButton *alignCompBtn;
+
+// Tab 2: Markers & Ungroup
+@property (nonatomic, strong) UIView *markersContainer;
+@property (nonatomic, strong) UIButton *fitGapBtn;
+@property (nonatomic, strong) UIButton *patEveryBtn;
+@property (nonatomic, strong) UIButton *patAltBtn;
+@property (nonatomic, strong) UIView *patEveryInfoView;
+@property (nonatomic, strong) UILabel *patEveryLabel;
+@property (nonatomic, strong) UIView *patAltSlotsView;
+@property (nonatomic, strong) UILabel *sec1Label;
+@property (nonatomic, strong) UILabel *sec2Label;
+@property (nonatomic, strong) UIButton *dupRunBtn;
+@property (nonatomic, strong) UILabel *ungroupStatusLabel;
+@property (nonatomic, strong) UIButton *ungroupRunBtn;
+
 @property (nonatomic, strong) UIView *toastBar;
 @property (nonatomic, strong) UILabel *toastLabel;
-@property (nonatomic, strong) NSMutableArray<AMCopyPasteRowView *> *rowViews;
 @property (nonatomic, assign) uint32_t lastAvailMask;
 @property (nonatomic, assign) NSUInteger lastSelCount;
 @property (nonatomic, assign) uint64_t lastSelId;
@@ -40042,9 +41190,34 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
 
 @implementation AMCopyPasteSheetVC
 
+- (UIButton *)makeSegmentButton:(NSString *)title tag:(NSInteger)tag action:(SEL)sel {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    btn.tag = tag;
+    [btn setTitle:title forState:UIControlStateNormal];
+    btn.titleLabel.font = AMThemeFont(12.0, UIFontWeightSemibold);
+    btn.layer.cornerRadius = 8.0;
+    btn.layer.borderWidth = 0.75;
+    [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (void)styleSegmentButton:(UIButton *)btn active:(BOOL)active {
+    if (active) {
+        btn.backgroundColor = AMSurfaceColor();
+        btn.layer.borderColor = [AMAccentGreenColor() colorWithAlphaComponent:0.65].CGColor;
+        [btn setTitleColor:AMAccentGreenColor() forState:UIControlStateNormal];
+    } else {
+        btn.backgroundColor = [UIColor clearColor];
+        btn.layer.borderColor = [UIColor clearColor].CGColor;
+        [btn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.58] forState:UIControlStateNormal];
+    }
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
+    _activeTab = (gAMToolsLastTab >= 0 && gAMToolsLastTab <= 2) ? gAMToolsLastTab : 0;
 
     _backdropView = [[UIView alloc] init];
     _backdropView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -40085,32 +41258,28 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     hdrBadge.layer.borderColor = [AMAccentGreenColor() colorWithAlphaComponent:0.4].CGColor;
     [_cardView addSubview:hdrBadge];
 
-    UIImageView *hdrIcon = [[UIImageView alloc] init];
-    hdrIcon.translatesAutoresizingMaskIntoConstraints = NO;
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightSemibold];
-        hdrIcon.image = [UIImage systemImageNamed:@"square.on.square.fill" withConfiguration:cfg];
-    }
-    hdrIcon.tintColor = AMAccentGreenColor();
-    hdrIcon.contentMode = UIViewContentModeScaleAspectFit;
-    [hdrBadge addSubview:hdrIcon];
+    _hdrIcon = [[UIImageView alloc] init];
+    _hdrIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    _hdrIcon.tintColor = AMAccentGreenColor();
+    _hdrIcon.contentMode = UIViewContentModeScaleAspectFit;
+    [hdrBadge addSubview:_hdrIcon];
 
-    UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLabel.text = @"Copy & Paste Style";
-    titleLabel.textColor = [UIColor whiteColor];
-    titleLabel.font = AMThemeFont(16.5, UIFontWeightBold);
-    [_cardView addSubview:titleLabel];
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.text = @"Copy & Paste Style";
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.font = AMThemeFont(16.0, UIFontWeightBold);
+    [_cardView addSubview:_titleLabel];
 
     _subtitleLabel = [[UILabel alloc] init];
     _subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _subtitleLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.58];
-    _subtitleLabel.font = AMThemeFont(11.5, UIFontWeightMedium);
+    _subtitleLabel.font = AMThemeFont(11.0, UIFontWeightMedium);
     [_cardView addSubview:_subtitleLabel];
 
     _countPillLabel = [[UILabel alloc] init];
     _countPillLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _countPillLabel.font = AMThemeFont(10.5, UIFontWeightBold);
+    _countPillLabel.font = AMThemeFont(10.0, UIFontWeightBold);
     _countPillLabel.textColor = AMAccentGreenColor();
     _countPillLabel.backgroundColor = [AMAccentGreenColor() colorWithAlphaComponent:0.14];
     _countPillLabel.layer.cornerRadius = 9.0;
@@ -40133,13 +41302,47 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     [closeBtn addTarget:self action:@selector(onTapDismiss) forControlEvents:UIControlEventTouchUpInside];
     [_cardView addSubview:closeBtn];
 
-    // Quick action bar
+    // 3-Tab Segmented Bar
+    UIView *tabBarBg = [[UIView alloc] init];
+    tabBarBg.translatesAutoresizingMaskIntoConstraints = NO;
+    tabBarBg.backgroundColor = AMInputSurfaceColor();
+    tabBarBg.layer.cornerRadius = 11.0;
+    tabBarBg.layer.borderWidth = 0.75;
+    tabBarBg.layer.borderColor = AMBorderColor().CGColor;
+    [_cardView addSubview:tabBarBg];
+
+    UIStackView *tabStack = [[UIStackView alloc] init];
+    tabStack.translatesAutoresizingMaskIntoConstraints = NO;
+    tabStack.axis = UILayoutConstraintAxisHorizontal;
+    tabStack.spacing = 4.0;
+    tabStack.distribution = UIStackViewDistributionFillEqually;
+    [tabBarBg addSubview:tabStack];
+
+    _tabBtns = [NSMutableArray arrayWithCapacity:3];
+    NSArray<NSString *> *tabTitles = @[@"Style", @"Align", @"Markers"];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIButton *tb = [self makeSegmentButton:tabTitles[(NSUInteger)i] tag:i action:@selector(onTapTab:)];
+        [_tabBtns addObject:tb];
+        [tabStack addArrangedSubview:tb];
+    }
+
+    // Shared collapsing tab body stack
+    UIStackView *bodyStack = [[UIStackView alloc] init];
+    bodyStack.translatesAutoresizingMaskIntoConstraints = NO;
+    bodyStack.axis = UILayoutConstraintAxisVertical;
+    bodyStack.spacing = 0.0;
+    [_cardView addSubview:bodyStack];
+
+    // ── TAB 0: STYLE ──
+    _styleContainer = [[UIView alloc] init];
+    _styleContainer.translatesAutoresizingMaskIntoConstraints = NO;
+
     UIStackView *actionBar = [[UIStackView alloc] init];
     actionBar.translatesAutoresizingMaskIntoConstraints = NO;
     actionBar.axis = UILayoutConstraintAxisHorizontal;
     actionBar.spacing = 8.0;
     actionBar.distribution = UIStackViewDistributionFill;
-    [_cardView addSubview:actionBar];
+    [_styleContainer addSubview:actionBar];
 
     _cpAllBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     _cpAllBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -40190,12 +41393,11 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     [actionBar addArrangedSubview:_pasteSelBtn];
     [actionBar addArrangedSubview:_clearBtn];
 
-    // Rows stack
     UIStackView *rowsStack = [[UIStackView alloc] init];
     rowsStack.translatesAutoresizingMaskIntoConstraints = NO;
     rowsStack.axis = UILayoutConstraintAxisVertical;
     rowsStack.spacing = 8.0;
-    [_cardView addSubview:rowsStack];
+    [_styleContainer addSubview:rowsStack];
 
     _rowViews = [NSMutableArray arrayWithCapacity:kAMCopyPasteCategoryCount];
     __weak AMCopyPasteSheetVC *weakSelf = self;
@@ -40207,6 +41409,405 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [_rowViews addObject:row];
         [rowsStack addArrangedSubview:row];
     }
+
+    [NSLayoutConstraint activateConstraints:@[
+        [actionBar.topAnchor constraintEqualToAnchor:_styleContainer.topAnchor],
+        [actionBar.leadingAnchor constraintEqualToAnchor:_styleContainer.leadingAnchor],
+        [actionBar.trailingAnchor constraintEqualToAnchor:_styleContainer.trailingAnchor],
+        [actionBar.heightAnchor constraintEqualToConstant:38.0],
+        [_cpAllBtn.widthAnchor constraintEqualToAnchor:_pasteSelBtn.widthAnchor multiplier:0.78],
+        [_clearBtn.widthAnchor constraintEqualToConstant:40.0],
+
+        [rowsStack.topAnchor constraintEqualToAnchor:actionBar.bottomAnchor constant:10.0],
+        [rowsStack.leadingAnchor constraintEqualToAnchor:_styleContainer.leadingAnchor],
+        [rowsStack.trailingAnchor constraintEqualToAnchor:_styleContainer.trailingAnchor],
+        [rowsStack.bottomAnchor constraintEqualToAnchor:_styleContainer.bottomAnchor],
+    ]];
+    [bodyStack addArrangedSubview:_styleContainer];
+
+    // ── TAB 1: ALIGN ──
+    _alignContainer = [[UIView alloc] init];
+    _alignContainer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *alignCard = [[UIView alloc] init];
+    alignCard.translatesAutoresizingMaskIntoConstraints = NO;
+    alignCard.backgroundColor = AMSurfaceColor();
+    alignCard.layer.cornerRadius = 14.0;
+    alignCard.layer.borderWidth = 1.0;
+    alignCard.layer.borderColor = AMBorderColor().CGColor;
+    [_alignContainer addSubview:alignCard];
+
+    UILabel *toLabel = [[UILabel alloc] init];
+    toLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    toLabel.text = @"Align Layers to:";
+    toLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.82];
+    toLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
+    [alignCard addSubview:toLabel];
+
+    UIView *targetSegBg = [[UIView alloc] init];
+    targetSegBg.translatesAutoresizingMaskIntoConstraints = NO;
+    targetSegBg.backgroundColor = AMInputSurfaceColor();
+    targetSegBg.layer.cornerRadius = 9.0;
+    targetSegBg.layer.borderWidth = 0.75;
+    targetSegBg.layer.borderColor = AMBorderColor().CGColor;
+    [alignCard addSubview:targetSegBg];
+
+    _alignSelBtn = [self makeSegmentButton:@"Selection" tag:0 action:@selector(onTapAlignTarget:)];
+    _alignCompBtn = [self makeSegmentButton:@"Comp" tag:1 action:@selector(onTapAlignTarget:)];
+    [targetSegBg addSubview:_alignSelBtn];
+    [targetSegBg addSubview:_alignCompBtn];
+
+    UIStackView *alignRow = [[UIStackView alloc] init];
+    alignRow.translatesAutoresizingMaskIntoConstraints = NO;
+    alignRow.axis = UILayoutConstraintAxisHorizontal;
+    alignRow.spacing = 6.0;
+    alignRow.distribution = UIStackViewDistributionFillEqually;
+    [alignCard addSubview:alignRow];
+
+    for (NSInteger a = 0; a < 6; a++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+        b.tag = a;
+        b.backgroundColor = AMInputSurfaceColor();
+        b.layer.cornerRadius = 10.0;
+        b.layer.borderWidth = 0.75;
+        b.layer.borderColor = AMBorderColor().CGColor;
+        b.tintColor = [UIColor colorWithWhite:0.93 alpha:1.0];
+        [b setImage:AMAlignIconImage((AMAlignAction)a) forState:UIControlStateNormal];
+        b.accessibilityLabel = AMAlignActionLabel((AMAlignAction)a);
+        [b addTarget:self action:@selector(onTapAlignBtn:) forControlEvents:UIControlEventTouchUpInside];
+        [alignRow addArrangedSubview:b];
+    }
+
+    UIView *alignSep = [[UIView alloc] init];
+    alignSep.translatesAutoresizingMaskIntoConstraints = NO;
+    alignSep.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    [alignCard addSubview:alignSep];
+
+    UILabel *distLabel = [[UILabel alloc] init];
+    distLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    distLabel.text = @"Distribute Layers:";
+    distLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.75];
+    distLabel.font = AMThemeFont(12.0, UIFontWeightSemibold);
+    [alignCard addSubview:distLabel];
+
+    UIStackView *distRow = [[UIStackView alloc] init];
+    distRow.translatesAutoresizingMaskIntoConstraints = NO;
+    distRow.axis = UILayoutConstraintAxisHorizontal;
+    distRow.spacing = 6.0;
+    distRow.distribution = UIStackViewDistributionFillEqually;
+    [alignCard addSubview:distRow];
+
+    for (NSInteger d = 6; d < 12; d++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+        b.tag = d;
+        b.backgroundColor = AMInputSurfaceColor();
+        b.layer.cornerRadius = 10.0;
+        b.layer.borderWidth = 0.75;
+        b.layer.borderColor = AMBorderColor().CGColor;
+        b.tintColor = [UIColor colorWithWhite:0.93 alpha:1.0];
+        [b setImage:AMAlignIconImage((AMAlignAction)d) forState:UIControlStateNormal];
+        b.accessibilityLabel = AMAlignActionLabel((AMAlignAction)d);
+        [b addTarget:self action:@selector(onTapAlignBtn:) forControlEvents:UIControlEventTouchUpInside];
+        [distRow addArrangedSubview:b];
+    }
+
+    UILabel *alignHint = [[UILabel alloc] init];
+    alignHint.translatesAutoresizingMaskIntoConstraints = NO;
+    alignHint.text = @"1 layer aligns to Comp  •  Multi-layer aligns to target";
+    alignHint.textColor = [UIColor colorWithWhite:1.0 alpha:0.46];
+    alignHint.font = AMThemeFont(10.5, UIFontWeightMedium);
+    alignHint.textAlignment = NSTextAlignmentCenter;
+    [alignCard addSubview:alignHint];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [alignCard.topAnchor constraintEqualToAnchor:_alignContainer.topAnchor],
+        [alignCard.leadingAnchor constraintEqualToAnchor:_alignContainer.leadingAnchor],
+        [alignCard.trailingAnchor constraintEqualToAnchor:_alignContainer.trailingAnchor],
+        [alignCard.bottomAnchor constraintEqualToAnchor:_alignContainer.bottomAnchor],
+
+        [toLabel.leadingAnchor constraintEqualToAnchor:alignCard.leadingAnchor constant:12.0],
+        [toLabel.topAnchor constraintEqualToAnchor:alignCard.topAnchor constant:14.0],
+
+        [targetSegBg.trailingAnchor constraintEqualToAnchor:alignCard.trailingAnchor constant:-12.0],
+        [targetSegBg.centerYAnchor constraintEqualToAnchor:toLabel.centerYAnchor],
+        [targetSegBg.heightAnchor constraintEqualToConstant:30.0],
+        [_alignSelBtn.leadingAnchor constraintEqualToAnchor:targetSegBg.leadingAnchor constant:2.0],
+        [_alignSelBtn.topAnchor constraintEqualToAnchor:targetSegBg.topAnchor constant:2.0],
+        [_alignSelBtn.bottomAnchor constraintEqualToAnchor:targetSegBg.bottomAnchor constant:-2.0],
+        [_alignSelBtn.widthAnchor constraintEqualToConstant:72.0],
+        [_alignCompBtn.leadingAnchor constraintEqualToAnchor:_alignSelBtn.trailingAnchor constant:2.0],
+        [_alignCompBtn.trailingAnchor constraintEqualToAnchor:targetSegBg.trailingAnchor constant:-2.0],
+        [_alignCompBtn.topAnchor constraintEqualToAnchor:targetSegBg.topAnchor constant:2.0],
+        [_alignCompBtn.bottomAnchor constraintEqualToAnchor:targetSegBg.bottomAnchor constant:-2.0],
+        [_alignCompBtn.widthAnchor constraintEqualToConstant:58.0],
+
+        [alignRow.topAnchor constraintEqualToAnchor:toLabel.bottomAnchor constant:16.0],
+        [alignRow.leadingAnchor constraintEqualToAnchor:alignCard.leadingAnchor constant:12.0],
+        [alignRow.trailingAnchor constraintEqualToAnchor:alignCard.trailingAnchor constant:-12.0],
+        [alignRow.heightAnchor constraintEqualToConstant:44.0],
+
+        [alignSep.topAnchor constraintEqualToAnchor:alignRow.bottomAnchor constant:14.0],
+        [alignSep.leadingAnchor constraintEqualToAnchor:alignCard.leadingAnchor constant:12.0],
+        [alignSep.trailingAnchor constraintEqualToAnchor:alignCard.trailingAnchor constant:-12.0],
+        [alignSep.heightAnchor constraintEqualToConstant:1.0],
+
+        [distLabel.topAnchor constraintEqualToAnchor:alignSep.bottomAnchor constant:12.0],
+        [distLabel.leadingAnchor constraintEqualToAnchor:alignCard.leadingAnchor constant:12.0],
+
+        [distRow.topAnchor constraintEqualToAnchor:distLabel.bottomAnchor constant:10.0],
+        [distRow.leadingAnchor constraintEqualToAnchor:alignCard.leadingAnchor constant:12.0],
+        [distRow.trailingAnchor constraintEqualToAnchor:alignCard.trailingAnchor constant:-12.0],
+        [distRow.heightAnchor constraintEqualToConstant:44.0],
+
+        [alignHint.topAnchor constraintEqualToAnchor:distRow.bottomAnchor constant:12.0],
+        [alignHint.leadingAnchor constraintEqualToAnchor:alignCard.leadingAnchor constant:12.0],
+        [alignHint.trailingAnchor constraintEqualToAnchor:alignCard.trailingAnchor constant:-12.0],
+        [alignHint.bottomAnchor constraintEqualToAnchor:alignCard.bottomAnchor constant:-12.0],
+    ]];
+    [bodyStack addArrangedSubview:_alignContainer];
+
+    // ── TAB 2: MARKERS & UNGROUP ──
+    _markersContainer = [[UIView alloc] init];
+    _markersContainer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *dupCard = [[UIView alloc] init];
+    dupCard.translatesAutoresizingMaskIntoConstraints = NO;
+    dupCard.backgroundColor = AMSurfaceColor();
+    dupCard.layer.cornerRadius = 14.0;
+    dupCard.layer.borderWidth = 1.0;
+    dupCard.layer.borderColor = AMBorderColor().CGColor;
+    [_markersContainer addSubview:dupCard];
+
+    UILabel *dupTitle = [[UILabel alloc] init];
+    dupTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    dupTitle.text = @"Mass Duplicate";
+    dupTitle.textColor = [UIColor whiteColor];
+    dupTitle.font = AMThemeFont(13.5, UIFontWeightBold);
+    [dupCard addSubview:dupTitle];
+
+    _fitGapBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _fitGapBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_fitGapBtn setTitle:@"Fit Gap" forState:UIControlStateNormal];
+    _fitGapBtn.titleLabel.font = AMThemeFont(10.5, UIFontWeightBold);
+    _fitGapBtn.layer.cornerRadius = 8.0;
+    _fitGapBtn.layer.borderWidth = 0.75;
+    [_fitGapBtn addTarget:self action:@selector(onTapFitGap) forControlEvents:UIControlEventTouchUpInside];
+    [dupCard addSubview:_fitGapBtn];
+
+    UIView *patSegBg = [[UIView alloc] init];
+    patSegBg.translatesAutoresizingMaskIntoConstraints = NO;
+    patSegBg.backgroundColor = AMInputSurfaceColor();
+    patSegBg.layer.cornerRadius = 9.0;
+    patSegBg.layer.borderWidth = 0.75;
+    patSegBg.layer.borderColor = AMBorderColor().CGColor;
+    [dupCard addSubview:patSegBg];
+
+    _patEveryBtn = [self makeSegmentButton:@"Every Marker" tag:0 action:@selector(onTapDupPattern:)];
+    _patAltBtn = [self makeSegmentButton:@"Alternating A / B" tag:1 action:@selector(onTapDupPattern:)];
+    [patSegBg addSubview:_patEveryBtn];
+    [patSegBg addSubview:_patAltBtn];
+
+    UIStackView *patDetailStack = [[UIStackView alloc] init];
+    patDetailStack.translatesAutoresizingMaskIntoConstraints = NO;
+    patDetailStack.axis = UILayoutConstraintAxisVertical;
+    [dupCard addSubview:patDetailStack];
+
+    // Pattern 0 info row
+    _patEveryInfoView = [[UIView alloc] init];
+    _patEveryInfoView.translatesAutoresizingMaskIntoConstraints = NO;
+    _patEveryInfoView.backgroundColor = AMInputSurfaceColor();
+    _patEveryInfoView.layer.cornerRadius = 10.0;
+    _patEveryInfoView.layer.borderWidth = 0.75;
+    _patEveryInfoView.layer.borderColor = AMBorderColor().CGColor;
+
+    _patEveryLabel = [[UILabel alloc] init];
+    _patEveryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _patEveryLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.75];
+    _patEveryLabel.font = AMThemeFont(11.5, UIFontWeightMedium);
+    _patEveryLabel.numberOfLines = 2;
+    [_patEveryInfoView addSubview:_patEveryLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_patEveryInfoView.heightAnchor constraintEqualToConstant:44.0],
+        [_patEveryLabel.leadingAnchor constraintEqualToAnchor:_patEveryInfoView.leadingAnchor constant:10.0],
+        [_patEveryLabel.trailingAnchor constraintEqualToAnchor:_patEveryInfoView.trailingAnchor constant:-10.0],
+        [_patEveryLabel.centerYAnchor constraintEqualToAnchor:_patEveryInfoView.centerYAnchor],
+    ]];
+    [patDetailStack addArrangedSubview:_patEveryInfoView];
+
+    // Pattern 1 slot rows
+    _patAltSlotsView = [[UIView alloc] init];
+    _patAltSlotsView.translatesAutoresizingMaskIntoConstraints = NO;
+
+    auto makeSlotRow = [&](NSInteger slotIdx, NSString *tagText, UILabel **outLabel) -> UIView * {
+        UIView *row = [[UIView alloc] init];
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        row.backgroundColor = AMInputSurfaceColor();
+        row.layer.cornerRadius = 10.0;
+        row.layer.borderWidth = 0.75;
+        row.layer.borderColor = AMBorderColor().CGColor;
+
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        lbl.textColor = [UIColor whiteColor];
+        lbl.font = AMThemeFont(11.5, UIFontWeightMedium);
+        lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        lbl.text = [NSString stringWithFormat:@"%@: Empty", tagText];
+        [row addSubview:lbl];
+        *outLabel = lbl;
+
+        UIButton *setBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        setBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        setBtn.tag = slotIdx;
+        [setBtn setTitle:@"Set" forState:UIControlStateNormal];
+        setBtn.titleLabel.font = AMThemeFont(11.0, UIFontWeightBold);
+        [setBtn setTitleColor:AMAccentGreenColor() forState:UIControlStateNormal];
+        setBtn.backgroundColor = [AMAccentGreenColor() colorWithAlphaComponent:0.15];
+        setBtn.layer.cornerRadius = 7.0;
+        [setBtn addTarget:self action:@selector(onTapSetSectionSlot:) forControlEvents:UIControlEventTouchUpInside];
+        [row addSubview:setBtn];
+
+        UIButton *clrBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        clrBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        clrBtn.tag = slotIdx;
+        [clrBtn setTitle:@"×" forState:UIControlStateNormal];
+        clrBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightBold);
+        [clrBtn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.55] forState:UIControlStateNormal];
+        [clrBtn addTarget:self action:@selector(onTapClearSectionSlot:) forControlEvents:UIControlEventTouchUpInside];
+        [row addSubview:clrBtn];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [row.heightAnchor constraintEqualToConstant:38.0],
+            [clrBtn.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-4.0],
+            [clrBtn.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [clrBtn.widthAnchor constraintEqualToConstant:26.0],
+            [clrBtn.heightAnchor constraintEqualToConstant:28.0],
+            [setBtn.trailingAnchor constraintEqualToAnchor:clrBtn.leadingAnchor constant:-2.0],
+            [setBtn.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [setBtn.widthAnchor constraintEqualToConstant:44.0],
+            [setBtn.heightAnchor constraintEqualToConstant:26.0],
+            [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:10.0],
+            [lbl.trailingAnchor constraintEqualToAnchor:setBtn.leadingAnchor constant:-6.0],
+            [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        ]];
+        return row;
+    };
+
+    UILabel *s1 = nil, *s2 = nil;
+    UIView *slotRow1 = makeSlotRow(0, @"Sec 1", &s1);
+    UIView *slotRow2 = makeSlotRow(1, @"Sec 2", &s2);
+    _sec1Label = s1;
+    _sec2Label = s2;
+    [_patAltSlotsView addSubview:slotRow1];
+    [_patAltSlotsView addSubview:slotRow2];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [slotRow1.topAnchor constraintEqualToAnchor:_patAltSlotsView.topAnchor],
+        [slotRow1.leadingAnchor constraintEqualToAnchor:_patAltSlotsView.leadingAnchor],
+        [slotRow1.trailingAnchor constraintEqualToAnchor:_patAltSlotsView.trailingAnchor],
+        [slotRow2.topAnchor constraintEqualToAnchor:slotRow1.bottomAnchor constant:6.0],
+        [slotRow2.leadingAnchor constraintEqualToAnchor:_patAltSlotsView.leadingAnchor],
+        [slotRow2.trailingAnchor constraintEqualToAnchor:_patAltSlotsView.trailingAnchor],
+        [slotRow2.bottomAnchor constraintEqualToAnchor:_patAltSlotsView.bottomAnchor],
+    ]];
+    [patDetailStack addArrangedSubview:_patAltSlotsView];
+
+    _dupRunBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _dupRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _dupRunBtn.backgroundColor = AMAccentGreenColor();
+    _dupRunBtn.layer.cornerRadius = 11.0;
+    [_dupRunBtn setTitle:@"Duplicate to Markers" forState:UIControlStateNormal];
+    [_dupRunBtn setTitleColor:[UIColor colorWithRed:0.05 green:0.08 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
+    _dupRunBtn.titleLabel.font = AMThemeFont(12.5, UIFontWeightBold);
+    [_dupRunBtn addTarget:self action:@selector(onTapRunMassDuplicate) forControlEvents:UIControlEventTouchUpInside];
+    [dupCard addSubview:_dupRunBtn];
+
+    // Mass Ungroup card
+    UIView *ugCard = [[UIView alloc] init];
+    ugCard.translatesAutoresizingMaskIntoConstraints = NO;
+    ugCard.backgroundColor = AMSurfaceColor();
+    ugCard.layer.cornerRadius = 14.0;
+    ugCard.layer.borderWidth = 1.0;
+    ugCard.layer.borderColor = AMBorderColor().CGColor;
+    [_markersContainer addSubview:ugCard];
+
+    UILabel *ugTitle = [[UILabel alloc] init];
+    ugTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    ugTitle.text = @"Mass Ungroup";
+    ugTitle.textColor = [UIColor whiteColor];
+    ugTitle.font = AMThemeFont(13.5, UIFontWeightBold);
+    [ugCard addSubview:ugTitle];
+
+    _ungroupStatusLabel = [[UILabel alloc] init];
+    _ungroupStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _ungroupStatusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    _ungroupStatusLabel.font = AMThemeFont(10.5, UIFontWeightMedium);
+    [ugCard addSubview:_ungroupStatusLabel];
+
+    _ungroupRunBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _ungroupRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_ungroupRunBtn setTitle:@"Ungroup" forState:UIControlStateNormal];
+    _ungroupRunBtn.titleLabel.font = AMThemeFont(12.0, UIFontWeightBold);
+    [_ungroupRunBtn setTitleColor:[UIColor colorWithRed:0.08 green:0.06 blue:0.02 alpha:1.0] forState:UIControlStateNormal];
+    _ungroupRunBtn.backgroundColor = [UIColor colorWithRed:0.984 green:0.749 blue:0.141 alpha:1.0];
+    _ungroupRunBtn.layer.cornerRadius = 10.0;
+    [_ungroupRunBtn addTarget:self action:@selector(onTapRunMassUngroup) forControlEvents:UIControlEventTouchUpInside];
+    [ugCard addSubview:_ungroupRunBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [dupCard.topAnchor constraintEqualToAnchor:_markersContainer.topAnchor],
+        [dupCard.leadingAnchor constraintEqualToAnchor:_markersContainer.leadingAnchor],
+        [dupCard.trailingAnchor constraintEqualToAnchor:_markersContainer.trailingAnchor],
+
+        [dupTitle.topAnchor constraintEqualToAnchor:dupCard.topAnchor constant:12.0],
+        [dupTitle.leadingAnchor constraintEqualToAnchor:dupCard.leadingAnchor constant:12.0],
+        [_fitGapBtn.trailingAnchor constraintEqualToAnchor:dupCard.trailingAnchor constant:-12.0],
+        [_fitGapBtn.centerYAnchor constraintEqualToAnchor:dupTitle.centerYAnchor],
+        [_fitGapBtn.widthAnchor constraintEqualToConstant:62.0],
+        [_fitGapBtn.heightAnchor constraintEqualToConstant:24.0],
+
+        [patSegBg.topAnchor constraintEqualToAnchor:dupTitle.bottomAnchor constant:10.0],
+        [patSegBg.leadingAnchor constraintEqualToAnchor:dupCard.leadingAnchor constant:12.0],
+        [patSegBg.trailingAnchor constraintEqualToAnchor:dupCard.trailingAnchor constant:-12.0],
+        [patSegBg.heightAnchor constraintEqualToConstant:32.0],
+        [_patEveryBtn.leadingAnchor constraintEqualToAnchor:patSegBg.leadingAnchor constant:2.0],
+        [_patEveryBtn.topAnchor constraintEqualToAnchor:patSegBg.topAnchor constant:2.0],
+        [_patEveryBtn.bottomAnchor constraintEqualToAnchor:patSegBg.bottomAnchor constant:-2.0],
+        [_patAltBtn.leadingAnchor constraintEqualToAnchor:_patEveryBtn.trailingAnchor constant:2.0],
+        [_patAltBtn.trailingAnchor constraintEqualToAnchor:patSegBg.trailingAnchor constant:-2.0],
+        [_patAltBtn.topAnchor constraintEqualToAnchor:patSegBg.topAnchor constant:2.0],
+        [_patAltBtn.bottomAnchor constraintEqualToAnchor:patSegBg.bottomAnchor constant:-2.0],
+        [_patEveryBtn.widthAnchor constraintEqualToAnchor:_patAltBtn.widthAnchor],
+
+        [patDetailStack.topAnchor constraintEqualToAnchor:patSegBg.bottomAnchor constant:10.0],
+        [patDetailStack.leadingAnchor constraintEqualToAnchor:dupCard.leadingAnchor constant:12.0],
+        [patDetailStack.trailingAnchor constraintEqualToAnchor:dupCard.trailingAnchor constant:-12.0],
+
+        [_dupRunBtn.topAnchor constraintEqualToAnchor:patDetailStack.bottomAnchor constant:10.0],
+        [_dupRunBtn.leadingAnchor constraintEqualToAnchor:dupCard.leadingAnchor constant:12.0],
+        [_dupRunBtn.trailingAnchor constraintEqualToAnchor:dupCard.trailingAnchor constant:-12.0],
+        [_dupRunBtn.heightAnchor constraintEqualToConstant:38.0],
+        [_dupRunBtn.bottomAnchor constraintEqualToAnchor:dupCard.bottomAnchor constant:-12.0],
+
+        [ugCard.topAnchor constraintEqualToAnchor:dupCard.bottomAnchor constant:10.0],
+        [ugCard.leadingAnchor constraintEqualToAnchor:_markersContainer.leadingAnchor],
+        [ugCard.trailingAnchor constraintEqualToAnchor:_markersContainer.trailingAnchor],
+        [ugCard.bottomAnchor constraintEqualToAnchor:_markersContainer.bottomAnchor],
+        [ugCard.heightAnchor constraintEqualToConstant:62.0],
+
+        [ugTitle.leadingAnchor constraintEqualToAnchor:ugCard.leadingAnchor constant:12.0],
+        [ugTitle.topAnchor constraintEqualToAnchor:ugCard.topAnchor constant:12.0],
+        [_ungroupStatusLabel.leadingAnchor constraintEqualToAnchor:ugTitle.leadingAnchor],
+        [_ungroupStatusLabel.topAnchor constraintEqualToAnchor:ugTitle.bottomAnchor constant:2.0],
+        [_ungroupStatusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_ungroupRunBtn.leadingAnchor constant:-8.0],
+        [_ungroupRunBtn.trailingAnchor constraintEqualToAnchor:ugCard.trailingAnchor constant:-12.0],
+        [_ungroupRunBtn.centerYAnchor constraintEqualToAnchor:ugCard.centerYAnchor],
+        [_ungroupRunBtn.widthAnchor constraintEqualToConstant:82.0],
+        [_ungroupRunBtn.heightAnchor constraintEqualToConstant:34.0],
+    ]];
+    [bodyStack addArrangedSubview:_markersContainer];
 
     // Toast / footer bar
     _toastBar = [[UIView alloc] init];
@@ -40250,8 +41851,8 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [hdrBadge.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:16.0],
         [hdrBadge.widthAnchor constraintEqualToConstant:38.0],
         [hdrBadge.heightAnchor constraintEqualToConstant:38.0],
-        [hdrIcon.centerXAnchor constraintEqualToAnchor:hdrBadge.centerXAnchor],
-        [hdrIcon.centerYAnchor constraintEqualToAnchor:hdrBadge.centerYAnchor],
+        [_hdrIcon.centerXAnchor constraintEqualToAnchor:hdrBadge.centerXAnchor],
+        [_hdrIcon.centerYAnchor constraintEqualToAnchor:hdrBadge.centerYAnchor],
 
         [closeBtn.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
         [closeBtn.centerYAnchor constraintEqualToAnchor:hdrBadge.centerYAnchor],
@@ -40259,29 +41860,32 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [closeBtn.heightAnchor constraintEqualToConstant:30.0],
 
         [_countPillLabel.trailingAnchor constraintEqualToAnchor:closeBtn.leadingAnchor constant:-8.0],
-        [_countPillLabel.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [_countPillLabel.centerYAnchor constraintEqualToAnchor:_titleLabel.centerYAnchor],
         [_countPillLabel.heightAnchor constraintEqualToConstant:19.0],
 
-        [titleLabel.leadingAnchor constraintEqualToAnchor:hdrBadge.trailingAnchor constant:11.0],
-        [titleLabel.topAnchor constraintEqualToAnchor:hdrBadge.topAnchor constant:1.0],
-        [titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_countPillLabel.leadingAnchor constant:-8.0],
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:hdrBadge.trailingAnchor constant:11.0],
+        [_titleLabel.topAnchor constraintEqualToAnchor:hdrBadge.topAnchor constant:1.0],
+        [_titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_countPillLabel.leadingAnchor constant:-8.0],
 
-        [_subtitleLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
-        [_subtitleLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:2.0],
+        [_subtitleLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
+        [_subtitleLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2.0],
         [_subtitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:closeBtn.leadingAnchor constant:-8.0],
 
-        [actionBar.topAnchor constraintEqualToAnchor:hdrBadge.bottomAnchor constant:14.0],
-        [actionBar.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
-        [actionBar.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
-        [actionBar.heightAnchor constraintEqualToConstant:38.0],
-        [_cpAllBtn.widthAnchor constraintEqualToAnchor:_pasteSelBtn.widthAnchor multiplier:0.78],
-        [_clearBtn.widthAnchor constraintEqualToConstant:40.0],
+        [tabBarBg.topAnchor constraintEqualToAnchor:hdrBadge.bottomAnchor constant:12.0],
+        [tabBarBg.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
+        [tabBarBg.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+        [tabBarBg.heightAnchor constraintEqualToConstant:34.0],
 
-        [rowsStack.topAnchor constraintEqualToAnchor:actionBar.bottomAnchor constant:12.0],
-        [rowsStack.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
-        [rowsStack.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+        [tabStack.leadingAnchor constraintEqualToAnchor:tabBarBg.leadingAnchor constant:3.0],
+        [tabStack.trailingAnchor constraintEqualToAnchor:tabBarBg.trailingAnchor constant:-3.0],
+        [tabStack.topAnchor constraintEqualToAnchor:tabBarBg.topAnchor constant:3.0],
+        [tabStack.bottomAnchor constraintEqualToAnchor:tabBarBg.bottomAnchor constant:-3.0],
 
-        [_toastBar.topAnchor constraintEqualToAnchor:rowsStack.bottomAnchor constant:12.0],
+        [bodyStack.topAnchor constraintEqualToAnchor:tabBarBg.bottomAnchor constant:12.0],
+        [bodyStack.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
+        [bodyStack.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
+
+        [_toastBar.topAnchor constraintEqualToAnchor:bodyStack.bottomAnchor constant:12.0],
         [_toastBar.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
         [_toastBar.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
         [_toastBar.bottomAnchor constraintEqualToAnchor:_cardView.bottomAnchor constant:-14.0],
@@ -40292,6 +41896,133 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [_toastLabel.centerYAnchor constraintEqualToAnchor:_toastBar.centerYAnchor],
     ]];
 
+    [self applyTabVisibility];
+    [self refreshUIState];
+}
+
+- (void)applyTabVisibility {
+    _styleContainer.hidden = (_activeTab != 0);
+    _alignContainer.hidden = (_activeTab != 1);
+    _markersContainer.hidden = (_activeTab != 2);
+    for (NSInteger i = 0; i < (NSInteger)_tabBtns.count; i++) {
+        [self styleSegmentButton:_tabBtns[(NSUInteger)i] active:(i == _activeTab)];
+    }
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightSemibold];
+        NSString *sym = (_activeTab == 0) ? @"square.on.square.fill" : ((_activeTab == 1) ? @"align.horizontal.left.fill" : @"bookmark.fill");
+        _hdrIcon.image = [UIImage systemImageNamed:sym withConfiguration:cfg];
+    }
+    if (_activeTab == 0) {
+        _titleLabel.text = @"Copy & Paste Style";
+        _toastLabel.text = @"Tap a card to include in Paste Selected  •  Undoable";
+    } else if (_activeTab == 1) {
+        _titleLabel.text = @"Align & Distribute";
+        _toastLabel.text = @"Align or distribute selected layer(s)  •  Undoable";
+    } else {
+        _titleLabel.text = @"Markers & Ungroup";
+        _toastLabel.text = @"Duplicate to timeline markers or ungroup  •  Undoable";
+    }
+    _toastLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    _toastBar.layer.borderColor = AMBorderColor().CGColor;
+}
+
+- (void)onTapTab:(UIButton *)btn {
+    if (btn.tag == _activeTab) return;
+    _activeTab = btn.tag;
+    gAMToolsLastTab = _activeTab;
+    UISelectionFeedbackGenerator *h = [[UISelectionFeedbackGenerator alloc] init];
+    [h selectionChanged];
+    [UIView animateWithDuration:0.16 animations:^{
+        [self applyTabVisibility];
+        [self.view layoutIfNeeded];
+    }];
+    [self refreshUIState];
+}
+
+- (void)onTapAlignTarget:(UIButton *)btn {
+    gAMAlignToComp = (btn.tag == 1);
+    UISelectionFeedbackGenerator *h = [[UISelectionFeedbackGenerator alloc] init];
+    [h selectionChanged];
+    [self refreshUIState];
+}
+
+- (void)onTapAlignBtn:(UIButton *)btn {
+    NSString *msg = nil;
+    BOOL ok = AMAlignApplyAction(self.controlBarVC, (AMAlignAction)btn.tag, gAMAlignToComp, &msg);
+    if (ok) {
+        UINotificationFeedbackGenerator *h = [[UINotificationFeedbackGenerator alloc] init];
+        [h notificationOccurred:UINotificationFeedbackTypeSuccess];
+        [self showToast:msg ?: @"Aligned" accent:AMAccentGreenColor()];
+    } else {
+        [self showToast:msg ?: @"Unable to align" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    }
+    [self refreshUIState];
+}
+
+- (void)onTapFitGap {
+    gAMDupFitToNextMarker = !gAMDupFitToNextMarker;
+    UISelectionFeedbackGenerator *h = [[UISelectionFeedbackGenerator alloc] init];
+    [h selectionChanged];
+    [self refreshUIState];
+}
+
+- (void)onTapDupPattern:(UIButton *)btn {
+    gAMDupPattern = btn.tag;
+    UISelectionFeedbackGenerator *h = [[UISelectionFeedbackGenerator alloc] init];
+    [h selectionChanged];
+    [UIView animateWithDuration:0.15 animations:^{
+        [self refreshUIState];
+        [self.view layoutIfNeeded];
+    }];
+}
+
+- (void)onTapSetSectionSlot:(UIButton *)btn {
+    NSString *msg = nil;
+    BOOL ok = AMMarkersCaptureSlot(self.controlBarVC, btn.tag, &msg);
+    if (ok) {
+        UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [h impactOccurred];
+        [self showToast:msg accent:AMAccentGreenColor()];
+    } else {
+        [self showToast:msg accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    }
+    [self refreshUIState];
+}
+
+- (void)onTapClearSectionSlot:(UIButton *)btn {
+    if (btn.tag == 0) {
+        gAMSec1Ids.clear();
+        gAMSec1Summary = nil;
+    } else {
+        gAMSec2Ids.clear();
+        gAMSec2Summary = nil;
+    }
+    [self refreshUIState];
+}
+
+- (void)onTapRunMassDuplicate {
+    NSString *msg = nil;
+    BOOL ok = AMMarkersRunMassDuplicate(self.controlBarVC, gAMDupPattern, gAMDupFitToNextMarker, &msg);
+    if (ok) {
+        UINotificationFeedbackGenerator *h = [[UINotificationFeedbackGenerator alloc] init];
+        [h notificationOccurred:UINotificationFeedbackTypeSuccess];
+        [self showToast:msg ?: @"Duplicated to markers" accent:AMAccentGreenColor()];
+    } else {
+        [self showToast:msg ?: @"Duplicate failed" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    }
+    [self refreshUIState];
+}
+
+- (void)onTapRunMassUngroup {
+    NSString *msg = nil;
+    BOOL ok = AMMarkersRunMassUngroup(self.controlBarVC, &msg);
+    if (ok) {
+        UINotificationFeedbackGenerator *h = [[UINotificationFeedbackGenerator alloc] init];
+        [h notificationOccurred:UINotificationFeedbackTypeSuccess];
+        [self showToast:msg ?: @"Ungrouped" accent:AMAccentGreenColor()];
+    } else {
+        [self showToast:msg ?: @"Ungroup failed" accent:[UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0]];
+    }
     [self refreshUIState];
 }
 
@@ -40333,21 +42064,37 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     _lastSelCount = selCount;
     _lastSelId = selId;
 
+    NSUInteger inspectSel = 0, grpCount = 0, markerCount = 0;
+    NSString *selSummary = nil;
+    AMToolsInspectSelection(self.controlBarVC, &inspectSel, &grpCount, &markerCount, &selSummary);
+
     BOOL hasSingleSel = (selCount == 1);
     BOOL canPasteAny = (selCount >= 1);
     NSUInteger copiedCount = AMCPCopiedSlotCount();
     NSUInteger selectedCopiedCount = AMCPSelectedCopiedSlotCount();
 
-    if (selCount == 0) {
-        self.subtitleLabel.text = @"Select a layer to copy or paste";
-    } else if (selCount == 1) {
-        self.subtitleLabel.text = [NSString stringWithFormat:@"1 layer selected  •  #%llu", (unsigned long long)(selId % 10000)];
+    if (_activeTab == 0) {
+        if (selCount == 0) {
+            self.subtitleLabel.text = @"Select a layer to copy or paste";
+        } else if (selCount == 1) {
+            self.subtitleLabel.text = [NSString stringWithFormat:@"1 layer selected  •  #%llu", (unsigned long long)(selId % 10000)];
+        } else {
+            self.subtitleLabel.text = [NSString stringWithFormat:@"%lu layers selected (paste ready)", (unsigned long)selCount];
+        }
+        self.countPillLabel.text = [NSString stringWithFormat:@"  %lu / 5  ", (unsigned long)copiedCount];
+    } else if (_activeTab == 1) {
+        self.subtitleLabel.text = selCount == 0
+            ? @"Select layer(s) to align"
+            : [NSString stringWithFormat:@"%lu layer%@ selected", (unsigned long)selCount, selCount == 1 ? @"" : @"s"];
+        self.countPillLabel.text = gAMAlignToComp ? @"  COMP  " : @"  SEL  ";
     } else {
-        self.subtitleLabel.text = [NSString stringWithFormat:@"%lu layers selected (paste ready)", (unsigned long)selCount];
+        self.subtitleLabel.text = [NSString stringWithFormat:@"%lu marker%@  •  %lu selected",
+                                   (unsigned long)markerCount, markerCount == 1 ? @"" : @"s",
+                                   (unsigned long)selCount];
+        self.countPillLabel.text = [NSString stringWithFormat:@"  %lu MK  ", (unsigned long)markerCount];
     }
 
-    self.countPillLabel.text = [NSString stringWithFormat:@"  %lu / 5  ", (unsigned long)copiedCount];
-
+    // Style tab refresh
     self.cpAllBtn.enabled = hasSingleSel;
     self.cpAllBtn.alpha = hasSingleSel ? 1.0 : 0.4;
 
@@ -40374,6 +42121,51 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
                               copied:copied
                             selected:selected];
     }
+
+    // Align tab refresh
+    [self styleSegmentButton:_alignSelBtn active:!gAMAlignToComp];
+    [self styleSegmentButton:_alignCompBtn active:gAMAlignToComp];
+
+    // Markers tab refresh
+    if (gAMDupFitToNextMarker) {
+        _fitGapBtn.backgroundColor = [AMAccentGreenColor() colorWithAlphaComponent:0.2];
+        _fitGapBtn.layer.borderColor = [AMAccentGreenColor() colorWithAlphaComponent:0.7].CGColor;
+        [_fitGapBtn setTitleColor:AMAccentGreenColor() forState:UIControlStateNormal];
+    } else {
+        _fitGapBtn.backgroundColor = AMInputSurfaceColor();
+        _fitGapBtn.layer.borderColor = AMBorderColor().CGColor;
+        [_fitGapBtn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.6] forState:UIControlStateNormal];
+    }
+    [self styleSegmentButton:_patEveryBtn active:(gAMDupPattern == 0)];
+    [self styleSegmentButton:_patAltBtn active:(gAMDupPattern == 1)];
+    _patEveryInfoView.hidden = (gAMDupPattern != 0);
+    _patAltSlotsView.hidden = (gAMDupPattern != 1);
+
+    if (selCount == 0) {
+        _patEveryLabel.text = @"Select 1 or more layers on the timeline to paste at every marker.";
+    } else {
+        _patEveryLabel.text = [NSString stringWithFormat:@"Selected: %@\nPastes at all %lu marker%@.",
+                               selSummary ?: @"Layers", (unsigned long)markerCount, markerCount == 1 ? @"" : @"s"];
+    }
+    _sec1Label.text = gAMSec1Ids.empty()
+        ? @"Sec 1 (1, 3, 5...): Tap Set"
+        : [NSString stringWithFormat:@"Sec 1: %@ (%lu)", gAMSec1Summary ?: @"Layers", (unsigned long)gAMSec1Ids.size()];
+    _sec2Label.text = gAMSec2Ids.empty()
+        ? @"Sec 2 (2, 4, 6...): Tap Set"
+        : [NSString stringWithFormat:@"Sec 2: %@ (%lu)", gAMSec2Summary ?: @"Layers", (unsigned long)gAMSec2Ids.size()];
+
+    BOOL canDup = (markerCount > 0) && ((gAMDupPattern == 0 && selCount > 0) || (gAMDupPattern == 1 && !gAMSec1Ids.empty() && !gAMSec2Ids.empty()));
+    _dupRunBtn.enabled = canDup;
+    _dupRunBtn.alpha = canDup ? 1.0 : 0.38;
+
+    if (grpCount == 0) {
+        _ungroupStatusLabel.text = @"Select 1+ groups  •  keeps group length";
+    } else {
+        _ungroupStatusLabel.text = [NSString stringWithFormat:@"%lu group%@ ready  •  keeps group length",
+                                    (unsigned long)grpCount, grpCount == 1 ? @"" : @"s"];
+    }
+    _ungroupRunBtn.enabled = (grpCount > 0);
+    _ungroupRunBtn.alpha = (grpCount > 0) ? 1.0 : 0.35;
 }
 
 - (void)onToggleType:(NSUInteger)type {
@@ -41071,7 +42863,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-4";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-5";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
