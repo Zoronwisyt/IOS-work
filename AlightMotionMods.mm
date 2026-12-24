@@ -39794,7 +39794,7 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subLabel;
 @property (nonatomic, strong) UILabel *statusBadge;
-@property (nonatomic, strong) UIButton *copyBtn;
+@property (nonatomic, strong) UIButton *cpBtn;
 @property (nonatomic, strong) UIButton *pasteBtn;
 @property (nonatomic, copy) void (^onTapToggle)(NSUInteger type);
 @property (nonatomic, copy) void (^onTapCopy)(NSUInteger type);
@@ -39882,17 +39882,17 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self addSubview:_subLabel];
 
-    _copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    _copyBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [_copyBtn setTitle:@"Copy" forState:UIControlStateNormal];
-    _copyBtn.titleLabel.font = AMThemeFont(11.5, UIFontWeightSemibold);
-    [_copyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    _copyBtn.backgroundColor = AMInputSurfaceColor();
-    _copyBtn.layer.cornerRadius = 9.0;
-    _copyBtn.layer.borderWidth = 0.75;
-    _copyBtn.layer.borderColor = AMBorderColor().CGColor;
-    [_copyBtn addTarget:self action:@selector(handleCopyTap) forControlEvents:UIControlEventTouchUpInside];
-    [self addSubview:_copyBtn];
+    _cpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _cpBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_cpBtn setTitle:@"Copy" forState:UIControlStateNormal];
+    _cpBtn.titleLabel.font = AMThemeFont(11.5, UIFontWeightSemibold);
+    [_cpBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _cpBtn.backgroundColor = AMInputSurfaceColor();
+    _cpBtn.layer.cornerRadius = 9.0;
+    _cpBtn.layer.borderWidth = 0.75;
+    _cpBtn.layer.borderColor = AMBorderColor().CGColor;
+    [_cpBtn addTarget:self action:@selector(handleCopyTap) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_cpBtn];
 
     _pasteBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     _pasteBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -39930,22 +39930,22 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [_pasteBtn.widthAnchor constraintEqualToConstant:50.0],
         [_pasteBtn.heightAnchor constraintEqualToConstant:30.0],
 
-        [_copyBtn.trailingAnchor constraintEqualToAnchor:_pasteBtn.leadingAnchor constant:-6.0],
-        [_copyBtn.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-        [_copyBtn.widthAnchor constraintEqualToConstant:48.0],
-        [_copyBtn.heightAnchor constraintEqualToConstant:30.0],
+        [_cpBtn.trailingAnchor constraintEqualToAnchor:_pasteBtn.leadingAnchor constant:-6.0],
+        [_cpBtn.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_cpBtn.widthAnchor constraintEqualToConstant:48.0],
+        [_cpBtn.heightAnchor constraintEqualToConstant:30.0],
 
         [_titleLabel.leadingAnchor constraintEqualToAnchor:_iconTile.trailingAnchor constant:10.0],
         [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:11.0],
 
         [_statusBadge.leadingAnchor constraintEqualToAnchor:_titleLabel.trailingAnchor constant:6.0],
-        [_statusBadge.trailingAnchor constraintLessThanOrEqualToAnchor:_copyBtn.leadingAnchor constant:-6.0],
+        [_statusBadge.trailingAnchor constraintLessThanOrEqualToAnchor:_cpBtn.leadingAnchor constant:-6.0],
         [_statusBadge.centerYAnchor constraintEqualToAnchor:_titleLabel.centerYAnchor],
         [_statusBadge.heightAnchor constraintEqualToConstant:15.0],
 
         [_subLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
         [_subLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2.0],
-        [_subLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_copyBtn.leadingAnchor constant:-6.0],
+        [_subLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_cpBtn.leadingAnchor constant:-6.0],
     ]];
     return self;
 }
@@ -39995,8 +39995,8 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     }
 
     BOOL canCopy = hasSingleSel && availOnLayer;
-    self.copyBtn.enabled = canCopy;
-    self.copyBtn.alpha = canCopy ? 1.0 : 0.38;
+    self.cpBtn.enabled = canCopy;
+    self.cpBtn.alpha = canCopy ? 1.0 : 0.38;
 
     BOOL canPaste = copied && canPasteAny;
     self.pasteBtn.enabled = canPaste;
@@ -40014,7 +40014,7 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
 @property (nonatomic, strong) UIView *cardView;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UILabel *countPillLabel;
-@property (nonatomic, strong) UIButton *copyAllBtn;
+@property (nonatomic, strong) UIButton *cpAllBtn;
 @property (nonatomic, strong) UIButton *pasteSelBtn;
 @property (nonatomic, strong) UIButton *clearBtn;
 @property (nonatomic, strong) UIView *toastBar;
@@ -40127,21 +40127,21 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     actionBar.distribution = UIStackViewDistributionFill;
     [_cardView addSubview:actionBar];
 
-    _copyAllBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    _copyAllBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    _copyAllBtn.backgroundColor = AMSurfaceColor();
-    _copyAllBtn.layer.cornerRadius = 11.0;
-    _copyAllBtn.layer.borderWidth = 1.0;
-    _copyAllBtn.layer.borderColor = AMBorderColor().CGColor;
-    [_copyAllBtn setTitle:@"  Copy All" forState:UIControlStateNormal];
-    [_copyAllBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    _copyAllBtn.titleLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
-    _copyAllBtn.tintColor = [UIColor whiteColor];
+    _cpAllBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _cpAllBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    _cpAllBtn.backgroundColor = AMSurfaceColor();
+    _cpAllBtn.layer.cornerRadius = 11.0;
+    _cpAllBtn.layer.borderWidth = 1.0;
+    _cpAllBtn.layer.borderColor = AMBorderColor().CGColor;
+    [_cpAllBtn setTitle:@"  Copy All" forState:UIControlStateNormal];
+    [_cpAllBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _cpAllBtn.titleLabel.font = AMThemeFont(12.5, UIFontWeightSemibold);
+    _cpAllBtn.tintColor = [UIColor whiteColor];
     if (@available(iOS 13.0, *)) {
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12.0 weight:UIImageSymbolWeightSemibold];
-        [_copyAllBtn setImage:[UIImage systemImageNamed:@"doc.on.doc" withConfiguration:cfg] forState:UIControlStateNormal];
+        [_cpAllBtn setImage:[UIImage systemImageNamed:@"doc.on.doc" withConfiguration:cfg] forState:UIControlStateNormal];
     }
-    [_copyAllBtn addTarget:self action:@selector(onTapCopyAll) forControlEvents:UIControlEventTouchUpInside];
+    [_cpAllBtn addTarget:self action:@selector(onTapCopyAll) forControlEvents:UIControlEventTouchUpInside];
 
     _pasteSelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     _pasteSelBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -40172,7 +40172,7 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     }
     [_clearBtn addTarget:self action:@selector(onTapClear) forControlEvents:UIControlEventTouchUpInside];
 
-    [actionBar addArrangedSubview:_copyAllBtn];
+    [actionBar addArrangedSubview:_cpAllBtn];
     [actionBar addArrangedSubview:_pasteSelBtn];
     [actionBar addArrangedSubview:_clearBtn];
 
@@ -40184,7 +40184,7 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
     [_cardView addSubview:rowsStack];
 
     _rowViews = [NSMutableArray arrayWithCapacity:kAMCopyPasteCategoryCount];
-    __weak typeof(self) weakSelf = self;
+    __weak AMCopyPasteSheetVC *weakSelf = self;
     for (NSUInteger t = 0; t < kAMCopyPasteCategoryCount; t++) {
         AMCopyPasteRowView *row = [[AMCopyPasteRowView alloc] initWithType:t];
         row.onTapToggle = ^(NSUInteger type) { [weakSelf onToggleType:type]; };
@@ -40260,7 +40260,7 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
         [actionBar.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor constant:14.0],
         [actionBar.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor constant:-14.0],
         [actionBar.heightAnchor constraintEqualToConstant:38.0],
-        [_copyAllBtn.widthAnchor constraintEqualToAnchor:_pasteSelBtn.widthAnchor multiplier:0.78],
+        [_cpAllBtn.widthAnchor constraintEqualToAnchor:_pasteSelBtn.widthAnchor multiplier:0.78],
         [_clearBtn.widthAnchor constraintEqualToConstant:40.0],
 
         [rowsStack.topAnchor constraintEqualToAnchor:actionBar.bottomAnchor constant:12.0],
@@ -40334,8 +40334,8 @@ static NSString *AMCPSymbolForType(NSUInteger type) {
 
     self.countPillLabel.text = [NSString stringWithFormat:@"  %lu / 5  ", (unsigned long)copiedCount];
 
-    self.copyAllBtn.enabled = hasSingleSel;
-    self.copyAllBtn.alpha = hasSingleSel ? 1.0 : 0.4;
+    self.cpAllBtn.enabled = hasSingleSel;
+    self.cpAllBtn.alpha = hasSingleSel ? 1.0 : 0.4;
 
     BOOL canPasteSel = canPasteAny && (selectedCopiedCount > 0);
     self.pasteSelBtn.enabled = canPasteSel;
