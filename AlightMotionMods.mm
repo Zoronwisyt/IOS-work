@@ -39263,15 +39263,29 @@ static void *AMCPGetPasteboardLayerStyle(intptr_t slide, ptrdiff_t *outElOff) {
     return ls;
 }
 
+static void AMCPCopyOptElement(void *src, void *dst, intptr_t slide) {
+    typedef void (*CopyOptFn)(void *, void *, void *, void *);
+    ((CopyOptFn)(0x100019a4cULL + slide))(
+        src, dst,
+        (void *)(0x1033246f0ULL + slide),
+        (void *)(0x1026cfc30ULL + slide)
+    );
+}
+
+static void AMCPDestroyOptElement(void *addr, intptr_t slide) {
+    typedef void (*DestroyOptFn)(void *, void *, void *);
+    ((DestroyOptFn)(0x100019f70ULL + slide))(
+        addr,
+        (void *)(0x1033246f0ULL + slide),
+        (void *)(0x1026cfc30ULL + slide)
+    );
+}
+
 static void AMCPClearSlot(NSUInteger type, intptr_t slide) {
     if (type >= kAMCopyPasteCategoryCount) return;
     AMStyleClipSlot *slot = &gAMStyleSlots[type];
     if (slot->optElBuf) {
-        void *optMeta = AMCPGetOptElementMeta(slide);
-        if (optMeta) {
-            typedef void (*DestroyFn)(void *, void *);
-            ((DestroyFn)(0x1000199c0ULL + slide))(slot->optElBuf, optMeta);
-        }
+        AMCPDestroyOptElement(slot->optElBuf, slide);
         free(slot->optElBuf);
         slot->optElBuf = NULL;
     }
@@ -39526,7 +39540,7 @@ static BOOL AMCPCopyElementSnapshotForSelection(UIViewController * _Nullable con
                 if (requestedMask != 0) {
                     uint8_t *optSrc = (uint8_t *)calloc(1, std::max(elSize, optSize) + 32);
                     if (optSrc) {
-                        ((CopyFn)(0x100019e78ULL + slide))(elPtr, optSrc, elMeta);
+                        ((CopyFn)(0x100019e78ULL + slide))(elPtr, optSrc, (void *)(0x1003e0404ULL + slide));
                         storeEnumTag(optSrc, 0, 1, elMeta);
 
                         uint32_t copiedMask = 0;
@@ -39537,7 +39551,7 @@ static BOOL AMCPCopyElementSnapshotForSelection(UIViewController * _Nullable con
                             AMCPClearSlot(t, slide);
                             uint8_t *slotBuf = (uint8_t *)calloc(1, optSize + 32);
                             if (!slotBuf) continue;
-                            ((CopyFn)(0x100019e78ULL + slide))(optSrc, slotBuf, optMeta);
+                            AMCPCopyOptElement(optSrc, slotBuf, slide);
                             gAMStyleSlots[t].valid = YES;
                             gAMStyleSlots[t].selected = YES;
                             gAMStyleSlots[t].sourceId = targetId;
@@ -39569,7 +39583,7 @@ static BOOL AMCPCopyElementSnapshotForSelection(UIViewController * _Nullable con
                             }
                         }
 
-                        ((DestroyFn)(0x1000199c0ULL + slide))(optSrc, optMeta);
+                        AMCPDestroyOptElement(optSrc, slide);
                         free(optSrc);
                     }
                 } else {
@@ -39583,7 +39597,7 @@ static BOOL AMCPCopyElementSnapshotForSelection(UIViewController * _Nullable con
         }
     }
 
-    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, sceneMeta);
+    ((DestroyFn)(0x1000199c0ULL + slide))(sceneBuf, (void *)(0x1003c6b10ULL + slide));
     free(sceneBuf);
     AMSwiftRelease(holder, slide);
 
@@ -39648,8 +39662,6 @@ static BOOL AMCPPasteSlotsToSelection(UIViewController * _Nullable controlBarVC,
         return NO;
     }
 
-    typedef void (*CopyFn)(void *, void *, void *);
-    typedef void (*DestroyFn)(void *, void *);
     typedef void (*BridgeRetainFn)(void *);
     typedef void (*BridgeReleaseFn)(void *);
     typedef void (*BeginAccessFn)(void *, void *, uintptr_t, void *);
@@ -39668,7 +39680,7 @@ static BOOL AMCPPasteSlotsToSelection(UIViewController * _Nullable controlBarVC,
     void *elField = (uint8_t *)ls + elFieldOff;
     uint8_t accessBuf[0x30] = {};
     ((BeginAccessFn)(0x1025bb3f8ULL + slide))(elField, accessBuf, 0x0, NULL);
-    ((CopyFn)(0x100019e78ULL + slide))(elField, savedOpt, optMeta);
+    AMCPCopyOptElement(elField, savedOpt, slide);
     ((EndAccessFn)(0x1025bb560ULL + slide))(accessBuf);
 
     void *savedStyles = *(void **)((uint8_t *)ls + 0x10);
@@ -39724,7 +39736,7 @@ static BOOL AMCPPasteSlotsToSelection(UIViewController * _Nullable controlBarVC,
     ((BeginAccessFn)(0x1025bb3f8ULL + slide))(elField, rAccess, 0x21, NULL);
     ((AssignOptFn)(0x1006d2ef8ULL + slide))(savedOpt, elField);
     ((EndAccessFn)(0x1025bb560ULL + slide))(rAccess);
-    ((DestroyFn)(0x1000199c0ULL + slide))(savedOpt, optMeta);
+    AMCPDestroyOptElement(savedOpt, slide);
     free(savedOpt);
 
     void *curStyles = *(void **)((uint8_t *)ls + 0x10);
@@ -41057,7 +41069,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-2";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-3";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
