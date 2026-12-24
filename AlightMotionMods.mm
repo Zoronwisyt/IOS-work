@@ -29873,6 +29873,8 @@ static const void *kAMMPControlBarVCKey = &kAMMPControlBarVCKey;
 @end
 
 static void AMAttachMultiplayerToolbarButton(UIViewController *controlBarVC, UIButton *anchorBtn, UIStackView * _Nullable stack) {
+    (void)controlBarVC; (void)anchorBtn; (void)stack;
+    return; // Multiplayer toolbar button removed per user request
     if (!controlBarVC || !anchorBtn) return;
     if (objc_getAssociatedObject(controlBarVC, kAMMPControlBarBtnKey) != nil) return;
 
@@ -41069,7 +41071,7 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.23-3";
+                static NSString *const kAMModBuildVersion = @"2026.12.23-4";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
