@@ -11287,9 +11287,9 @@ static AMMultiParentEditContext gAMMultiParentCtx;
 static BOOL AMIsValidProjectHolder(void *h, intptr_t slide) {
     uintptr_t addr = (uintptr_t)h;
     if (addr <= 0x100000000ULL || addr >= 0x0000800000000000ULL || (addr & 7) != 0) return NO;
-    Class expected = (Class)(0x103332430ULL + (uintptr_t)slide);
-    if (addr == (uintptr_t)expected) return NO;
-    return object_getClass((__bridge id)h) == expected;
+    uintptr_t expectedAddr = (uintptr_t)(0x103332430ULL + (uintptr_t)slide);
+    if (addr == expectedAddr) return NO;
+    return ((uintptr_t)(__bridge void *)object_getClass((__bridge id)h)) == expectedAddr;
 }
 
 static void *AMSwiftWeakLoadHolder(id navVC, intptr_t slide) {
