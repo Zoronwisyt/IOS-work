@@ -20608,7 +20608,7 @@ static UICollectionViewCell *AMHook_editingPanelCellForItem(id self, SEL _cmd, U
 
 static NSInteger AMReadHolderNestedDepth(void *holder, intptr_t slide);
 static void AMNestedTimeRecordAtDepth(void *holder, NSInteger depth, int64_t timeMs, BOOL overwrite);
-static NSInteger gAMNestedLastDepth;
+static NSInteger gAMNestedLastDepth = 0;
 
 static void AMHook_editingPanelDidSelectItem(id self, SEL _cmd, UICollectionView *cv, NSIndexPath *indexPath) {
     {
@@ -38754,7 +38754,6 @@ static void AMSyncCompositionFromElement(void *holder, uint64_t editedElId, intp
 static uintptr_t gAMNestedTimeHolder = 0;
 static int64_t gAMNestedSavedTimes[64] = {0};
 static BOOL gAMNestedSavedValid[64] = {NO};
-static NSInteger gAMNestedLastDepth = 0;
 static uint64_t gAMNestedRestoreGen = 0;
 static IMP gOrigEditNavNestedNumItems = NULL;
 
