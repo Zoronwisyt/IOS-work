@@ -53,7 +53,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.25-3";
+static NSString *const kAMModBuildVersion = @"2026.12.25-4";
 static NSString *const kAMTweaksDisabledKey = @"AMModTweaksDisabled";
 static BOOL gAMTweaksDisabled = NO;
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
