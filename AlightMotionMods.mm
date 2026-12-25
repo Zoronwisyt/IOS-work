@@ -50,7 +50,9 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.24-10";
+static NSString *const kAMModBuildVersion = @"2026.12.24-11";
+static NSString *const kAMTweaksDisabledKey = @"AMModTweaksDisabled";
+static BOOL gAMTweaksDisabled = NO;
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
 static NSString *const kAMPreviewAdaptiveKey = @"AMModPreviewAdaptiveMode";
 static NSString *const kAMPreviewAdaptiveDefaultV2Key = @"AMModPreviewAdaptiveDefaultV2";
@@ -13376,6 +13378,288 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
 }
 
 // ============================================================================
+// FigCraft Home Page Tweaks / Safe Mode Toggle Modal
+// ============================================================================
+
+@interface AMTweaksToggleModalVC : UIViewController
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIView *statusDot;
+@property (nonatomic, strong) UILabel *statusBannerLabel;
+@property (nonatomic, strong) UIView *statusBannerView;
+@property (nonatomic, strong) UISwitch *toggleSwitch;
+@property (nonatomic, strong) UIButton *cancelButton;
+@property (nonatomic, strong) UIButton *saveRestartButton;
+@end
+
+@implementation AMTweaksToggleModalVC
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        self.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    }
+    return self;
+}
+
+static UIColor *AMTweaksAmberColor(void) {
+    return [UIColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0]; // #F59E0B
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.58];
+
+    UIControl *backdrop = [[UIControl alloc] init];
+    backdrop.translatesAutoresizingMaskIntoConstraints = NO;
+    [backdrop addTarget:self action:@selector(onTapCancel) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:backdrop];
+
+    // FigCraft Card
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = AMSurfaceColor();
+    card.layer.cornerRadius = 18.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = AMBorderColor().CGColor;
+    card.layer.shadowColor = [UIColor blackColor].CGColor;
+    card.layer.shadowOpacity = 0.42;
+    card.layer.shadowRadius = 20.0;
+    card.layer.shadowOffset = CGSizeMake(0.0, 8.0);
+    [self.view addSubview:card];
+    self.cardView = card;
+
+    BOOL tweaksCurrentlyOn = !gAMTweaksDisabled;
+    UIColor *activeAccent = tweaksCurrentlyOn ? AMAccentGreenColor() : AMTweaksAmberColor();
+
+    // Header row: status dot + title + build pill
+    UIView *dot = [[UIView alloc] init];
+    dot.translatesAutoresizingMaskIntoConstraints = NO;
+    dot.backgroundColor = activeAccent;
+    dot.layer.cornerRadius = 4.0;
+    [card addSubview:dot];
+    self.statusDot = dot;
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.text = @"Rock Motion Tweaks";
+    titleLabel.font = AMThemeFont(16.0, UIFontWeightBold);
+    titleLabel.textColor = [UIColor colorWithWhite:0.95 alpha:1.0];
+    [card addSubview:titleLabel];
+
+    UIView *buildPill = [[UIView alloc] init];
+    buildPill.translatesAutoresizingMaskIntoConstraints = NO;
+    buildPill.backgroundColor = AMInputSurfaceColor();
+    buildPill.layer.cornerRadius = 6.0;
+    [card addSubview:buildPill];
+
+    UILabel *buildLabel = [[UILabel alloc] init];
+    buildLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    buildLabel.text = kAMModBuildVersion;
+    buildLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    buildLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    [buildPill addSubview:buildLabel];
+
+    // Status banner
+    UIView *banner = [[UIView alloc] init];
+    banner.translatesAutoresizingMaskIntoConstraints = NO;
+    banner.backgroundColor = AMInputSurfaceColor();
+    banner.layer.cornerRadius = 12.0;
+    banner.layer.borderWidth = 1.0;
+    banner.layer.borderColor = [activeAccent colorWithAlphaComponent:0.35].CGColor;
+    [card addSubview:banner];
+    self.statusBannerView = banner;
+
+    UILabel *bannerLabel = [[UILabel alloc] init];
+    bannerLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    bannerLabel.numberOfLines = 0;
+    bannerLabel.font = AMThemeFont(12.0, UIFontWeightMedium);
+    bannerLabel.textColor = [UIColor colorWithWhite:0.90 alpha:1.0];
+    bannerLabel.text = tweaksCurrentlyOn
+        ? @"Active — All runtime tweaks, UI mods, and Metal hooks are running."
+        : @"Safe Mode — All runtime tweaks, swizzles, and Metal hooks are OFF.";
+    [banner addSubview:bannerLabel];
+    self.statusBannerLabel = bannerLabel;
+
+    // Master switch row
+    UIView *switchRow = [[UIView alloc] init];
+    switchRow.translatesAutoresizingMaskIntoConstraints = NO;
+    switchRow.backgroundColor = AMInputSurfaceColor();
+    switchRow.layer.cornerRadius = 12.0;
+    [card addSubview:switchRow];
+
+    UILabel *switchTitle = [[UILabel alloc] init];
+    switchTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    switchTitle.text = @"Enable Tweaks";
+    switchTitle.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    switchTitle.textColor = [UIColor colorWithWhite:0.95 alpha:1.0];
+    [switchRow addSubview:switchTitle];
+
+    UILabel *switchSubtitle = [[UILabel alloc] init];
+    switchSubtitle.translatesAutoresizingMaskIntoConstraints = NO;
+    switchSubtitle.text = @"App restart required to apply";
+    switchSubtitle.font = AMThemeFont(11.5, UIFontWeightRegular);
+    switchSubtitle.textColor = [UIColor colorWithWhite:0.60 alpha:1.0];
+    [switchRow addSubview:switchSubtitle];
+
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    sw.on = tweaksCurrentlyOn;
+    sw.onTintColor = AMAccentGreenColor();
+    [sw addTarget:self action:@selector(onSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [switchRow addSubview:sw];
+    self.toggleSwitch = sw;
+
+    // Footer note
+    UILabel *footerLabel = [[UILabel alloc] init];
+    footerLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    footerLabel.numberOfLines = 0;
+    footerLabel.text = @"Note: Static binary patches stay in the IPA; this toggles all runtime dylib hooks.";
+    footerLabel.font = AMThemeFont(11.0, UIFontWeightRegular);
+    footerLabel.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    [card addSubview:footerLabel];
+
+    // Buttons row
+    UIButton *cancelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    cancelBtn.backgroundColor = AMInputSurfaceColor();
+    cancelBtn.layer.cornerRadius = 12.0;
+    [cancelBtn setTitle:@"Cancel" forState:UIControlStateNormal];
+    [cancelBtn setTitleColor:[UIColor colorWithWhite:0.90 alpha:1.0] forState:UIControlStateNormal];
+    cancelBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
+    [cancelBtn addTarget:self action:@selector(onTapCancel) forControlEvents:UIControlEventTouchUpInside];
+    self.cancelButton = cancelBtn;
+
+    UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    saveBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    saveBtn.layer.cornerRadius = 12.0;
+    [saveBtn setTitle:@"Save & Restart" forState:UIControlStateNormal];
+    [saveBtn setTitleColor:[UIColor colorWithWhite:0.08 alpha:1.0] forState:UIControlStateNormal];
+    saveBtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightBold);
+    [saveBtn addTarget:self action:@selector(onTapSaveAndRestart) forControlEvents:UIControlEventTouchUpInside];
+    self.saveRestartButton = saveBtn;
+
+    UIStackView *buttonStack = [[UIStackView alloc] initWithArrangedSubviews:@[cancelBtn, saveBtn]];
+    buttonStack.translatesAutoresizingMaskIntoConstraints = NO;
+    buttonStack.axis = UILayoutConstraintAxisHorizontal;
+    buttonStack.distribution = UIStackViewDistributionFillEqually;
+    buttonStack.spacing = 10.0;
+    [card addSubview:buttonStack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [backdrop.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [backdrop.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [backdrop.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [backdrop.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:312.0],
+
+        [dot.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18.0],
+        [dot.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [dot.widthAnchor constraintEqualToConstant:8.0],
+        [dot.heightAnchor constraintEqualToConstant:8.0],
+
+        [titleLabel.topAnchor constraintEqualToAnchor:card.topAnchor constant:18.0],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:8.0],
+        [titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:buildPill.leadingAnchor constant:-8.0],
+
+        [buildPill.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [buildPill.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18.0],
+
+        [buildLabel.topAnchor constraintEqualToAnchor:buildPill.topAnchor constant:4.0],
+        [buildLabel.bottomAnchor constraintEqualToAnchor:buildPill.bottomAnchor constant:-4.0],
+        [buildLabel.leadingAnchor constraintEqualToAnchor:buildPill.leadingAnchor constant:7.0],
+        [buildLabel.trailingAnchor constraintEqualToAnchor:buildPill.trailingAnchor constant:-7.0],
+
+        [banner.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:14.0],
+        [banner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+        [banner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+
+        [bannerLabel.topAnchor constraintEqualToAnchor:banner.topAnchor constant:10.0],
+        [bannerLabel.bottomAnchor constraintEqualToAnchor:banner.bottomAnchor constant:-10.0],
+        [bannerLabel.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor constant:12.0],
+        [bannerLabel.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor constant:-12.0],
+
+        [switchRow.topAnchor constraintEqualToAnchor:banner.bottomAnchor constant:12.0],
+        [switchRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+        [switchRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+
+        [switchTitle.topAnchor constraintEqualToAnchor:switchRow.topAnchor constant:12.0],
+        [switchTitle.leadingAnchor constraintEqualToAnchor:switchRow.leadingAnchor constant:14.0],
+        [switchTitle.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+
+        [switchSubtitle.topAnchor constraintEqualToAnchor:switchTitle.bottomAnchor constant:2.0],
+        [switchSubtitle.leadingAnchor constraintEqualToAnchor:switchTitle.leadingAnchor],
+        [switchSubtitle.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+        [switchSubtitle.bottomAnchor constraintEqualToAnchor:switchRow.bottomAnchor constant:-12.0],
+
+        [sw.centerYAnchor constraintEqualToAnchor:switchRow.centerYAnchor],
+        [sw.trailingAnchor constraintEqualToAnchor:switchRow.trailingAnchor constant:-12.0],
+
+        [footerLabel.topAnchor constraintEqualToAnchor:switchRow.bottomAnchor constant:12.0],
+        [footerLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18.0],
+        [footerLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18.0],
+
+        [buttonStack.topAnchor constraintEqualToAnchor:footerLabel.bottomAnchor constant:16.0],
+        [buttonStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+        [buttonStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+        [buttonStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16.0],
+        [cancelBtn.heightAnchor constraintEqualToConstant:42.0],
+        [saveBtn.heightAnchor constraintEqualToConstant:42.0],
+    ]];
+
+    [self updateActionButtonState];
+}
+
+- (void)updateActionButtonState {
+    BOOL currentOn = !gAMTweaksDisabled;
+    BOOL desiredOn = self.toggleSwitch.isOn;
+    BOOL changed = (desiredOn != currentOn);
+    self.saveRestartButton.enabled = changed;
+    if (!changed) {
+        self.saveRestartButton.backgroundColor = [UIColor colorWithWhite:0.35 alpha:0.45];
+        [self.saveRestartButton setTitleColor:[UIColor colorWithWhite:0.75 alpha:0.6] forState:UIControlStateNormal];
+        self.saveRestartButton.alpha = 0.65;
+    } else if (desiredOn) {
+        self.saveRestartButton.backgroundColor = AMAccentGreenColor();
+        [self.saveRestartButton setTitleColor:[UIColor colorWithWhite:0.06 alpha:1.0] forState:UIControlStateNormal];
+        self.saveRestartButton.alpha = 1.0;
+    } else {
+        self.saveRestartButton.backgroundColor = AMTweaksAmberColor();
+        [self.saveRestartButton setTitleColor:[UIColor colorWithWhite:0.06 alpha:1.0] forState:UIControlStateNormal];
+        self.saveRestartButton.alpha = 1.0;
+    }
+}
+
+- (void)onSwitchChanged:(__unused UISwitch *)sender {
+    [self updateActionButtonState];
+}
+
+- (void)onTapCancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)onTapSaveAndRestart {
+    BOOL disableTweaks = !self.toggleSwitch.isOn;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:disableTweaks forKey:kAMTweaksDisabledKey];
+    [ud synchronize];
+
+    self.toggleSwitch.enabled = NO;
+    self.cancelButton.enabled = NO;
+    self.saveRestartButton.enabled = NO;
+    [self.saveRestartButton setTitle:@"Restarting..." forState:UIControlStateNormal];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        exit(0);
+    });
+}
+
+@end
+
+// ============================================================================
 // Unified Homepage Overlay Manager (Search, Import, Backup, + Folder, Inline Folders, Assign)
 // ============================================================================
 
@@ -13383,6 +13667,7 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
 @property (nonatomic, strong, nullable) UIButton *searchButton;
 @property (nonatomic, strong, nullable) UIButton *importProjectsButton;
 @property (nonatomic, strong, nullable) UIButton *backupButton;
+@property (nonatomic, strong, nullable) UIButton *tweaksButton;
 @property (nonatomic, strong, nullable) UIButton *foldersButton;
 @property (nonatomic, strong, nullable) UIButton *assignFolderButton;
 @property (nonatomic, strong, nullable) AMHomepageFoldersInlineView *inlineFoldersView;
@@ -13525,7 +13810,37 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
     });
 }
 
+- (void)ensureTweaksButtonInHostView:(UIView *)hostView {
+    if (!self.tweaksButton) {
+        UIButton *tbtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        tbtn.accessibilityLabel = gAMTweaksDisabled ? @"Rock Motion Tweaks (Safe Mode)" : @"Rock Motion Tweaks";
+        if (gAMTweaksDisabled) {
+            tbtn.backgroundColor = [UIColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:0.18];
+            tbtn.tintColor = [UIColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0];
+            tbtn.layer.borderColor = [UIColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:0.55].CGColor;
+        } else {
+            tbtn.backgroundColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08];
+            tbtn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0];
+            tbtn.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
+        }
+        tbtn.layer.cornerRadius = 16.0;
+        tbtn.layer.borderWidth = 0.5;
+        if (@available(iOS 13.0, *)) {
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightSemibold];
+            NSString *sym = gAMTweaksDisabled ? @"power" : @"slider.horizontal.3";
+            [tbtn setImage:[UIImage systemImageNamed:sym withConfiguration:cfg] forState:UIControlStateNormal];
+        } else {
+            [tbtn setTitle:(gAMTweaksDisabled ? @"!" : @"T") forState:UIControlStateNormal];
+        }
+        [tbtn addTarget:self action:@selector(onTapTweaks) forControlEvents:UIControlEventTouchUpInside];
+        self.tweaksButton = tbtn;
+    }
+    if (self.tweaksButton.superview != hostView) [hostView addSubview:self.tweaksButton];
+    [hostView bringSubviewToFront:self.tweaksButton];
+}
+
 - (void)ensureButtonsInHostView:(UIView *)hostView {
+    [self ensureTweaksButtonInHostView:hostView];
     if (!self.searchButton) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
         btn.accessibilityLabel = @"Search Projects";
@@ -13631,13 +13946,48 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
         self.inlineFoldersView = [[AMHomepageFoldersInlineView alloc] initWithFrame:CGRectZero];
     }
 
-    for (UIView *v in @[self.inlineFoldersView, self.backupButton, self.importProjectsButton, self.searchButton, self.foldersButton, self.assignFolderButton]) {
+    for (UIView *v in @[self.inlineFoldersView, self.backupButton, self.tweaksButton, self.importProjectsButton, self.searchButton, self.foldersButton, self.assignFolderButton]) {
         if (v.superview != hostView) [hostView addSubview:v];
         [hostView bringSubviewToFront:v];
     }
 }
 
 - (void)tick {
+    if (gAMTweaksDisabled) {
+        UIWindow *win = AMKeyWindow();
+        if (!win) return;
+        BOOL inEditor = (win.rootViewController != nil) && AMVCTreeContainsEditor(win.rootViewController, 0);
+        gAMInProjectEditor = inEditor;
+        self.searchButton.hidden = YES;
+        self.importProjectsButton.hidden = YES;
+        self.backupButton.hidden = YES;
+        self.foldersButton.hidden = YES;
+        self.assignFolderButton.hidden = YES;
+        self.inlineFoldersView.hidden = YES;
+        if (!AMIsOnHomepage(win)) {
+            [self setPollInterval:(inEditor ? 1.50 : 0.75)];
+            self.tweaksButton.hidden = YES;
+            return;
+        }
+        [self setPollInterval:0.75];
+        UIViewController *mainVC = AMFindMainVCInHierarchy(win.rootViewController, 0);
+        if (!mainVC || !mainVC.isViewLoaded || mainVC.view.window != win) {
+            self.tweaksButton.hidden = YES;
+            return;
+        }
+        if (AMHomepageModalCovering(win, mainVC)) {
+            return;
+        }
+        UIView *hostView = mainVC.view;
+        [self ensureTweaksButtonInHostView:hostView];
+        CGFloat size = 32.0;
+        CGFloat sy = win.safeAreaInsets.top + 9.0;
+        CGFloat tx = 50.0;
+        self.tweaksButton.frame = [hostView convertRect:CGRectMake(tx, sy, size, size) fromView:win];
+        self.tweaksButton.hidden = NO;
+        return;
+    }
+
     if (gAMInProjectEditor && !gAMPreviewPlayerPaused) return;
     UIWindow *win = AMKeyWindow();
     if (!win) return;
@@ -13648,6 +13998,7 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
         self.searchButton.hidden = YES;
         self.importProjectsButton.hidden = YES;
         self.backupButton.hidden = YES;
+        self.tweaksButton.hidden = YES;
         self.foldersButton.hidden = YES;
         self.assignFolderButton.hidden = YES;
         self.inlineFoldersView.hidden = YES;
@@ -13680,6 +14031,7 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
         self.searchButton.hidden = YES;
         self.importProjectsButton.hidden = YES;
         self.backupButton.hidden = YES;
+        self.tweaksButton.hidden = YES;
         self.foldersButton.hidden = YES;
         self.inlineFoldersView.hidden = YES;
 
@@ -13714,6 +14066,10 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
     self.backupButton.frame = [hostView convertRect:CGRectMake(bx, sy, size, size) fromView:win];
     self.backupButton.hidden = NO;
 
+    CGFloat tx = bx + size + 6.0;
+    self.tweaksButton.frame = [hostView convertRect:CGRectMake(tx, sy, size, size) fromView:win];
+    self.tweaksButton.hidden = NO;
+
     if (probe.hasYourProjects) {
         CGFloat midY = CGRectGetMidY(probe.yourProjectsFrame);
         CGFloat midX = CGRectGetMidX(probe.yourProjectsFrame);
@@ -13745,6 +14101,15 @@ static void AMPresentBackupVaultFromVC(UIViewController *vc) {
         self.foldersButton.hidden = YES;
         self.inlineFoldersView.hidden = YES;
     }
+}
+
+- (void)onTapTweaks {
+    UIWindow *win = AMKeyWindow();
+    UIViewController *topVC = win.rootViewController;
+    while (topVC.presentedViewController) topVC = topVC.presentedViewController;
+    if (!topVC) return;
+    AMTweaksToggleModalVC *vc = [[AMTweaksToggleModalVC alloc] init];
+    [topVC presentViewController:vc animated:YES completion:nil];
 }
 
 - (void)onTapSearch {
@@ -45626,10 +45991,16 @@ static UIButton * _Nullable AMAttachCopyPasteToolbarButton(UIViewController *con
 
 __attribute__((constructor))
 static void AlightMotionModsInit(void) {
+    NSUserDefaults *initUD = [NSUserDefaults standardUserDefaults];
+    gAMTweaksDisabled = [initUD boolForKey:kAMTweaksDisabledKey];
+    if (gAMTweaksDisabled) {
+        [[AMHomepageSearchOverlayManager shared] start];
+        return;
+    }
+
     @autoreleasepool {
         AMMPMigrateLegacyXMLFiles();
     }
-    NSUserDefaults *initUD = [NSUserDefaults standardUserDefaults];
     NSInteger saved = [initUD integerForKey:kAMPreviewQualityKey];
     if (saved >= 1 && saved <= 4) {
         gPreviewDivisor = saved;
