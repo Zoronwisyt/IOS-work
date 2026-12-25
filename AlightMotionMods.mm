@@ -38,11 +38,13 @@
 #import <math.h>
 #import <stdint.h>
 #import <stdlib.h>
+#import <stdio.h>
 #import <dlfcn.h>
 #import <sys/xattr.h>
 #import <mach-o/dyld.h>
 #import <time.h>
 
+static NSString *const kAMModBuildVersion = @"2026.12.24-6";
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
 static NSString *const kAMPreviewAdaptiveKey = @"AMModPreviewAdaptiveMode";
 static NSInteger gPreviewDivisor = 1; // 1=Full, 2=Half, 3=Third, 4=Quarter
@@ -236,7 +238,10 @@ static NSHashTable<CADisplayLink *> *gAMTrackedDisplayLinks = nil;
 static thread_local int gAMInMTKLoaderDepth = 0;
 
 static const void *kAMShaderLibTagKey = &kAMShaderLibTagKey;
+static const void *kAMShaderLibContentHashKey = &kAMShaderLibContentHashKey;
 static const void *kAMShaderFuncTagKey = &kAMShaderFuncTagKey;
+static const void *kAMShaderFuncNameKey = &kAMShaderFuncNameKey;
+static const void *kAMShaderFuncLibHashKey = &kAMShaderFuncLibHashKey;
 static const void *kAMShaderLibFuncCacheKey = &kAMShaderLibFuncCacheKey;
 
 static IMP gOrigAVPlayerSetRate = NULL;
@@ -244,9 +249,11 @@ static IMP gOrigAVPlayerPlay = NULL;
 static IMP gOrigAVPlayerPause = NULL;
 static IMP gOrigAVPlayerPlayAtRate = NULL;
 static IMP gOrigCADisplayLinkWithTarget = NULL;
+static IMP gOrigMTLNewDefaultLib = NULL;
 static IMP gOrigMTLNewLibSync = NULL;
 static IMP gOrigMTLNewLibAsync = NULL;
 static IMP gOrigMTLNewRenderPipelineSync = NULL;
+static IMP gOrigMTLNewRenderPipelineAsync = NULL;
 static IMP gOrigMTLNewComputePipelineSync = NULL;
 static IMP gOrigMTLNewSamplerState = NULL;
 static IMP gOrigMTLNewCommandQueue = NULL;
@@ -254,6 +261,20 @@ static IMP gOrigMTLNewTextureWithDesc = NULL;
 static IMP gOrigMTLNewBufferWithBytes = NULL;
 static IMP gOrigMTLNewBufferWithLength = NULL;
 static IMP gOrigMTKNewTexCGImage = NULL;
+
+// Forward declarations for on-device MTLBinaryArchive cache & project-scoped shader prewarming
+static intptr_t AMMainBinarySlide(void);
+static NSString *AMPreviewShaderContentHash(NSString *source, MTLCompileOptions *options);
+static void AMRegisterShaderSourceForPrewarm(NSString *contentHash, NSString *devLibKey, NSString *source, MTLCompileOptions *options);
+static id AMGetLoadedManagedBinaryArchiveNoInit(void);
+static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev);
+static BOOL AMDescriptorHasForeignBinaryArchives(MTLRenderPipelineDescriptor *desc);
+static void AMScheduleAddPSOToBinaryArchive(id archive, MTLRenderPipelineDescriptor *desc, NSString *cacheKey);
+static void AMFlushManagedBinaryArchiveNow(BOOL synchronous);
+static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc, NSString *ramCacheKey);
+static void AMProjectPrewarmCancel(BOOL hideHUD);
+static void AMFlushActiveProjectManifestNow(void);
+static void AMInstallProjectShaderPrewarmHooks(void);
 
 static os_unfair_lock gAMSwizzledLibLock = OS_UNFAIR_LOCK_INIT;
 static Class gAMSwizzledLibClasses[8] = {};
@@ -378,6 +399,38 @@ static void AMConfigurePreviewPlaybackItem(AVPlayer *player, AVPlayerItem *item)
     } @catch (__unused NSException *ex) {}
 }
 
+static NSString *AMPreviewShaderContentHash(NSString *source, MTLCompileOptions *options) {
+    if (!source.length) return nil;
+    NSMutableString *sig = [NSMutableString stringWithCapacity:source.length + 128];
+    [sig appendString:source];
+    [sig appendString:@"|fm:"];
+    BOOL fm = options ? options.fastMathEnabled : YES;
+    [sig appendString:fm ? @"1" : @"0"];
+    [sig appendFormat:@"|lv:%lu", (unsigned long)(options ? options.languageVersion : 0)];
+    if (options && [options respondsToSelector:@selector(preserveInvariance)]) {
+        BOOL pi = ((BOOL (*)(id, SEL))objc_msgSend)(options, @selector(preserveInvariance));
+        [sig appendString:pi ? @"|pi:1" : @"|pi:0"];
+    }
+    if (options && options.preprocessorMacros.count > 0) {
+        NSArray<NSString *> *keys = [[options.preprocessorMacros allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in keys) {
+            [sig appendFormat:@"|%@=%@", k, options.preprocessorMacros[k]];
+        }
+    }
+    NSData *utf8 = [sig dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8) return nil;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(utf8.bytes, (CC_LONG)utf8.length, digest);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    static const char kHex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
+        hex[i * 2 + 1] = kHex[digest[i] & 0xF];
+    }
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    return [NSString stringWithUTF8String:hex];
+}
+
 static NSString *AMPreviewShaderCacheKey(id dev, NSString *source, MTLCompileOptions *options) {
     if (!source.length) return nil;
     NSMutableString *sig = [NSMutableString stringWithCapacity:source.length + 144];
@@ -452,10 +505,21 @@ static id<MTLFunction> AMHook_mtlNewFunctionWithName(id self, SEL _cmd, NSString
     if (fn && name.length > 0) {
         @try {
             NSString *libTag = objc_getAssociatedObject(self, kAMShaderLibTagKey);
-            NSString *fnTag = libTag.length > 0
-                ? [NSString stringWithFormat:@"%@:%@", libTag, name]
-                : [NSString stringWithFormat:@"def:%lx:%@", (unsigned long)(uintptr_t)(__bridge void *)self, name];
+            NSString *libContentHash = objc_getAssociatedObject(self, kAMShaderLibContentHashKey);
+            NSString *fnTag = nil;
+            if (libTag.length > 0) {
+                fnTag = [NSString stringWithFormat:@"%@:%@", libTag, name];
+            } else if ([libContentHash isEqualToString:@"__default__"] && [self respondsToSelector:@selector(device)]) {
+                id<MTLDevice> d = ((id<MTLLibrary>)self).device;
+                fnTag = [NSString stringWithFormat:@"def:%lx:%@", (unsigned long)(uintptr_t)(__bridge void *)d, name];
+            } else {
+                fnTag = [NSString stringWithFormat:@"def:%lx:%@", (unsigned long)(uintptr_t)(__bridge void *)self, name];
+            }
             objc_setAssociatedObject(fn, kAMShaderFuncTagKey, fnTag, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            objc_setAssociatedObject(fn, kAMShaderFuncNameKey, name, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            if (libContentHash.length > 0) {
+                objc_setAssociatedObject(fn, kAMShaderFuncLibHashKey, libContentHash, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            }
             AMCustomShaderPropagateFunctionTag(self, fn);
 
             os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
@@ -474,6 +538,20 @@ static id<MTLFunction> AMHook_mtlNewFunctionWithName(id self, SEL _cmd, NSString
         } @catch (__unused NSException *ex) {}
     }
     return fn;
+}
+
+typedef id<MTLLibrary> (*AMOrigMTLNewDefaultLibFn)(id, SEL) NS_RETURNS_RETAINED;
+static id<MTLLibrary> AMHook_mtlNewDefaultLibrary(id self, SEL _cmd) NS_RETURNS_RETAINED {
+    id<MTLLibrary> defLib = gOrigMTLNewDefaultLib
+        ? ((AMOrigMTLNewDefaultLibFn)gOrigMTLNewDefaultLib)(self, _cmd)
+        : nil;
+    if (defLib) {
+        @try {
+            AMEnsureMTLLibraryClassHooked(defLib);
+            objc_setAssociatedObject(defLib, kAMShaderLibContentHashKey, @"__default__", OBJC_ASSOCIATION_COPY_NONATOMIC);
+        } @catch (__unused NSException *ex) {}
+    }
+    return defLib;
 }
 
 static void AMEnsureMTLLibraryClassHooked(id<MTLLibrary> lib) {
@@ -499,6 +577,7 @@ static void AMEnsureMTLLibraryClassHooked(id<MTLLibrary> lib) {
 typedef id<MTLLibrary> (*AMOrigMTLNewLibSyncFn)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
 static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, NSError **error) NS_RETURNS_RETAINED {
     NSString *key = nil;
+    NSString *contentHash = nil;
     uint8_t customKind = 0;
     if (source.length > 0) {
         if ([source containsString:@"amDeepGlowFastMagic"]) customKind = 1;
@@ -513,6 +592,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
     if (gAMPreviewShaderLibCache && source.length > 0) {
         @try {
             key = AMPreviewShaderCacheKey(self, source, options);
+            contentHash = AMPreviewShaderContentHash(source, options);
             if (key) {
                 id<MTLLibrary> cached = nil;
                 os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
@@ -527,6 +607,10 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
                 }
                 if (cached) {
                     if (customKind != 0) AMCustomShaderTagLibrary(cached, customKind);
+                    if (contentHash.length > 0) {
+                        objc_setAssociatedObject(cached, kAMShaderLibContentHashKey, contentHash, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                        AMRegisterShaderSourceForPrewarm(contentHash, key, source, options);
+                    }
                     return cached;
                 }
             }
@@ -545,6 +629,10 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
         @try {
             AMEnsureMTLLibraryClassHooked(lib);
             objc_setAssociatedObject(lib, kAMShaderLibTagKey, key, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            if (contentHash.length > 0) {
+                objc_setAssociatedObject(lib, kAMShaderLibContentHashKey, contentHash, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                AMRegisterShaderSourceForPrewarm(contentHash, key, source, options);
+            }
             os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
             @try {
                 [gAMPreviewShaderLibCache setObject:lib forKey:key];
@@ -558,6 +646,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
 
 static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, MTLNewLibraryCompletionHandler completionHandler) {
     NSString *key = nil;
+    NSString *contentHash = nil;
     uint8_t customKind = 0;
     if (source.length > 0) {
         if ([source containsString:@"amDeepGlowFastMagic"]) customKind = 1;
@@ -572,6 +661,7 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
     if (gAMPreviewShaderLibCache && source.length > 0) {
         @try {
             key = AMPreviewShaderCacheKey(self, source, options);
+            contentHash = AMPreviewShaderContentHash(source, options);
             if (key) {
                 id<MTLLibrary> cached = nil;
                 os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
@@ -586,6 +676,10 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
                 }
                 if (cached) {
                     if (customKind != 0) AMCustomShaderTagLibrary(cached, customKind);
+                    if (contentHash.length > 0) {
+                        objc_setAssociatedObject(cached, kAMShaderLibContentHashKey, contentHash, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                        AMRegisterShaderSourceForPrewarm(contentHash, key, source, options);
+                    }
                     if (completionHandler) {
                         completionHandler(cached, nil);
                     }
@@ -599,6 +693,9 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
     MTLNewLibraryCompletionHandler wrapped = completionHandler;
     if (key && gAMPreviewShaderLibCache) {
         NSString *capturedKey = [key copy];
+        NSString *capturedHash = [contentHash copy];
+        NSString *capturedSrc = [source copy];
+        MTLCompileOptions *capturedOpts = options ? [options copy] : nil;
         wrapped = ^(id<MTLLibrary> lib, NSError *err) {
             if (lib && !err && customKind != 0) {
                 AMCustomShaderTagLibrary(lib, customKind);
@@ -607,6 +704,10 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
                 @try {
                     AMEnsureMTLLibraryClassHooked(lib);
                     objc_setAssociatedObject(lib, kAMShaderLibTagKey, capturedKey, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                    if (capturedHash.length > 0) {
+                        objc_setAssociatedObject(lib, kAMShaderLibContentHashKey, capturedHash, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                        AMRegisterShaderSourceForPrewarm(capturedHash, capturedKey, capturedSrc, capturedOpts);
+                    }
                     os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
                     @try {
                         [gAMPreviewShaderLibCache setObject:lib forKey:capturedKey];
@@ -640,10 +741,7 @@ static NSString *AMRenderPipelineCacheKey(id dev, MTLRenderPipelineDescriptor *d
     if (!vf || !ff) return nil;
     if (desc.vertexDescriptor != nil) return nil;
     if (desc.supportIndirectCommandBuffers) return nil;
-    if ([desc respondsToSelector:@selector(binaryArchives)]) {
-        NSArray *ba = desc.binaryArchives;
-        if (ba.count > 0) return nil;
-    }
+    if (AMDescriptorHasForeignBinaryArchives(desc)) return nil;
     if (@available(iOS 15.0, *)) {
         if ([desc respondsToSelector:@selector(vertexLinkedFunctions)] && desc.vertexLinkedFunctions != nil) return nil;
         if ([desc respondsToSelector:@selector(fragmentLinkedFunctions)] && desc.fragmentLinkedFunctions != nil) return nil;
@@ -709,6 +807,7 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
                 }
                 if (cached) {
                     AMCustomShaderRegisterRenderPSO(desc, cached);
+                    AMRecordProjectShaderPSOIfEditing(desc, key);
                     return cached;
                 }
             }
@@ -716,9 +815,40 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
             key = nil;
         }
     }
-    id<MTLRenderPipelineState> rps = gOrigMTLNewRenderPipelineSync
-        ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, desc, error)
-        : nil;
+
+    BOOL canUseManagedArchive = (desc != nil && key.length > 0 && !AMDescriptorHasForeignBinaryArchives(desc));
+    id managedArchive = nil;
+    id<MTLRenderPipelineState> rps = nil;
+
+    if (canUseManagedArchive) {
+        @try {
+            if (@available(iOS 14.0, *)) {
+                if ([desc respondsToSelector:@selector(setBinaryArchives:)]) {
+                    managedArchive = AMEnsureManagedBinaryArchiveForDevice((id<MTLDevice>)self);
+                    if (managedArchive) {
+                        MTLRenderPipelineDescriptor *compileDesc = [desc copy];
+                        compileDesc.binaryArchives = @[managedArchive];
+                        NSError *archErr = nil;
+                        rps = gOrigMTLNewRenderPipelineSync
+                            ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, compileDesc, error ? error : &archErr)
+                            : nil;
+                        if (!rps) {
+                            if (error) *error = nil;
+                        }
+                    }
+                }
+            }
+        } @catch (__unused NSException *ex) {
+            rps = nil;
+        }
+    }
+
+    if (!rps) {
+        rps = gOrigMTLNewRenderPipelineSync
+            ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, desc, error)
+            : nil;
+    }
+
     if (rps && desc) {
         AMCustomShaderRegisterRenderPSO(desc, rps);
     }
@@ -730,9 +860,118 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
             } @finally {
                 os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
             }
+            AMRecordProjectShaderPSOIfEditing(desc, key);
+            if (managedArchive) {
+                AMScheduleAddPSOToBinaryArchive(managedArchive, desc, key);
+            }
         } @catch (__unused NSException *ex) {}
     }
     return rps;
+}
+
+typedef void (*AMOrigMTLNewRPSAsyncFn)(id, SEL, MTLRenderPipelineDescriptor *, MTLNewRenderPipelineStateCompletionHandler);
+static void AMHook_mtlNewRenderPipelineAsync(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, MTLNewRenderPipelineStateCompletionHandler completionHandler) {
+    NSString *key = nil;
+    if (gAMPreviewPipelineCache && desc) {
+        @try {
+            key = AMRenderPipelineCacheKey(self, desc);
+            if (key) {
+                id<MTLRenderPipelineState> cached = nil;
+                os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+                @try {
+                    cached = [gAMPreviewPipelineCache objectForKey:key];
+                } @finally {
+                    os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+                }
+                if (cached) {
+                    AMCustomShaderRegisterRenderPSO(desc, cached);
+                    AMRecordProjectShaderPSOIfEditing(desc, key);
+                    if (completionHandler) {
+                        completionHandler(cached, nil);
+                    }
+                    return;
+                }
+            }
+        } @catch (__unused NSException *ex) {
+            key = nil;
+        }
+    }
+
+    MTLRenderPipelineDescriptor *compileDesc = desc;
+    id managedArchive = nil;
+    BOOL usedManagedArchive = NO;
+    if (desc && key.length > 0 && !AMDescriptorHasForeignBinaryArchives(desc)) {
+        @try {
+            if (@available(iOS 14.0, *)) {
+                if ([desc respondsToSelector:@selector(setBinaryArchives:)]) {
+                    managedArchive = AMEnsureManagedBinaryArchiveForDevice((id<MTLDevice>)self);
+                    if (managedArchive) {
+                        MTLRenderPipelineDescriptor *copied = [desc copy];
+                        copied.binaryArchives = @[managedArchive];
+                        compileDesc = copied;
+                        usedManagedArchive = YES;
+                    }
+                }
+            }
+        } @catch (__unused NSException *ex) {
+            compileDesc = desc;
+            managedArchive = nil;
+            usedManagedArchive = NO;
+        }
+    }
+
+    MTLRenderPipelineDescriptor *capturedOrigDesc = desc ? [desc copy] : nil;
+    NSString *capturedKey = [key copy];
+    id capturedArchive = managedArchive;
+    id capturedSelf = self;
+    MTLNewRenderPipelineStateCompletionHandler wrapped = ^(id<MTLRenderPipelineState> rps, NSError *err) {
+        if (!rps && usedManagedArchive && capturedOrigDesc && gOrigMTLNewRenderPipelineAsync) {
+            ((AMOrigMTLNewRPSAsyncFn)gOrigMTLNewRenderPipelineAsync)(capturedSelf, _cmd, capturedOrigDesc, ^(id<MTLRenderPipelineState> retryRPS, NSError *retryErr) {
+                if (retryRPS && capturedOrigDesc) {
+                    AMCustomShaderRegisterRenderPSO(capturedOrigDesc, retryRPS);
+                    if (capturedKey.length > 0 && gAMPreviewPipelineCache) {
+                        @try {
+                            os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+                            @try {
+                                [gAMPreviewPipelineCache setObject:retryRPS forKey:capturedKey];
+                            } @finally {
+                                os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+                            }
+                            AMRecordProjectShaderPSOIfEditing(capturedOrigDesc, capturedKey);
+                        } @catch (__unused NSException *ex) {}
+                    }
+                }
+                if (completionHandler) completionHandler(retryRPS, retryErr);
+            });
+            return;
+        }
+        if (rps && capturedOrigDesc) {
+            AMCustomShaderRegisterRenderPSO(capturedOrigDesc, rps);
+            if (capturedKey.length > 0 && gAMPreviewPipelineCache) {
+                @try {
+                    os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+                    @try {
+                        [gAMPreviewPipelineCache setObject:rps forKey:capturedKey];
+                    } @finally {
+                        os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+                    }
+                    AMRecordProjectShaderPSOIfEditing(capturedOrigDesc, capturedKey);
+                    if (capturedArchive) {
+                        AMScheduleAddPSOToBinaryArchive(capturedArchive, capturedOrigDesc, capturedKey);
+                    }
+                } @catch (__unused NSException *ex) {}
+            }
+        }
+        if (completionHandler) {
+            completionHandler(rps, err);
+        }
+    };
+
+    if (gOrigMTLNewRenderPipelineAsync) {
+        ((AMOrigMTLNewRPSAsyncFn)gOrigMTLNewRenderPipelineAsync)(self, _cmd, compileDesc, wrapped);
+    } else if (completionHandler) {
+        completionHandler(nil, nil);
+    }
 }
 
 typedef id<MTLComputePipelineState> (*AMOrigMTLNewComputePSFn)(id, SEL, id<MTLFunction>, NSError **) NS_RETURNS_RETAINED;
@@ -1210,7 +1449,18 @@ static void AMInstallPreviewEngineOptimizer(void) {
                         object:nil
                          queue:nil
                     usingBlock:^(__unused NSNotification *note) {
+            AMProjectPrewarmCancel(YES);
+            AMFlushActiveProjectManifestNow();
+            AMFlushManagedBinaryArchiveNow(NO);
             AMPurgeMetalEngineCaches(YES, NO);
+        }];
+        [nc addObserverForName:UIApplicationWillTerminateNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            AMProjectPrewarmCancel(YES);
+            AMFlushActiveProjectManifestNow();
+            AMFlushManagedBinaryArchiveNow(YES);
         }];
 
         // Track AVPlayer playback state (paused vs playing) without locking
@@ -1259,8 +1509,13 @@ static void AMInstallPreviewEngineOptimizer(void) {
                 id<MTLLibrary> defLib = [dev newDefaultLibrary];
                 if (defLib) {
                     AMEnsureMTLLibraryClassHooked(defLib);
+                    objc_setAssociatedObject(defLib, kAMShaderLibContentHashKey, @"__default__", OBJC_ASSOCIATION_COPY_NONATOMIC);
                 }
                 Class devCls = object_getClass(dev);
+                Method mDefLib = class_getInstanceMethod(devCls, @selector(newDefaultLibrary));
+                if (mDefLib) {
+                    gOrigMTLNewDefaultLib = method_setImplementation(mDefLib, (IMP)AMHook_mtlNewDefaultLibrary);
+                }
                 Method mSync = class_getInstanceMethod(devCls, @selector(newLibraryWithSource:options:error:));
                 if (mSync) {
                     gOrigMTLNewLibSync = method_setImplementation(mSync, (IMP)AMHook_mtlNewLibSync);
@@ -1272,6 +1527,10 @@ static void AMInstallPreviewEngineOptimizer(void) {
                 Method mRPS = class_getInstanceMethod(devCls, @selector(newRenderPipelineStateWithDescriptor:error:));
                 if (mRPS) {
                     gOrigMTLNewRenderPipelineSync = method_setImplementation(mRPS, (IMP)AMHook_mtlNewRenderPipelineSync);
+                }
+                Method mRPSAsync = class_getInstanceMethod(devCls, @selector(newRenderPipelineStateWithDescriptor:completionHandler:));
+                if (mRPSAsync) {
+                    gOrigMTLNewRenderPipelineAsync = method_setImplementation(mRPSAsync, (IMP)AMHook_mtlNewRenderPipelineAsync);
                 }
                 Method mCPS = class_getInstanceMethod(devCls, @selector(newComputePipelineStateWithFunction:error:));
                 if (mCPS) {
@@ -1299,6 +1558,1378 @@ static void AMInstallPreviewEngineOptimizer(void) {
                 }
             }
         } @catch (__unused NSException *ex) {}
+    });
+}
+
+// ============================================================================
+// Module 34: On-Device Lazy MTLBinaryArchive Disk Cache + Project-Scoped Async
+//            Shader Prewarming + Non-Intrusive FigCraft Prewarm Progress HUD
+// ============================================================================
+
+static const unsigned long long kAMBinaryArchiveSoftCapBytes = 128ULL * 1024ULL * 1024ULL;
+static const unsigned long long kAMShaderSourceDirSoftCapBytes = 32ULL * 1024ULL * 1024ULL;
+static const NSUInteger kAMProjectManifestMaxPSOs = 128;
+static const uint64_t kAMPrewarmMinAvailMemoryBytes = 220ULL * 1024ULL * 1024ULL;
+
+static os_unfair_lock gAMBinaryArchiveLock = OS_UNFAIR_LOCK_INIT;
+static id gAMManagedBinaryArchive = nil; // id<MTLBinaryArchive> on iOS 14+
+static id<MTLDevice> gAMManagedBinaryArchiveDev = nil;
+static BOOL gAMBinaryArchiveInitialized = NO;
+static BOOL gAMBinaryArchiveDirty = NO;
+static uint64_t gAMBinaryArchiveFlushSeq = 0;
+static NSMutableSet<NSString *> *gAMArchivedPSOKeys = nil;
+
+static os_unfair_lock gAMShaderSourceLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, NSString *> *gAMContentHashToLibKey = nil;
+static NSMutableSet<NSString *> *gAMSavedShaderSourceHashes = nil;
+
+static os_unfair_lock gAMProjectManifestLock = OS_UNFAIR_LOCK_INIT;
+static NSString *gAMActiveProjectUUID = nil;
+static uintptr_t gAMActiveProjectEditVCPtr = 0;
+static NSMutableArray<NSDictionary *> *gAMActiveProjectRecipes = nil;
+static NSMutableSet<NSString *> *gAMActiveProjectRecipeKeys = nil;
+static BOOL gAMActiveProjectManifestDirty = NO;
+static uint64_t gAMActiveProjectManifestSeq = 0;
+
+static volatile uint64_t gAMPrewarmGeneration = 0;
+static volatile BOOL gAMPrewarmCancelled = NO;
+static thread_local BOOL gAMInShaderPrewarmThread = NO;
+
+static dispatch_queue_t AMBinaryArchiveSerialQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("com.rockmotion.shaderarchive", attr);
+    });
+    return q;
+}
+
+static dispatch_queue_t AMShaderPrewarmSerialQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("com.rockmotion.shaderprewarm", attr);
+    });
+    return q;
+}
+
+static NSString *AMCachesRootDir(void) {
+    static NSString *sDir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        sDir = paths.firstObject ?: NSTemporaryDirectory();
+    });
+    return sDir;
+}
+
+static NSURL *AMShaderArchiveFileURL(void) {
+    return [NSURL fileURLWithPath:[AMCachesRootDir() stringByAppendingPathComponent:@"AMShaderArchive.metallib"]];
+}
+
+static NSURL *AMShaderArchiveTempURL(void) {
+    return [NSURL fileURLWithPath:[AMCachesRootDir() stringByAppendingPathComponent:@"AMShaderArchive.metallib.tmp"]];
+}
+
+static NSString *AMShaderArchiveStampPath(void) {
+    return [AMCachesRootDir() stringByAppendingPathComponent:@"AMShaderArchive.stamp"];
+}
+
+static NSString *AMShaderSourcesDirPath(void) {
+    return [AMCachesRootDir() stringByAppendingPathComponent:@"AMShaderSources"];
+}
+
+static NSString *AMProjectShadersDirPath(void) {
+    return [AMCachesRootDir() stringByAppendingPathComponent:@"AMProjectShaders"];
+}
+
+static NSString *AMComputeBinaryArchiveStamp(id<MTLDevice> dev) {
+    NSString *osVer = [[NSProcessInfo processInfo] operatingSystemVersionString] ?: @"";
+    NSString *devName = (dev && [dev respondsToSelector:@selector(name)]) ? (dev.name ?: @"") : @"";
+    return [NSString stringWithFormat:@"%@|%@|%@", kAMModBuildVersion, osVer, devName];
+}
+
+static id AMGetLoadedManagedBinaryArchiveNoInit(void) {
+    id arch = nil;
+    os_unfair_lock_lock(&gAMBinaryArchiveLock);
+    arch = gAMManagedBinaryArchive;
+    os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+    return arch;
+}
+
+static BOOL AMDescriptorHasForeignBinaryArchives(MTLRenderPipelineDescriptor *desc) {
+    if (!desc) return NO;
+    if (@available(iOS 14.0, *)) {
+        if ([desc respondsToSelector:@selector(binaryArchives)]) {
+            NSArray *ba = desc.binaryArchives;
+            if (ba.count == 0) return NO;
+            id managed = AMGetLoadedManagedBinaryArchiveNoInit();
+            if (ba.count == 1 && managed != nil && ba[0] == managed) {
+                return NO;
+            }
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void AMResetBinaryArchiveFilesOnDisk(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *archURL = AMShaderArchiveFileURL();
+    NSURL *tmpURL = AMShaderArchiveTempURL();
+    NSString *stampPath = AMShaderArchiveStampPath();
+    [fm removeItemAtURL:archURL error:nil];
+    [fm removeItemAtURL:tmpURL error:nil];
+    [fm removeItemAtPath:stampPath error:nil];
+}
+
+static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev) {
+    if (!dev) return nil;
+    if (@available(iOS 14.0, *)) {
+        if (![dev respondsToSelector:@selector(newBinaryArchiveWithDescriptor:error:)]) {
+            return nil;
+        }
+        Class descCls = NSClassFromString(@"MTLBinaryArchiveDescriptor");
+        if (!descCls) return nil;
+
+        os_unfair_lock_lock(&gAMBinaryArchiveLock);
+        if (gAMBinaryArchiveInitialized && gAMManagedBinaryArchiveDev == dev) {
+            id existing = gAMManagedBinaryArchive;
+            os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+            return existing;
+        }
+        os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+
+        id<MTLBinaryArchive> loadedArchive = nil;
+        @try {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSURL *archURL = AMShaderArchiveFileURL();
+            NSString *stampPath = AMShaderArchiveStampPath();
+            NSString *expectedStamp = AMComputeBinaryArchiveStamp(dev);
+            NSString *diskStamp = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
+            BOOL canLoadExisting = NO;
+
+            if (diskStamp && [diskStamp isEqualToString:expectedStamp] && [fm fileExistsAtPath:archURL.path]) {
+                NSDictionary *attrs = [fm attributesOfItemAtPath:archURL.path error:nil];
+                unsigned long long fileSize = [attrs fileSize];
+                if (fileSize > 0 && fileSize <= kAMBinaryArchiveSoftCapBytes) {
+                    canLoadExisting = YES;
+                }
+            }
+
+            if (canLoadExisting) {
+                MTLBinaryArchiveDescriptor *bd = [[MTLBinaryArchiveDescriptor alloc] init];
+                bd.url = archURL;
+                NSError *loadErr = nil;
+                loadedArchive = [dev newBinaryArchiveWithDescriptor:bd error:&loadErr];
+                if (!loadedArchive || loadErr) {
+                    loadedArchive = nil;
+                    AMResetBinaryArchiveFilesOnDisk();
+                }
+            } else if ([fm fileExistsAtPath:archURL.path] || [fm fileExistsAtPath:stampPath]) {
+                AMResetBinaryArchiveFilesOnDisk();
+            }
+
+            if (!loadedArchive) {
+                MTLBinaryArchiveDescriptor *bd = [[MTLBinaryArchiveDescriptor alloc] init];
+                bd.url = nil;
+                NSError *createErr = nil;
+                loadedArchive = [dev newBinaryArchiveWithDescriptor:bd error:&createErr];
+            }
+        } @catch (__unused NSException *ex) {
+            loadedArchive = nil;
+            AMResetBinaryArchiveFilesOnDisk();
+        }
+
+        os_unfair_lock_lock(&gAMBinaryArchiveLock);
+        if (!gAMBinaryArchiveInitialized || gAMManagedBinaryArchiveDev != dev) {
+            gAMManagedBinaryArchive = loadedArchive;
+            gAMManagedBinaryArchiveDev = dev;
+            gAMBinaryArchiveInitialized = YES;
+            gAMBinaryArchiveDirty = NO;
+            if (!gAMArchivedPSOKeys) {
+                gAMArchivedPSOKeys = [NSMutableSet setWithCapacity:256];
+            } else {
+                [gAMArchivedPSOKeys removeAllObjects];
+            }
+        }
+        id ret = gAMManagedBinaryArchive;
+        os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+        return ret;
+    }
+    return nil;
+}
+
+static void AMSerializeManagedBinaryArchiveOnUtilityQueue(void) {
+    if (@available(iOS 14.0, *)) {
+        id<MTLBinaryArchive> archive = nil;
+        id<MTLDevice> dev = nil;
+        os_unfair_lock_lock(&gAMBinaryArchiveLock);
+        if (!gAMBinaryArchiveDirty || !gAMManagedBinaryArchive || !gAMManagedBinaryArchiveDev) {
+            os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+            return;
+        }
+        archive = gAMManagedBinaryArchive;
+        dev = gAMManagedBinaryArchiveDev;
+        gAMBinaryArchiveDirty = NO;
+        os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+
+        @try {
+            if (![archive respondsToSelector:@selector(serializeToURL:error:)]) return;
+            NSURL *tmpURL = AMShaderArchiveTempURL();
+            NSURL *finalURL = AMShaderArchiveFileURL();
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm removeItemAtURL:tmpURL error:nil];
+
+            NSError *serErr = nil;
+            BOOL ok = [archive serializeToURL:tmpURL error:&serErr];
+            if (!ok || serErr) {
+                [fm removeItemAtURL:tmpURL error:nil];
+                return;
+            }
+
+            NSDictionary *attrs = [fm attributesOfItemAtPath:tmpURL.path error:nil];
+            unsigned long long sz = [attrs fileSize];
+            if (sz > kAMBinaryArchiveSoftCapBytes) {
+                [fm removeItemAtURL:tmpURL error:nil];
+                AMResetBinaryArchiveFilesOnDisk();
+                os_unfair_lock_lock(&gAMBinaryArchiveLock);
+                gAMManagedBinaryArchive = nil;
+                gAMBinaryArchiveInitialized = NO;
+                gAMBinaryArchiveDirty = NO;
+                [gAMArchivedPSOKeys removeAllObjects];
+                os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+                return;
+            }
+
+            if (rename(tmpURL.fileSystemRepresentation, finalURL.fileSystemRepresentation) != 0) {
+                [fm removeItemAtURL:finalURL error:nil];
+                if (![fm moveItemAtURL:tmpURL toURL:finalURL error:nil]) {
+                    [fm removeItemAtURL:tmpURL error:nil];
+                    return;
+                }
+            }
+
+            NSString *stamp = AMComputeBinaryArchiveStamp(dev);
+            [stamp writeToFile:AMShaderArchiveStampPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (__unused NSException *ex) {}
+    }
+}
+
+static void AMFlushManagedBinaryArchiveNow(BOOL synchronous) {
+    os_unfair_lock_lock(&gAMBinaryArchiveLock);
+    BOOL dirty = gAMBinaryArchiveDirty && (gAMManagedBinaryArchive != nil);
+    os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+    if (!dirty) return;
+
+    dispatch_queue_t q = AMBinaryArchiveSerialQueue();
+    if (synchronous) {
+        dispatch_sync(q, ^{
+            AMSerializeManagedBinaryArchiveOnUtilityQueue();
+        });
+    } else {
+        dispatch_async(q, ^{
+            AMSerializeManagedBinaryArchiveOnUtilityQueue();
+        });
+    }
+}
+
+static void AMScheduleAddPSOToBinaryArchive(id archive, MTLRenderPipelineDescriptor *desc, NSString *cacheKey) {
+    if (!archive || !desc || !cacheKey.length) return;
+    if (@available(iOS 14.0, *)) {
+        if (![archive respondsToSelector:@selector(addRenderPipelineFunctionsWithDescriptor:error:)]) return;
+
+        os_unfair_lock_lock(&gAMBinaryArchiveLock);
+        if (!gAMArchivedPSOKeys) {
+            gAMArchivedPSOKeys = [NSMutableSet setWithCapacity:256];
+        }
+        if ([gAMArchivedPSOKeys containsObject:cacheKey]) {
+            os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+            return;
+        }
+        if (gAMArchivedPSOKeys.count >= 2048) {
+            os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+            return;
+        }
+        [gAMArchivedPSOKeys addObject:cacheKey];
+        os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+
+        // Copy synchronously on caller thread before AlightEffectShader mutates its shared pipelineDesc
+        MTLRenderPipelineDescriptor *descCopy = nil;
+        @try {
+            descCopy = [desc copy];
+            if ([descCopy respondsToSelector:@selector(setBinaryArchives:)]) {
+                descCopy.binaryArchives = nil;
+            }
+        } @catch (__unused NSException *ex) {
+            descCopy = nil;
+        }
+        if (!descCopy) return;
+
+        id<MTLBinaryArchive> strongArchive = archive;
+        dispatch_async(AMBinaryArchiveSerialQueue(), ^{
+            @try {
+                NSError *addErr = nil;
+                BOOL added = [strongArchive addRenderPipelineFunctionsWithDescriptor:descCopy error:&addErr];
+                if (!added || addErr) return;
+
+                uint64_t seq = 0;
+                os_unfair_lock_lock(&gAMBinaryArchiveLock);
+                gAMBinaryArchiveDirty = YES;
+                seq = ++gAMBinaryArchiveFlushSeq;
+                os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), AMBinaryArchiveSerialQueue(), ^{
+                    os_unfair_lock_lock(&gAMBinaryArchiveLock);
+                    BOOL shouldFlush = (gAMBinaryArchiveFlushSeq == seq && gAMBinaryArchiveDirty);
+                    os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+                    if (shouldFlush) {
+                        AMSerializeManagedBinaryArchiveOnUtilityQueue();
+                    }
+                });
+            } @catch (__unused NSException *ex) {}
+        });
+    }
+}
+
+// ============================================================================
+// Content-Addressed Shader Source Store (for Cold-Launch Project Prewarming)
+// ============================================================================
+
+static NSDictionary *AMSerializeCompileOptions(MTLCompileOptions *options) {
+    if (!options) return @{};
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithCapacity:4];
+    d[@"fm"] = @(options.fastMathEnabled);
+    d[@"lv"] = @((NSUInteger)options.languageVersion);
+    if ([options respondsToSelector:@selector(preserveInvariance)]) {
+        BOOL pi = ((BOOL (*)(id, SEL))objc_msgSend)(options, @selector(preserveInvariance));
+        d[@"pi"] = @(pi);
+    }
+    if (options.preprocessorMacros.count > 0) {
+        NSMutableDictionary *safeMacros = [NSMutableDictionary dictionaryWithCapacity:options.preprocessorMacros.count];
+        for (id mk in options.preprocessorMacros) {
+            id mv = options.preprocessorMacros[mk];
+            if ([mk isKindOfClass:[NSString class]] &&
+                ([mv isKindOfClass:[NSString class]] || [mv isKindOfClass:[NSNumber class]])) {
+                safeMacros[mk] = mv;
+            }
+        }
+        if (safeMacros.count > 0) d[@"pm"] = safeMacros;
+    }
+    return d;
+}
+
+static MTLCompileOptions *AMDeserializeCompileOptions(NSDictionary *d) {
+    if (![d isKindOfClass:[NSDictionary class]] || d.count == 0) return nil;
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    if (d[@"fm"]) opts.fastMathEnabled = [d[@"fm"] boolValue];
+    if (d[@"lv"]) {
+        NSUInteger lv = [d[@"lv"] unsignedIntegerValue];
+        if (lv != 0) opts.languageVersion = (MTLLanguageVersion)lv;
+    }
+    if (d[@"pi"] && [opts respondsToSelector:@selector(setPreserveInvariance:)]) {
+        BOOL pi = [d[@"pi"] boolValue];
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(opts, @selector(setPreserveInvariance:), pi);
+    }
+    if ([d[@"pm"] isKindOfClass:[NSDictionary class]]) {
+        opts.preprocessorMacros = d[@"pm"];
+    }
+    return opts;
+}
+
+static void AMPruneShaderSourcesDirIfNeeded(void) {
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *dir = AMShaderSourcesDirPath();
+        NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:dir error:nil];
+        if (files.count < 16) return;
+        unsigned long long total = 0;
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray arrayWithCapacity:files.count];
+        for (NSString *fn in files) {
+            if (![fn hasSuffix:@".plist"]) continue;
+            NSString *full = [dir stringByAppendingPathComponent:fn];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            unsigned long long sz = [attrs fileSize];
+            NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+            total += sz;
+            [entries addObject:@{ @"p": full, @"s": @(sz), @"t": mtime }];
+        }
+        if (total <= kAMShaderSourceDirSoftCapBytes) return;
+        [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"t"] compare:b[@"t"]];
+        }];
+        unsigned long long target = (kAMShaderSourceDirSoftCapBytes * 3) / 4;
+        for (NSDictionary *e in entries) {
+            if (total <= target) break;
+            [fm removeItemAtPath:e[@"p"] error:nil];
+            total -= [e[@"s"] unsignedLongLongValue];
+        }
+    } @catch (__unused NSException *ex) {}
+}
+
+static void AMRegisterShaderSourceForPrewarm(NSString *contentHash, NSString *devLibKey, NSString *source, MTLCompileOptions *options) {
+    if (!contentHash.length || !source.length) return;
+    BOOL needDiskWrite = NO;
+    os_unfair_lock_lock(&gAMShaderSourceLock);
+    if (!gAMContentHashToLibKey) {
+        gAMContentHashToLibKey = [NSMutableDictionary dictionaryWithCapacity:128];
+    }
+    if (devLibKey.length > 0) {
+        gAMContentHashToLibKey[contentHash] = devLibKey;
+    }
+    if (!gAMSavedShaderSourceHashes) {
+        gAMSavedShaderSourceHashes = [NSMutableSet setWithCapacity:128];
+    }
+    if (![gAMSavedShaderSourceHashes containsObject:contentHash]) {
+        [gAMSavedShaderSourceHashes addObject:contentHash];
+        needDiskWrite = YES;
+    }
+    os_unfair_lock_unlock(&gAMShaderSourceLock);
+
+    if (!needDiskWrite || gAMInShaderPrewarmThread) return;
+
+    NSString *hashCopy = [contentHash copy];
+    NSString *srcCopy = [source copy];
+    NSDictionary *optDict = AMSerializeCompileOptions(options);
+    dispatch_async(AMBinaryArchiveSerialQueue(), ^{
+        @try {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *dir = AMShaderSourcesDirPath();
+            if (![fm fileExistsAtPath:dir]) {
+                [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            }
+            NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", hashCopy]];
+            if ([fm fileExistsAtPath:path]) return;
+            NSDictionary *payload = @{ @"src": srcCopy, @"opts": optDict ?: @{} };
+            NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:payload
+                                                                           format:NSPropertyListBinaryFormat_v1_0
+                                                                          options:0
+                                                                            error:nil];
+            if (plistData.length > 0) {
+                [plistData writeToFile:path options:NSDataWritingAtomic error:nil];
+                static uint32_t sWriteCount = 0;
+                if ((++sWriteCount % 32) == 0) {
+                    AMPruneShaderSourcesDirIfNeeded();
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    });
+}
+
+// ============================================================================
+// Per-Project Shader Manifest Recording & Atomic Persistence
+// ============================================================================
+
+static NSString *AMProjectManifestPathForUUID(NSString *uuid) {
+    if (!uuid.length) return nil;
+    return [AMProjectShadersDirPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", uuid]];
+}
+
+static NSDictionary *AMBuildPSORecipeFromDescriptor(MTLRenderPipelineDescriptor *desc, NSString **outRecipeKey) {
+    if (!desc) return nil;
+    id<MTLFunction> vf = desc.vertexFunction;
+    id<MTLFunction> ff = desc.fragmentFunction;
+    if (!vf || !ff) return nil;
+    if (desc.vertexDescriptor != nil || desc.supportIndirectCommandBuffers) return nil;
+    if (AMDescriptorHasForeignBinaryArchives(desc)) return nil;
+    if (@available(iOS 15.0, *)) {
+        if ([desc respondsToSelector:@selector(vertexLinkedFunctions)] && desc.vertexLinkedFunctions != nil) return nil;
+        if ([desc respondsToSelector:@selector(fragmentLinkedFunctions)] && desc.fragmentLinkedFunctions != nil) return nil;
+    }
+
+    NSString *vLibHash = objc_getAssociatedObject(vf, kAMShaderFuncLibHashKey);
+    NSString *vName = objc_getAssociatedObject(vf, kAMShaderFuncNameKey);
+    NSString *fLibHash = objc_getAssociatedObject(ff, kAMShaderFuncLibHashKey);
+    NSString *fName = objc_getAssociatedObject(ff, kAMShaderFuncNameKey);
+    if (!vLibHash.length || !vName.length || !fLibHash.length || !fName.length) return nil;
+
+    NSUInteger sc = 1;
+    if (@available(iOS 16.0, *)) {
+        sc = desc.rasterSampleCount;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        sc = desc.sampleCount;
+#pragma clang diagnostic pop
+    }
+
+    BOOL a2c = desc.alphaToCoverageEnabled;
+    BOOL a2o = desc.alphaToOneEnabled;
+    BOOL rast = desc.rasterizationEnabled;
+    NSUInteger dpf = (NSUInteger)desc.depthAttachmentPixelFormat;
+    NSUInteger spf = (NSUInteger)desc.stencilAttachmentPixelFormat;
+
+    NSMutableString *rk = [NSMutableString stringWithCapacity:200];
+    [rk appendFormat:@"%@:%@|%@:%@|%lu|%d|%d|%d|%lu|%lu",
+        vLibHash, vName, fLibHash, fName,
+        (unsigned long)sc, a2c ? 1 : 0, a2o ? 1 : 0, rast ? 1 : 0,
+        (unsigned long)dpf, (unsigned long)spf];
+
+    NSMutableArray<NSDictionary *> *caList = [NSMutableArray arrayWithCapacity:2];
+    MTLRenderPipelineColorAttachmentDescriptorArray *atts = desc.colorAttachments;
+    for (NSUInteger i = 0; i < 4; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *a = atts[i];
+        if (!a || a.pixelFormat == MTLPixelFormatInvalid) continue;
+        [rk appendFormat:@"|c%lu:%lu:%d:%lu:%lu:%lu:%lu:%lu:%lu:%lu",
+            (unsigned long)i,
+            (unsigned long)a.pixelFormat,
+            a.blendingEnabled ? 1 : 0,
+            (unsigned long)a.writeMask,
+            (unsigned long)a.rgbBlendOperation,
+            (unsigned long)a.alphaBlendOperation,
+            (unsigned long)a.sourceRGBBlendFactor,
+            (unsigned long)a.destinationRGBBlendFactor,
+            (unsigned long)a.sourceAlphaBlendFactor,
+            (unsigned long)a.destinationAlphaBlendFactor];
+        [caList addObject:@{
+            @"i": @(i),
+            @"pf": @((NSUInteger)a.pixelFormat),
+            @"be": @(a.blendingEnabled),
+            @"wm": @((NSUInteger)a.writeMask),
+            @"rbo": @((NSUInteger)a.rgbBlendOperation),
+            @"abo": @((NSUInteger)a.alphaBlendOperation),
+            @"srgb": @((NSUInteger)a.sourceRGBBlendFactor),
+            @"drgb": @((NSUInteger)a.destinationRGBBlendFactor),
+            @"sa": @((NSUInteger)a.sourceAlphaBlendFactor),
+            @"da": @((NSUInteger)a.destinationAlphaBlendFactor),
+        }];
+    }
+
+    if (outRecipeKey) *outRecipeKey = rk;
+    return @{
+        @"rk": rk,
+        @"vl": vLibHash,
+        @"vn": vName,
+        @"fl": fLibHash,
+        @"fn": fName,
+        @"sc": @(sc),
+        @"a2c": @(a2c),
+        @"a2o": @(a2o),
+        @"rast": @(rast),
+        @"dpf": @(dpf),
+        @"spf": @(spf),
+        @"ca": caList,
+    };
+}
+
+static void AMWriteProjectManifestDataAsync(NSString *uuid, NSArray<NSDictionary *> *recipesSnapshot) {
+    if (!uuid.length || recipesSnapshot.count == 0) return;
+    dispatch_async(AMBinaryArchiveSerialQueue(), ^{
+        @try {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *dir = AMProjectShadersDirPath();
+            if (![fm fileExistsAtPath:dir]) {
+                [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            }
+            NSString *path = AMProjectManifestPathForUUID(uuid);
+            if (!path.length) return;
+            NSDictionary *payload = @{
+                @"version": @(1),
+                @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
+                @"psos": recipesSnapshot,
+            };
+            NSData *data = [NSPropertyListSerialization dataWithPropertyList:payload
+                                                                      format:NSPropertyListBinaryFormat_v1_0
+                                                                     options:0
+                                                                       error:nil];
+            if (data.length > 0) {
+                [data writeToFile:path options:NSDataWritingAtomic error:nil];
+            }
+        } @catch (__unused NSException *ex) {}
+    });
+}
+
+static void AMFlushActiveProjectManifestNow(void) {
+    NSString *uuid = nil;
+    NSArray<NSDictionary *> *snapshot = nil;
+    os_unfair_lock_lock(&gAMProjectManifestLock);
+    if (gAMActiveProjectManifestDirty && gAMActiveProjectUUID.length > 0 && gAMActiveProjectRecipes.count > 0) {
+        uuid = [gAMActiveProjectUUID copy];
+        snapshot = [gAMActiveProjectRecipes copy];
+        gAMActiveProjectManifestDirty = NO;
+    }
+    os_unfair_lock_unlock(&gAMProjectManifestLock);
+    if (uuid.length > 0 && snapshot.count > 0) {
+        AMWriteProjectManifestDataAsync(uuid, snapshot);
+    }
+}
+
+static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc, __unused NSString *ramCacheKey) {
+    if (!desc || gAMInShaderPrewarmThread) return;
+
+    os_unfair_lock_lock(&gAMProjectManifestLock);
+    BOOL hasProject = (gAMActiveProjectUUID.length > 0);
+    os_unfair_lock_unlock(&gAMProjectManifestLock);
+    if (!hasProject) return;
+
+    NSString *recipeKey = nil;
+    NSDictionary *recipe = AMBuildPSORecipeFromDescriptor(desc, &recipeKey);
+    if (!recipe || !recipeKey.length) return;
+
+    uint64_t seq = 0;
+    BOOL added = NO;
+    os_unfair_lock_lock(&gAMProjectManifestLock);
+    if (gAMActiveProjectUUID.length > 0) {
+        if (!gAMActiveProjectRecipes) gAMActiveProjectRecipes = [NSMutableArray arrayWithCapacity:32];
+        if (!gAMActiveProjectRecipeKeys) gAMActiveProjectRecipeKeys = [NSMutableSet setWithCapacity:32];
+        if (![gAMActiveProjectRecipeKeys containsObject:recipeKey] && gAMActiveProjectRecipes.count < kAMProjectManifestMaxPSOs) {
+            [gAMActiveProjectRecipeKeys addObject:recipeKey];
+            [gAMActiveProjectRecipes addObject:recipe];
+            gAMActiveProjectManifestDirty = YES;
+            seq = ++gAMActiveProjectManifestSeq;
+            added = YES;
+        }
+    }
+    os_unfair_lock_unlock(&gAMProjectManifestLock);
+
+    if (added) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), AMBinaryArchiveSerialQueue(), ^{
+            NSString *uuid = nil;
+            NSArray<NSDictionary *> *snapshot = nil;
+            os_unfair_lock_lock(&gAMProjectManifestLock);
+            if (gAMActiveProjectManifestSeq == seq && gAMActiveProjectManifestDirty &&
+                gAMActiveProjectUUID.length > 0 && gAMActiveProjectRecipes.count > 0) {
+                uuid = [gAMActiveProjectUUID copy];
+                snapshot = [gAMActiveProjectRecipes copy];
+                gAMActiveProjectManifestDirty = NO;
+            }
+            os_unfair_lock_unlock(&gAMProjectManifestLock);
+            if (uuid.length > 0 && snapshot.count > 0) {
+                AMWriteProjectManifestDataAsync(uuid, snapshot);
+            }
+        });
+    }
+}
+
+// ============================================================================
+// FigCraft-Designed Non-Intrusive Prewarm Progress Bar HUD
+// Metrics matched 1:1 from prewarm_hud.figcraft / prewarm_hud.png:
+//   - 196 x 30 pt pill, cornerRadius 12, AMSurfaceColor @ 92%, 1pt AMBorderColor
+//   - 6 x 6 pt AMAccentGreenColor status dot + "Warming effects" + "X / Y"
+//   - 174 x 3 pt bottom track (AMInputSurfaceColor) + AMAccentGreenColor fill
+//   - userInteractionEnabled = NO (100% click-through), inside ProjectEditVC.view
+// ============================================================================
+
+@interface AMShaderPrewarmHUDView : UIView {
+    UIView *_dotView;
+    UILabel *_titleLabel;
+    UILabel *_countLabel;
+    UIView *_trackView;
+    UIView *_fillView;
+    NSLayoutConstraint *_fillWidthConstraint;
+    uint64_t _lastUpdateNs;
+    uint64_t _fadeSeq;
+    BOOL _visible;
+}
+- (void)showWithTotal:(NSUInteger)total;
+- (void)updateLoaded:(NSUInteger)loaded total:(NSUInteger)total force:(BOOL)force;
+- (void)finishAndFadeOut;
+- (void)hideImmediately:(BOOL)animated;
+@end
+
+@implementation AMShaderPrewarmHUDView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        self.userInteractionEnabled = NO;
+        self.hidden = YES;
+        self.alpha = 0.0;
+        self.backgroundColor = [AMSurfaceColor() colorWithAlphaComponent:0.92];
+        self.layer.cornerRadius = 12.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = AMBorderColor().CGColor;
+        self.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.layer.shadowOpacity = 0.28;
+        self.layer.shadowRadius = 8.0;
+        self.layer.shadowOffset = CGSizeMake(0.0, 3.0);
+
+        _dotView = [[UIView alloc] init];
+        _dotView.translatesAutoresizingMaskIntoConstraints = NO;
+        _dotView.userInteractionEnabled = NO;
+        _dotView.backgroundColor = AMAccentGreenColor();
+        _dotView.layer.cornerRadius = 3.0;
+        [self addSubview:_dotView];
+
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _titleLabel.userInteractionEnabled = NO;
+        _titleLabel.text = @"Warming effects";
+        _titleLabel.font = AMThemeFont(10.5, UIFontWeightSemibold);
+        _titleLabel.textColor = [UIColor colorWithRed:0.933 green:0.941 blue:0.969 alpha:0.95];
+        [self addSubview:_titleLabel];
+
+        _countLabel = [[UILabel alloc] init];
+        _countLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _countLabel.userInteractionEnabled = NO;
+        _countLabel.text = @"0 / 0";
+        _countLabel.textAlignment = NSTextAlignmentRight;
+        _countLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightBold];
+        _countLabel.textColor = AMAccentGreenColor();
+        [self addSubview:_countLabel];
+
+        _trackView = [[UIView alloc] init];
+        _trackView.translatesAutoresizingMaskIntoConstraints = NO;
+        _trackView.userInteractionEnabled = NO;
+        _trackView.backgroundColor = AMInputSurfaceColor();
+        _trackView.layer.cornerRadius = 1.5;
+        _trackView.clipsToBounds = YES;
+        [self addSubview:_trackView];
+
+        _fillView = [[UIView alloc] init];
+        _fillView.translatesAutoresizingMaskIntoConstraints = NO;
+        _fillView.userInteractionEnabled = NO;
+        _fillView.backgroundColor = AMAccentGreenColor();
+        _fillView.layer.cornerRadius = 1.5;
+        [_trackView addSubview:_fillView];
+
+        _fillWidthConstraint = [_fillView.widthAnchor constraintEqualToConstant:0.0];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [self.widthAnchor constraintEqualToConstant:196.0],
+            [self.heightAnchor constraintEqualToConstant:30.0],
+
+            [_dotView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
+            [_dotView.topAnchor constraintEqualToAnchor:self.topAnchor constant:9.0],
+            [_dotView.widthAnchor constraintEqualToConstant:6.0],
+            [_dotView.heightAnchor constraintEqualToConstant:6.0],
+
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:_dotView.trailingAnchor constant:6.0],
+            [_titleLabel.centerYAnchor constraintEqualToAnchor:_dotView.centerYAnchor],
+
+            [_countLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-11.0],
+            [_countLabel.centerYAnchor constraintEqualToAnchor:_dotView.centerYAnchor],
+            [_countLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor constant:6.0],
+
+            [_trackView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
+            [_trackView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-11.0],
+            [_trackView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-5.0],
+            [_trackView.heightAnchor constraintEqualToConstant:3.0],
+
+            [_fillView.leadingAnchor constraintEqualToAnchor:_trackView.leadingAnchor],
+            [_fillView.topAnchor constraintEqualToAnchor:_trackView.topAnchor],
+            [_fillView.bottomAnchor constraintEqualToAnchor:_trackView.bottomAnchor],
+            _fillWidthConstraint,
+        ]];
+    }
+    return self;
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)point;
+    (void)event;
+    return nil;
+}
+
+- (void)showWithTotal:(NSUInteger)total {
+    if (total == 0) {
+        [self hideImmediately:NO];
+        return;
+    }
+    _fadeSeq++;
+    _visible = YES;
+    _lastUpdateNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    _countLabel.text = [NSString stringWithFormat:@"0 / %lu", (unsigned long)total];
+    _fillWidthConstraint.constant = 0.0;
+    [self.superview bringSubviewToFront:self];
+    self.hidden = NO;
+    [self layoutIfNeeded];
+    [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+        self.alpha = 1.0;
+    } completion:nil];
+}
+
+- (void)updateLoaded:(NSUInteger)loaded total:(NSUInteger)total force:(BOOL)force {
+    if (total == 0) return;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!force && loaded < total && (nowNs - _lastUpdateNs) < 50000000ULL) {
+        return;
+    }
+    _lastUpdateNs = nowNs;
+    if (loaded > total) loaded = total;
+    _countLabel.text = [NSString stringWithFormat:@"%lu / %lu", (unsigned long)loaded, (unsigned long)total];
+    CGFloat trackW = 174.0;
+    CGFloat pct = (CGFloat)loaded / (CGFloat)total;
+    _fillWidthConstraint.constant = floor(trackW * pct + 0.5);
+    [UIView animateWithDuration:0.09 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+        [self->_trackView layoutIfNeeded];
+    } completion:nil];
+}
+
+- (void)finishAndFadeOut {
+    if (!_visible) return;
+    uint64_t seq = ++_fadeSeq;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (self->_fadeSeq != seq) return;
+        [UIView animateWithDuration:0.28 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn animations:^{
+            self.alpha = 0.0;
+        } completion:^(__unused BOOL finished) {
+            if (self->_fadeSeq == seq) {
+                self.hidden = YES;
+                self->_visible = NO;
+            }
+        }];
+    });
+}
+
+- (void)hideImmediately:(BOOL)animated {
+    uint64_t seq = ++_fadeSeq;
+    _visible = NO;
+    if (!animated || self.hidden) {
+        self.alpha = 0.0;
+        self.hidden = YES;
+        return;
+    }
+    [UIView animateWithDuration:0.15 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn animations:^{
+        self.alpha = 0.0;
+    } completion:^(__unused BOOL finished) {
+        if (self->_fadeSeq == seq) {
+            self.hidden = YES;
+        }
+    }];
+}
+
+@end
+
+static __weak AMShaderPrewarmHUDView *gAMActivePrewarmHUD = nil;
+static const void *kAMProjectEditHUDKey = &kAMProjectEditHUDKey;
+static const void *kAMProjectEditUUIDKey = &kAMProjectEditUUIDKey;
+static const void *kAMProjectEditSentinelKey = &kAMProjectEditSentinelKey;
+
+// Sentinel ensures clean manifest flush + session teardown on ProjectEditVC dealloc without swizzling Swift dealloc
+@interface AMProjectEditSessionSentinel : NSObject {
+@public
+    uintptr_t _vcPtr;
+}
+@end
+
+@implementation AMProjectEditSessionSentinel
+- (void)dealloc {
+    BOOL matches = NO;
+    os_unfair_lock_lock(&gAMProjectManifestLock);
+    if (gAMActiveProjectEditVCPtr == _vcPtr) {
+        matches = YES;
+    }
+    os_unfair_lock_unlock(&gAMProjectManifestLock);
+    if (matches) {
+        AMProjectPrewarmCancel(YES);
+        AMFlushActiveProjectManifestNow();
+        os_unfair_lock_lock(&gAMProjectManifestLock);
+        if (gAMActiveProjectEditVCPtr == _vcPtr) {
+            gAMActiveProjectUUID = nil;
+            gAMActiveProjectEditVCPtr = 0;
+            [gAMActiveProjectRecipes removeAllObjects];
+            [gAMActiveProjectRecipeKeys removeAllObjects];
+            gAMActiveProjectManifestDirty = NO;
+        }
+        os_unfair_lock_unlock(&gAMProjectManifestLock);
+    }
+}
+@end
+
+// ============================================================================
+// Project-Scoped Async Shader Prewarming Engine
+// ============================================================================
+
+static BOOL AMPrewarmSystemAllowsWork(void) {
+    if (gAMPreviewLowPowerMode) return NO;
+    if (gAMPreviewThermalState >= NSProcessInfoThermalStateCritical) return NO;
+    if (__atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED) > 0) return NO;
+    if (os_proc_available_memory() < kAMPrewarmMinAvailMemoryBytes) return NO;
+    return YES;
+}
+
+static void AMProjectPrewarmCancel(BOOL hideHUD) {
+    __atomic_store_n(&gAMPrewarmCancelled, YES, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gAMPrewarmGeneration, 1, __ATOMIC_RELEASE);
+    if (hideHUD) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AMShaderPrewarmHUDView *hud = gAMActivePrewarmHUD;
+            if (hud) [hud hideImmediately:YES];
+        });
+    }
+}
+
+static NSString *AMComputeExpectedRAMKeyForRecipe(id<MTLDevice> dev, NSDictionary *recipe) {
+    NSString *vl = recipe[@"vl"];
+    NSString *vn = recipe[@"vn"];
+    NSString *fl = recipe[@"fl"];
+    NSString *fn = recipe[@"fn"];
+    if (!vl.length || !vn.length || !fl.length || !fn.length) return nil;
+
+    NSString *vTag = nil;
+    NSString *fTag = nil;
+    NSString *defPrefix = [NSString stringWithFormat:@"def:%lx", (unsigned long)(uintptr_t)(__bridge void *)dev];
+
+    if ([vl isEqualToString:@"__default__"]) {
+        vTag = [NSString stringWithFormat:@"%@:%@", defPrefix, vn];
+    } else {
+        os_unfair_lock_lock(&gAMShaderSourceLock);
+        NSString *devLibKey = gAMContentHashToLibKey[vl];
+        os_unfair_lock_unlock(&gAMShaderSourceLock);
+        if (!devLibKey.length) return nil;
+        vTag = [NSString stringWithFormat:@"%@:%@", devLibKey, vn];
+    }
+
+    if ([fl isEqualToString:@"__default__"]) {
+        fTag = [NSString stringWithFormat:@"%@:%@", defPrefix, fn];
+    } else {
+        os_unfair_lock_lock(&gAMShaderSourceLock);
+        NSString *devLibKey = gAMContentHashToLibKey[fl];
+        os_unfair_lock_unlock(&gAMShaderSourceLock);
+        if (!devLibKey.length) return nil;
+        fTag = [NSString stringWithFormat:@"%@:%@", devLibKey, fn];
+    }
+
+    NSMutableString *k = [NSMutableString stringWithCapacity:256];
+    [k appendFormat:@"%lx|%@|%@|%lu|%d|%d|%d|%lu|%lu",
+        (unsigned long)(uintptr_t)(__bridge void *)dev,
+        vTag, fTag,
+        (unsigned long)[recipe[@"sc"] unsignedIntegerValue],
+        [recipe[@"a2c"] boolValue] ? 1 : 0,
+        [recipe[@"a2o"] boolValue] ? 1 : 0,
+        [recipe[@"rast"] boolValue] ? 1 : 0,
+        (unsigned long)[recipe[@"dpf"] unsignedIntegerValue],
+        (unsigned long)[recipe[@"spf"] unsignedIntegerValue]];
+
+    NSArray<NSDictionary *> *caList = [recipe[@"ca"] isKindOfClass:[NSArray class]] ? recipe[@"ca"] : nil;
+    for (NSDictionary *a in caList) {
+        if (![a isKindOfClass:[NSDictionary class]]) continue;
+        [k appendFormat:@"|c%lu:%lu:%d:%lu:%lu:%lu:%lu:%lu:%lu:%lu",
+            (unsigned long)[a[@"i"] unsignedIntegerValue],
+            (unsigned long)[a[@"pf"] unsignedIntegerValue],
+            [a[@"be"] boolValue] ? 1 : 0,
+            (unsigned long)[a[@"wm"] unsignedIntegerValue],
+            (unsigned long)[a[@"rbo"] unsignedIntegerValue],
+            (unsigned long)[a[@"abo"] unsignedIntegerValue],
+            (unsigned long)[a[@"srgb"] unsignedIntegerValue],
+            (unsigned long)[a[@"drgb"] unsignedIntegerValue],
+            (unsigned long)[a[@"sa"] unsignedIntegerValue],
+            (unsigned long)[a[@"da"] unsignedIntegerValue]];
+    }
+    return k;
+}
+
+static BOOL AMIsRecipeAlreadyWarmInRAM(id<MTLDevice> dev, NSDictionary *recipe) {
+    if (!gAMPreviewPipelineCache || !dev || !recipe) return NO;
+    NSString *ramKey = AMComputeExpectedRAMKeyForRecipe(dev, recipe);
+    if (!ramKey.length) return NO;
+    BOOL hit = NO;
+    os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+    hit = ([gAMPreviewPipelineCache objectForKey:ramKey] != nil);
+    os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+    return hit;
+}
+
+static id<MTLLibrary> AMResolvePrewarmLibrary(id<MTLDevice> dev, id<MTLLibrary> defLib, NSString *libHash) {
+    if (!dev || !libHash.length) return nil;
+    if ([libHash isEqualToString:@"__default__"]) return defLib;
+
+    NSString *knownDevKey = nil;
+    os_unfair_lock_lock(&gAMShaderSourceLock);
+    knownDevKey = gAMContentHashToLibKey[libHash];
+    os_unfair_lock_unlock(&gAMShaderSourceLock);
+
+    if (knownDevKey.length > 0 && gAMPreviewShaderLibCache) {
+        id<MTLLibrary> cached = nil;
+        os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+        cached = [gAMPreviewShaderLibCache objectForKey:knownDevKey];
+        os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+        if (cached) return cached;
+    }
+
+    NSString *srcPath = [AMShaderSourcesDirPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", libHash]];
+    NSData *data = [NSData dataWithContentsOfFile:srcPath];
+    if (data.length == 0) return nil;
+    id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *src = [obj[@"src"] isKindOfClass:[NSString class]] ? obj[@"src"] : nil;
+    if (!src.length) return nil;
+    MTLCompileOptions *opts = AMDeserializeCompileOptions(obj[@"opts"]);
+    NSError *err = nil;
+    // Calls through AMHook_mtlNewLibSync -> caches in gAMPreviewShaderLibCache, tags custom AE shaders & hooks newFunctionWithName:
+    return [dev newLibraryWithSource:src options:opts error:&err];
+}
+
+static void AMPrewarmSingleRecipe(id<MTLDevice> dev, id<MTLLibrary> defLib, NSDictionary *recipe) {
+    if (!dev || !recipe) return;
+    if (AMIsRecipeAlreadyWarmInRAM(dev, recipe)) return;
+
+    NSString *vl = recipe[@"vl"];
+    NSString *vn = recipe[@"vn"];
+    NSString *fl = recipe[@"fl"];
+    NSString *fn = recipe[@"fn"];
+    if (!vl.length || !vn.length || !fl.length || !fn.length) return;
+
+    id<MTLLibrary> vLib = AMResolvePrewarmLibrary(dev, defLib, vl);
+    if (!vLib) return;
+    id<MTLLibrary> fLib = [fl isEqualToString:vl] ? vLib : AMResolvePrewarmLibrary(dev, defLib, fl);
+    if (!fLib) return;
+
+    id<MTLFunction> vFunc = [vLib newFunctionWithName:vn];
+    id<MTLFunction> fFunc = [fLib newFunctionWithName:fn];
+    if (!vFunc || !fFunc) return;
+
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vFunc;
+    desc.fragmentFunction = fFunc;
+    NSUInteger sc = [recipe[@"sc"] unsignedIntegerValue];
+    if (sc < 1) sc = 1;
+    if (@available(iOS 16.0, *)) {
+        desc.rasterSampleCount = sc;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        desc.sampleCount = sc;
+#pragma clang diagnostic pop
+    }
+    desc.alphaToCoverageEnabled = [recipe[@"a2c"] boolValue];
+    desc.alphaToOneEnabled = [recipe[@"a2o"] boolValue];
+    desc.rasterizationEnabled = [recipe[@"rast"] boolValue];
+    desc.depthAttachmentPixelFormat = (MTLPixelFormat)[recipe[@"dpf"] unsignedIntegerValue];
+    desc.stencilAttachmentPixelFormat = (MTLPixelFormat)[recipe[@"spf"] unsignedIntegerValue];
+
+    NSArray<NSDictionary *> *caList = [recipe[@"ca"] isKindOfClass:[NSArray class]] ? recipe[@"ca"] : nil;
+    for (NSDictionary *a in caList) {
+        if (![a isKindOfClass:[NSDictionary class]]) continue;
+        NSUInteger idx = [a[@"i"] unsignedIntegerValue];
+        if (idx >= 4) continue;
+        MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[idx];
+        att.pixelFormat = (MTLPixelFormat)[a[@"pf"] unsignedIntegerValue];
+        att.blendingEnabled = [a[@"be"] boolValue];
+        att.writeMask = (MTLColorWriteMask)[a[@"wm"] unsignedIntegerValue];
+        att.rgbBlendOperation = (MTLBlendOperation)[a[@"rbo"] unsignedIntegerValue];
+        att.alphaBlendOperation = (MTLBlendOperation)[a[@"abo"] unsignedIntegerValue];
+        att.sourceRGBBlendFactor = (MTLBlendFactor)[a[@"srgb"] unsignedIntegerValue];
+        att.destinationRGBBlendFactor = (MTLBlendFactor)[a[@"drgb"] unsignedIntegerValue];
+        att.sourceAlphaBlendFactor = (MTLBlendFactor)[a[@"sa"] unsignedIntegerValue];
+        att.destinationAlphaBlendFactor = (MTLBlendFactor)[a[@"da"] unsignedIntegerValue];
+    }
+
+    // Re-check RAM cache in O(1) in case foreground rendering compiled it just now
+    NSString *ramKey = AMRenderPipelineCacheKey(dev, desc);
+    if (ramKey.length > 0 && gAMPreviewPipelineCache) {
+        BOOL alreadyCached = NO;
+        os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+        alreadyCached = ([gAMPreviewPipelineCache objectForKey:ramKey] != nil);
+        os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+        if (alreadyCached) return;
+    }
+
+    NSError *err = nil;
+    // Goes through AMHook_mtlNewRenderPipelineSync -> uses managed MTLBinaryArchive, populates RAM cache & custom AE PSOs
+    id<MTLRenderPipelineState> rps = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
+    (void)rps;
+}
+
+static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewController *editVC, AMShaderPrewarmHUDView *hudView) {
+    if (!projectUUID.length || !editVC) return;
+
+    // Switch active project session (flush previous project manifest if any)
+    AMFlushActiveProjectManifestNow();
+
+    uintptr_t vcPtr = (uintptr_t)(__bridge void *)editVC;
+    os_unfair_lock_lock(&gAMProjectManifestLock);
+    gAMActiveProjectUUID = [projectUUID copy];
+    gAMActiveProjectEditVCPtr = vcPtr;
+    if (!gAMActiveProjectRecipes) gAMActiveProjectRecipes = [NSMutableArray arrayWithCapacity:32];
+    else [gAMActiveProjectRecipes removeAllObjects];
+    if (!gAMActiveProjectRecipeKeys) gAMActiveProjectRecipeKeys = [NSMutableSet setWithCapacity:32];
+    else [gAMActiveProjectRecipeKeys removeAllObjects];
+    gAMActiveProjectManifestDirty = NO;
+    os_unfair_lock_unlock(&gAMProjectManifestLock);
+
+    uint64_t myGen = __atomic_add_fetch(&gAMPrewarmGeneration, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAMPrewarmCancelled, NO, __ATOMIC_RELEASE);
+
+    NSString *uuidCopy = [projectUUID copy];
+    __weak AMShaderPrewarmHUDView *weakHUD = hudView;
+
+    dispatch_async(AMShaderPrewarmSerialQueue(), ^{
+        @autoreleasepool {
+            @try {
+                if (__atomic_load_n(&gAMPrewarmCancelled, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gAMPrewarmGeneration, __ATOMIC_ACQUIRE) != myGen) {
+                    return;
+                }
+
+                // Load existing per-project shader manifest (if any)
+                NSString *manifestPath = AMProjectManifestPathForUUID(uuidCopy);
+                NSData *mData = manifestPath.length ? [NSData dataWithContentsOfFile:manifestPath] : nil;
+                if (mData.length == 0) return;
+
+                id mObj = [NSPropertyListSerialization propertyListWithData:mData options:NSPropertyListImmutable format:nil error:nil];
+                if (![mObj isKindOfClass:[NSDictionary class]]) return;
+                NSArray<NSDictionary *> *diskRecipes = [mObj[@"psos"] isKindOfClass:[NSArray class]] ? mObj[@"psos"] : nil;
+                if (diskRecipes.count == 0) return;
+
+                // Seed active session manifest with disk recipes so new edits merge cleanly
+                os_unfair_lock_lock(&gAMProjectManifestLock);
+                if ([gAMActiveProjectUUID isEqualToString:uuidCopy]) {
+                    for (NSDictionary *r in diskRecipes) {
+                        if (![r isKindOfClass:[NSDictionary class]]) continue;
+                        NSString *rk = [r[@"rk"] isKindOfClass:[NSString class]] ? r[@"rk"] : nil;
+                        if (!rk.length || [gAMActiveProjectRecipeKeys containsObject:rk]) continue;
+                        if (gAMActiveProjectRecipes.count >= kAMProjectManifestMaxPSOs) break;
+                        [gAMActiveProjectRecipeKeys addObject:rk];
+                        [gAMActiveProjectRecipes addObject:r];
+                    }
+                }
+                os_unfair_lock_unlock(&gAMProjectManifestLock);
+
+                if (!AMPrewarmSystemAllowsWork()) return;
+
+                id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+                if (!dev) return;
+                id<MTLLibrary> defLib = [dev newDefaultLibrary];
+
+                // Deduplicate against AMBoundedEngineCache in O(1) before touching HUD
+                NSMutableArray<NSDictionary *> *toWarm = [NSMutableArray arrayWithCapacity:diskRecipes.count];
+                for (NSDictionary *r in diskRecipes) {
+                    if (![r isKindOfClass:[NSDictionary class]]) continue;
+                    if (!AMIsRecipeAlreadyWarmInRAM(dev, r)) {
+                        [toWarm addObject:r];
+                    }
+                }
+
+                NSUInteger total = toWarm.count;
+                if (total == 0) return;
+
+                // Ensure managed MTLBinaryArchive is loaded before warming loop
+                (void)AMEnsureManagedBinaryArchiveForDevice(dev);
+
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (__atomic_load_n(&gAMPrewarmCancelled, __ATOMIC_ACQUIRE) ||
+                        __atomic_load_n(&gAMPrewarmGeneration, __ATOMIC_ACQUIRE) != myGen) {
+                        return;
+                    }
+                    AMShaderPrewarmHUDView *hud = weakHUD;
+                    if (hud) [hud showWithTotal:total];
+                });
+
+                gAMInShaderPrewarmThread = YES;
+                NSUInteger loaded = 0;
+                BOOL aborted = NO;
+                @try {
+                    for (NSDictionary *recipe in toWarm) {
+                        @autoreleasepool {
+                            if (__atomic_load_n(&gAMPrewarmCancelled, __ATOMIC_ACQUIRE) ||
+                                __atomic_load_n(&gAMPrewarmGeneration, __ATOMIC_ACQUIRE) != myGen ||
+                                !AMPrewarmSystemAllowsWork()) {
+                                aborted = YES;
+                                break;
+                            }
+
+                            AMPrewarmSingleRecipe(dev, defLib, recipe);
+                            loaded++;
+
+                            NSUInteger curLoaded = loaded;
+                            BOOL isFinal = (curLoaded == total);
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (__atomic_load_n(&gAMPrewarmCancelled, __ATOMIC_ACQUIRE) ||
+                                    __atomic_load_n(&gAMPrewarmGeneration, __ATOMIC_ACQUIRE) != myGen) {
+                                    return;
+                                }
+                                AMShaderPrewarmHUDView *hud = weakHUD;
+                                if (hud) [hud updateLoaded:curLoaded total:total force:isFinal];
+                            });
+                        }
+                    }
+                } @finally {
+                    gAMInShaderPrewarmThread = NO;
+                }
+
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    AMShaderPrewarmHUDView *hud = weakHUD;
+                    if (!hud) return;
+                    if (aborted || __atomic_load_n(&gAMPrewarmCancelled, __ATOMIC_ACQUIRE) ||
+                        __atomic_load_n(&gAMPrewarmGeneration, __ATOMIC_ACQUIRE) != myGen) {
+                        [hud hideImmediately:YES];
+                    } else {
+                        [hud finishAndFadeOut];
+                    }
+                });
+            } @catch (__unused NSException *ex) {
+                gAMInShaderPrewarmThread = NO;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    AMShaderPrewarmHUDView *hud = weakHUD;
+                    if (hud) [hud hideImmediately:YES];
+                });
+            }
+        }
+    });
+}
+
+// Extract project UUID directly from ProjectEditVC.projectInfo.path (covers ALL entry points:
+// homepage tap, search overlay, templates, create project, import, deep links).
+static NSString *AMExtractProjectUUIDFromEditVC(UIViewController *editVC) {
+    if (!editVC) return nil;
+#if defined(__arm64__)
+    @try {
+        intptr_t slide = AMMainBinarySlide();
+        ptrdiff_t projInfoOff = *(ptrdiff_t *)(0x1033e5df0ULL + (uintptr_t)slide);
+        if (projInfoOff <= 0 || projInfoOff > 4096) return nil;
+        void *infoMeta = ((void *(*)(uintptr_t))(0x1003c5d54ULL + (uintptr_t)slide))(0);
+        if (!infoMeta) return nil;
+        int32_t pathOff = *(int32_t *)((const uint8_t *)infoMeta + 0x10);
+        if (pathOff < 0 || pathOff > 1024) return nil;
+
+        const uint8_t *urlPtr = (const uint8_t *)(__bridge void *)editVC + projInfoOff + pathOff;
+        if (*(const uint64_t *)urlPtr == 0) return nil;
+
+        // Verified stub 0x1025b1f60: Foundation.URL._bridgeToObjectiveC() -> retained NSURL *
+        uintptr_t fnBridgeURL = (uintptr_t)(0x1025b1f60ULL + (uintptr_t)slide);
+        struct { uint64_t selfPtr, fn, outURL; } args = { (uint64_t)urlPtr, (uint64_t)fnBridgeURL, 0 };
+        __asm__ volatile(
+            "stp x19, x20, [sp, #-16]!\n"
+            "mov x19, %[a]\n"
+            "ldr x20, [x19, #0]\n"
+            "ldr x9,  [x19, #8]\n"
+            "blr x9\n"
+            "str x0,  [x19, #16]\n"
+            "ldp x19, x20, [sp], #16\n"
+            :
+            : [a] "r"(&args)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+              "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+              "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory"
+        );
+        if (args.outURL == 0) return nil;
+        NSURL *url = (__bridge_transfer NSURL *)(void *)args.outURL;
+        if (![url isKindOfClass:[NSURL class]]) return nil;
+        NSString *stem = [[url lastPathComponent] stringByDeletingPathExtension];
+        if (!stem.length) return nil;
+
+        NSMutableString *clean = [NSMutableString stringWithCapacity:stem.length];
+        for (NSUInteger i = 0; i < stem.length; i++) {
+            unichar c = [stem characterAtIndex:i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                [clean appendFormat:@"%C", c];
+            }
+        }
+        return clean.length > 0 ? clean : nil;
+    } @catch (__unused NSException *ex) {
+        return nil;
+    }
+#else
+    return nil;
+#endif
+}
+
+static IMP gOrigProjectEditVCViewDidLoad = NULL;
+static IMP gOrigProjectEditVCViewWillAppear = NULL;
+static IMP gOrigProjectEditVCViewWillDisappear = NULL;
+
+static AMShaderPrewarmHUDView *AMEnsurePrewarmHUDInEditVC(UIViewController *editVC) {
+    if (!editVC || !editVC.isViewLoaded || !editVC.view) return nil;
+    AMShaderPrewarmHUDView *hud = objc_getAssociatedObject(editVC, kAMProjectEditHUDKey);
+    if (!hud) {
+        hud = [[AMShaderPrewarmHUDView alloc] initWithFrame:CGRectZero];
+        [editVC.view addSubview:hud];
+        [NSLayoutConstraint activateConstraints:@[
+            [hud.centerXAnchor constraintEqualToAnchor:editVC.view.centerXAnchor],
+            [hud.topAnchor constraintEqualToAnchor:editVC.view.safeAreaLayoutGuide.topAnchor constant:54.0],
+        ]];
+        objc_setAssociatedObject(editVC, kAMProjectEditHUDKey, hud, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (hud.superview != editVC.view) {
+        [editVC.view addSubview:hud];
+    }
+    gAMActivePrewarmHUD = hud;
+    return hud;
+}
+
+static void AMHook_projectEditVCViewDidLoad(id self, SEL _cmd) {
+    if (gOrigProjectEditVCViewDidLoad) {
+        ((void (*)(id, SEL))gOrigProjectEditVCViewDidLoad)(self, _cmd);
+    }
+    @try {
+        UIViewController *editVC = (UIViewController *)self;
+        if (!objc_getAssociatedObject(editVC, kAMProjectEditSentinelKey)) {
+            AMProjectEditSessionSentinel *sentinel = [[AMProjectEditSessionSentinel alloc] init];
+            sentinel->_vcPtr = (uintptr_t)(__bridge void *)editVC;
+            objc_setAssociatedObject(editVC, kAMProjectEditSentinelKey, sentinel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        NSString *uuid = AMExtractProjectUUIDFromEditVC(editVC);
+        if (uuid.length > 0) {
+            objc_setAssociatedObject(editVC, kAMProjectEditUUIDKey, uuid, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            AMShaderPrewarmHUDView *hud = AMEnsurePrewarmHUDInEditVC(editVC);
+            AMProjectPrewarmBeginForProject(uuid, editVC, hud);
+        }
+    } @catch (__unused NSException *ex) {}
+}
+
+static void AMHook_projectEditVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigProjectEditVCViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigProjectEditVCViewWillAppear)(self, _cmd, animated);
+    }
+    @try {
+        UIViewController *editVC = (UIViewController *)self;
+        NSString *uuid = objc_getAssociatedObject(editVC, kAMProjectEditUUIDKey);
+        if (!uuid.length) {
+            uuid = AMExtractProjectUUIDFromEditVC(editVC);
+            if (uuid.length > 0) {
+                objc_setAssociatedObject(editVC, kAMProjectEditUUIDKey, uuid, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            }
+        }
+        if (uuid.length > 0) {
+            AMShaderPrewarmHUDView *hud = AMEnsurePrewarmHUDInEditVC(editVC);
+            os_unfair_lock_lock(&gAMProjectManifestLock);
+            BOOL needsSession = (![gAMActiveProjectUUID isEqualToString:uuid]);
+            os_unfair_lock_unlock(&gAMProjectManifestLock);
+            if (needsSession) {
+                AMProjectPrewarmBeginForProject(uuid, editVC, hud);
+            }
+        }
+    } @catch (__unused NSException *ex) {}
+}
+
+static void AMHook_projectEditVCViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigProjectEditVCViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigProjectEditVCViewWillDisappear)(self, _cmd, animated);
+    }
+    @try {
+        UIViewController *editVC = (UIViewController *)self;
+        // Immediately cancel/pause prewarm and flush project shader manifest on close or cover
+        AMProjectPrewarmCancel(YES);
+        AMFlushActiveProjectManifestNow();
+        if (editVC.isMovingFromParentViewController || editVC.isBeingDismissed) {
+            uintptr_t vcPtr = (uintptr_t)(__bridge void *)editVC;
+            os_unfair_lock_lock(&gAMProjectManifestLock);
+            if (gAMActiveProjectEditVCPtr == vcPtr) {
+                gAMActiveProjectUUID = nil;
+                gAMActiveProjectEditVCPtr = 0;
+                [gAMActiveProjectRecipes removeAllObjects];
+                [gAMActiveProjectRecipeKeys removeAllObjects];
+                gAMActiveProjectManifestDirty = NO;
+            }
+            os_unfair_lock_unlock(&gAMProjectManifestLock);
+        }
+    } @catch (__unused NSException *ex) {}
+}
+
+static void AMInstallProjectShaderPrewarmHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class editCls = NSClassFromString(@"_TtC12AlightMotion13ProjectEditVC");
+        if (!editCls) return;
+        Method mVDL = class_getInstanceMethod(editCls, @selector(viewDidLoad));
+        if (mVDL) {
+            gOrigProjectEditVCViewDidLoad = method_setImplementation(mVDL, (IMP)AMHook_projectEditVCViewDidLoad);
+        }
+        Method mVWA = class_getInstanceMethod(editCls, @selector(viewWillAppear:));
+        if (mVWA) {
+            gOrigProjectEditVCViewWillAppear = method_setImplementation(mVWA, (IMP)AMHook_projectEditVCViewWillAppear);
+        }
+        Method mVWD = class_getInstanceMethod(editCls, @selector(viewWillDisappear:));
+        if (mVWD) {
+            gOrigProjectEditVCViewWillDisappear = method_setImplementation(mVWD, (IMP)AMHook_projectEditVCViewWillDisappear);
+        }
     });
 }
 static IMP gOrigAVCompReqFinishFrame = NULL;
@@ -43413,6 +45044,7 @@ static void AlightMotionModsInit(void) {
                     &gOrigAppAttestAttestKey);
     AMInstallSideStoreStabilityGuard();
     AMInstallPreviewEngineOptimizer();
+    AMInstallProjectShaderPrewarmHooks();
 
     // Module 33: Export Estimated Time Remaining (ETA)
     AMSwizzleMethod(@"_TtC12AlightMotion8ExportVC",
@@ -43474,7 +45106,6 @@ static void AlightMotionModsInit(void) {
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                static NSString *const kAMModBuildVersion = @"2026.12.24-5";
                 NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/Zoronwisyt/Very-Good-IPA/main/version.json"];
                 NSURLRequest *req = [NSURLRequest requestWithURL:url
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
