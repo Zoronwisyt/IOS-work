@@ -50,7 +50,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.24-8";
+static NSString *const kAMModBuildVersion = @"2026.12.24-10";
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
 static NSString *const kAMPreviewAdaptiveKey = @"AMModPreviewAdaptiveMode";
 static NSString *const kAMPreviewAdaptiveDefaultV2Key = @"AMModPreviewAdaptiveDefaultV2";
@@ -956,7 +956,6 @@ static id<MTLDevice> gAMPrivateScratchHeapDev = nil;
 static volatile uint64_t gAMPrivateHeapCooldownUntilNs = 0;
 
 static const void *kAMReqIsExportKey = &kAMReqIsExportKey;
-static thread_local __unsafe_unretained id gAMAdaptiveFinalCB = nil;
 static void AMAdaptiveResRecordSampleMs(double frameMs, BOOL fromGPUCallback);
 
 static os_unfair_lock gAMCVTexCacheLock = OS_UNFAIR_LOCK_INIT;
@@ -986,10 +985,7 @@ static IMP gOrigMTLNewRenderPipelineSync = NULL;
 static IMP gOrigMTLNewRenderPipelineAsync = NULL;
 static IMP gOrigMTLNewComputePipelineSync = NULL;
 static IMP gOrigMTLNewSamplerState = NULL;
-static IMP gOrigMTLNewCommandQueue = NULL;
 static IMP gOrigMTLNewTextureWithDesc = NULL;
-static IMP gOrigMTLNewBufferWithBytes = NULL;
-static IMP gOrigMTLNewBufferWithLength = NULL;
 static IMP gOrigMTKNewTexCGImage = NULL;
 
 // Forward declarations for on-device MTLBinaryArchive cache & project-scoped shader prewarming
@@ -1053,6 +1049,7 @@ static void AMCustomShaderPropagateFunctionTag(id<MTLLibrary> lib, id<MTLFunctio
 static void AMCustomShaderRegisterRenderPSO(MTLRenderPipelineDescriptor *desc, id<MTLRenderPipelineState> rps);
 static void AMDeepGlowCaptureFragmentBytes(id encoder, const void *bytes, NSUInteger length, NSUInteger index);
 static void AMInstallDeepGlowMetalHooks(void);
+static void AMInstallPuppetMetalHook(void);
 
 static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines) {
     AMCustomShaderPurgeCaches();
@@ -1137,39 +1134,6 @@ static void AMConfigurePreviewPlaybackItem(AVPlayer *player, AVPlayerItem *item)
 static NSString *AMPreviewShaderContentHash(NSString *source, MTLCompileOptions *options) {
     if (!source.length) return nil;
     NSMutableString *sig = [NSMutableString stringWithCapacity:source.length + 128];
-    [sig appendString:source];
-    [sig appendString:@"|fm:"];
-    BOOL fm = options ? options.fastMathEnabled : YES;
-    [sig appendString:fm ? @"1" : @"0"];
-    [sig appendFormat:@"|lv:%lu", (unsigned long)(options ? options.languageVersion : 0)];
-    if (options && [options respondsToSelector:@selector(preserveInvariance)]) {
-        BOOL pi = ((BOOL (*)(id, SEL))objc_msgSend)(options, @selector(preserveInvariance));
-        [sig appendString:pi ? @"|pi:1" : @"|pi:0"];
-    }
-    if (options && options.preprocessorMacros.count > 0) {
-        NSArray<NSString *> *keys = [[options.preprocessorMacros allKeys] sortedArrayUsingSelector:@selector(compare:)];
-        for (NSString *k in keys) {
-            [sig appendFormat:@"|%@=%@", k, options.preprocessorMacros[k]];
-        }
-    }
-    NSData *utf8 = [sig dataUsingEncoding:NSUTF8StringEncoding];
-    if (!utf8) return nil;
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(utf8.bytes, (CC_LONG)utf8.length, digest);
-    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
-    static const char kHex[] = "0123456789abcdef";
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-        hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
-        hex[i * 2 + 1] = kHex[digest[i] & 0xF];
-    }
-    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
-    return [NSString stringWithUTF8String:hex];
-}
-
-static NSString *AMPreviewShaderCacheKey(id dev, NSString *source, MTLCompileOptions *options) {
-    if (!source.length) return nil;
-    NSMutableString *sig = [NSMutableString stringWithCapacity:source.length + 144];
-    [sig appendFormat:@"dev:%lx|", (unsigned long)(uintptr_t)(__bridge void *)dev];
     [sig appendString:source];
     [sig appendString:@"|fm:"];
     BOOL fm = options ? options.fastMathEnabled : YES;
@@ -1326,8 +1290,8 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
     }
     if (gAMPreviewShaderLibCache && source.length > 0) {
         @try {
-            key = AMPreviewShaderCacheKey(self, source, options);
             contentHash = AMPreviewShaderContentHash(source, options);
+            key = contentHash.length ? [NSString stringWithFormat:@"%lx|%@", (unsigned long)(uintptr_t)(__bridge void *)self, contentHash] : nil;
             if (key) {
                 id<MTLLibrary> cached = nil;
                 os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
@@ -1408,8 +1372,8 @@ static void AMHook_mtlNewLibAsync(id self, SEL _cmd, NSString *source, MTLCompil
     }
     if (gAMPreviewShaderLibCache && source.length > 0) {
         @try {
-            key = AMPreviewShaderCacheKey(self, source, options);
             contentHash = AMPreviewShaderContentHash(source, options);
+            key = contentHash.length ? [NSString stringWithFormat:@"%lx|%@", (unsigned long)(uintptr_t)(__bridge void *)self, contentHash] : nil;
             if (key) {
                 id<MTLLibrary> cached = nil;
                 os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
@@ -1837,26 +1801,6 @@ static id<MTLSamplerState> AMHook_mtlNewSamplerState(id self, SEL _cmd, MTLSampl
     return ss;
 }
 
-typedef id<MTLCommandQueue> (*AMOrigMTLNewCommandQueueFn)(id, SEL) NS_RETURNS_RETAINED;
-static id<MTLCommandQueue> AMHook_mtlNewCommandQueue(id self, SEL _cmd) NS_RETURNS_RETAINED {
-    id<MTLDevice> dev = (id<MTLDevice>)self;
-    unsigned long long physMem = [NSProcessInfo processInfo].physicalMemory;
-    // Keep tighter command-buffer cap on <=4.8 GB devices (e.g. 4 GB iPhone 11) so CPU encoding
-    // does not outrun the GPU and starve CoreAnimation/UIKit or spike wired GPU memory.
-    NSUInteger maxCB = (physMem > 4800000000ULL) ? 128 : 96;
-    if ([dev respondsToSelector:@selector(newCommandQueueWithMaxCommandBufferCount:)]) {
-        id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:maxCB];
-        if (q) {
-            AMLogEvent(@"METAL", @"newCommandQueue maxCB=%lu physMB=%llu",
-                       (unsigned long)maxCB, physMem / (1024ULL * 1024ULL));
-            return q;
-        }
-    }
-    return gOrigMTLNewCommandQueue
-        ? ((AMOrigMTLNewCommandQueueFn)gOrigMTLNewCommandQueue)(self, _cmd)
-        : nil;
-}
-
 static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOverflow, NSUInteger *outHeapSize) {
     if (outHeapSize) *outHeapSize = 0;
     unsigned long long physMem = [NSProcessInfo processInfo].physicalMemory;
@@ -1977,7 +1921,7 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
 
                     for (int i = 0; i < localCount; i++) {
                         id<MTLHeap> h = localHeaps[i];
-                        if (h && sa.size <= ((localSizes[i] * 3) / 4) &&
+                        if (h && sa.size <= ((localSizes[i] * 7) / 8) &&
                             [h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
                             id<MTLTexture> hTex = [h newTextureWithDescriptor:pDesc];
                             if (hTex) {
@@ -1986,7 +1930,7 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
                         }
                     }
 
-                    if (localCount < kAMMaxPrivateScratchHeaps && sa.size <= (24U * 1024U * 1024U)) {
+                    if (localCount < kAMMaxPrivateScratchHeaps && sa.size <= (32U * 1024U * 1024U)) {
                         id<MTLHeap> overflowHeap = nil;
                         NSUInteger overflowSize = 0;
                         os_unfair_lock_lock(&gAMPrivateHeapLock);
@@ -2001,7 +1945,7 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
                                        (unsigned long)(overflowSize / (1024U * 1024U)),
                                        (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
                         }
-                        if (overflowHeap && sa.size <= ((overflowSize * 3) / 4) &&
+                        if (overflowHeap && sa.size <= ((overflowSize * 7) / 8) &&
                             [overflowHeap maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
                             id<MTLTexture> hTex = [overflowHeap newTextureWithDescriptor:pDesc];
                             if (hTex) {
@@ -2019,26 +1963,6 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
     }
     return gOrigMTLNewTextureWithDesc
         ? ((AMOrigMTLNewTextureWithDescFn)gOrigMTLNewTextureWithDesc)(self, _cmd, desc)
-        : nil;
-}
-
-typedef id<MTLBuffer> (*AMOrigMTLNewBufferWithBytesFn)(id, SEL, const void *, NSUInteger, MTLResourceOptions) NS_RETURNS_RETAINED;
-static id<MTLBuffer> AMHook_mtlNewBufferWithBytes(id self, SEL _cmd, const void *pointer, NSUInteger length, MTLResourceOptions options) NS_RETURNS_RETAINED {
-    if (pointer != NULL && length > 0 && length <= (4U * 1024U * 1024U) && options == MTLResourceStorageModeShared) {
-        options = (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined);
-    }
-    return gOrigMTLNewBufferWithBytes
-        ? ((AMOrigMTLNewBufferWithBytesFn)gOrigMTLNewBufferWithBytes)(self, _cmd, pointer, length, options)
-        : nil;
-}
-
-typedef id<MTLBuffer> (*AMOrigMTLNewBufferWithLengthFn)(id, SEL, NSUInteger, MTLResourceOptions) NS_RETURNS_RETAINED;
-static id<MTLBuffer> AMHook_mtlNewBufferWithLength(id self, SEL _cmd, NSUInteger length, MTLResourceOptions options) NS_RETURNS_RETAINED {
-    if (length > 0 && length <= (4U * 1024U * 1024U) && options == MTLResourceStorageModeShared) {
-        options = (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined);
-    }
-    return gOrigMTLNewBufferWithLength
-        ? ((AMOrigMTLNewBufferWithLengthFn)gOrigMTLNewBufferWithLength)(self, _cmd, length, options)
         : nil;
 }
 
@@ -2345,21 +2269,9 @@ static void AMInstallPreviewEngineOptimizer(void) {
                 if (mSamp) {
                     gOrigMTLNewSamplerState = method_setImplementation(mSamp, (IMP)AMHook_mtlNewSamplerState);
                 }
-                Method mQueue = class_getInstanceMethod(devCls, @selector(newCommandQueue));
-                if (mQueue) {
-                    gOrigMTLNewCommandQueue = method_setImplementation(mQueue, (IMP)AMHook_mtlNewCommandQueue);
-                }
                 Method mTex = class_getInstanceMethod(devCls, @selector(newTextureWithDescriptor:));
                 if (mTex) {
                     gOrigMTLNewTextureWithDesc = method_setImplementation(mTex, (IMP)AMHook_mtlNewTextureWithDesc);
-                }
-                Method mBufBytes = class_getInstanceMethod(devCls, @selector(newBufferWithBytes:length:options:));
-                if (mBufBytes) {
-                    gOrigMTLNewBufferWithBytes = method_setImplementation(mBufBytes, (IMP)AMHook_mtlNewBufferWithBytes);
-                }
-                Method mBufLen = class_getInstanceMethod(devCls, @selector(newBufferWithLength:options:));
-                if (mBufLen) {
-                    gOrigMTLNewBufferWithLength = method_setImplementation(mBufLen, (IMP)AMHook_mtlNewBufferWithLength);
                 }
             }
         } @catch (__unused NSException *ex) {}
@@ -4393,8 +4305,6 @@ static double AMCompLogTakeElapsedMs(id request) {
     return (nowNs > startNs) ? ((double)(nowNs - startNs) / 1000000.0) : 0.0;
 }
 
-static volatile int64_t gAMPreviewFramesSinceCVFlush = 0;
-
 static void AMFinishExportRequestTracking(id req) {
     if (!req) return;
     if (objc_getAssociatedObject(req, kAMReqIsExportKey) != nil) {
@@ -4405,7 +4315,6 @@ static void AMFinishExportRequestTracking(id req) {
 }
 
 static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef frame) {
-    gAMAdaptiveFinalCB = nil;
     BOOL isExport = NO;
     if (frame) {
         @try {
@@ -4429,19 +4338,13 @@ static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef fram
     if (gOrigAVCompReqFinishFrame) {
         ((void (*)(id, SEL, CVPixelBufferRef))gOrigAVCompReqFinishFrame)(self, _cmd, frame);
     }
-    if (!isExport) {
-        if ((__atomic_add_fetch(&gAMPreviewFramesSinceCVFlush, 1, __ATOMIC_RELAXED) % 30) == 0) {
-            AMFlushCapturedCVMetalTextureCache();
-        }
-        if (frameMs > 0.0) {
-            AMLogRecordCompositorFrame(frameMs);
-        }
+    if (!isExport && frameMs > 0.0) {
+        AMLogRecordCompositorFrame(frameMs);
     }
     AMNotifyCompositorRequestFinished();
 }
 
 static void AMHook_avCompReqFinishCancel(id self, SEL _cmd) {
-    gAMAdaptiveFinalCB = nil;
     BOOL wasExport = (objc_getAssociatedObject(self, kAMReqIsExportKey) != nil);
     AMFinishExportRequestTracking(self);
     AMAdaptiveResClearRequest(self);
@@ -4458,7 +4361,6 @@ static void AMHook_avCompReqFinishCancel(id self, SEL _cmd) {
 }
 
 static void AMHook_avCompReqFinishError(id self, SEL _cmd, NSError *err) {
-    gAMAdaptiveFinalCB = nil;
     BOOL wasExport = (objc_getAssociatedObject(self, kAMReqIsExportKey) != nil);
     AMFinishExportRequestTracking(self);
     AMAdaptiveResClearRequest(self);
@@ -4570,10 +4472,45 @@ static void AMRequestCoalescedPreviewRedraw(void) {
 
 static IMP gOrigStartVideoCompReq = NULL;
 static IMP gOrigCancelAllPendingCompReqs = NULL;
+static IMP gOrigCompSourcePixelBufferAttrs = NULL;
+static IMP gOrigCompReqPixelBufferAttrs = NULL;
 static ptrdiff_t gCompImplOffset = -1;
 static ptrdiff_t gDynaResOffset = -1;
 static ptrdiff_t gAccumValOffset = -1;
 static Class gCompositorMetalClass = Nil;
+
+static NSDictionary *AMAugmentCompositorPixelBufferAttrs(NSDictionary *orig) {
+    if (![orig isKindOfClass:[NSDictionary class]]) {
+        return orig;
+    }
+    NSString *ioKey = (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey;
+    NSString *mtlKey = (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey;
+    if (orig[ioKey] != nil && orig[mtlKey] != nil) {
+        return orig;
+    }
+    NSMutableDictionary *aug = [orig mutableCopy];
+    if (aug[ioKey] == nil) {
+        aug[ioKey] = @{};
+    }
+    if (aug[mtlKey] == nil) {
+        aug[mtlKey] = @YES;
+    }
+    return [aug copy];
+}
+
+static NSDictionary *AMHook_compSourcePixelBufferAttrs(id self, SEL _cmd) {
+    NSDictionary *orig = gOrigCompSourcePixelBufferAttrs
+        ? ((NSDictionary *(*)(id, SEL))gOrigCompSourcePixelBufferAttrs)(self, _cmd)
+        : nil;
+    return AMAugmentCompositorPixelBufferAttrs(orig);
+}
+
+static NSDictionary *AMHook_compReqPixelBufferAttrs(id self, SEL _cmd) {
+    NSDictionary *orig = gOrigCompReqPixelBufferAttrs
+        ? ((NSDictionary *(*)(id, SEL))gOrigCompReqPixelBufferAttrs)(self, _cmd)
+        : nil;
+    return AMAugmentCompositorPixelBufferAttrs(orig);
+}
 
 static void AMResolveCompositorOffsets(Class compClass) {
     static dispatch_once_t onceToken;
@@ -16660,6 +16597,9 @@ static void AMInstallPuppetMetalHook(void) {
     }
     __atomic_store_n(&gAMPuppetAnySlotActive, anyActive, __ATOMIC_RELAXED);
     os_unfair_lock_unlock(&gAMPuppetRuntimeLock);
+    if (anyActive) {
+        AMInstallPuppetMetalHook();
+    }
 }
 
 @end
@@ -33284,6 +33224,7 @@ static void AMCustomShaderRegisterRenderPSO(MTLRenderPipelineDescriptor *desc, i
     os_unfair_lock_unlock(&gAMDeepGlowLock);
     __atomic_fetch_or(&gAMDeepGlowPSOBloomMask, AMCustomPSOBloomBits(ptr), __ATOMIC_RELEASE);
     __atomic_store_n(&gAMDeepGlowAnyPSOActive, 1, __ATOMIC_RELEASE);
+    AMInstallDeepGlowMetalHooks();
 }
 
 static uint8_t AMCustomShaderLookupPSO(id<MTLRenderPipelineState> rps, BOOL *outBlend) {
@@ -39415,7 +39356,6 @@ static NSIndexPath *AMHook_userParamWillSelectRow(id self, SEL _cmd, UITableView
 // --- Metal CommandBuffer / RenderCommandEncoder Hooks (DeepGlowFast + TimeSliceFast) ---
 
 static IMP gOrigMTLCmdBufRenderEncoderWithDesc = NULL;
-static IMP gOrigMTLCmdBufCommit = NULL;
 static IMP gOrigMTLEncSetRenderPipelineState = NULL;
 static IMP gOrigMTLEncSetFragmentTexture = NULL;
 static IMP gOrigMTLEncDrawPrimitives = NULL;
@@ -39428,49 +39368,19 @@ static id<MTLRenderCommandEncoder> AMHook_mtlCmdBufRenderEncoderWithDesc(id self
         ? ((id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *))gOrigMTLCmdBufRenderEncoderWithDesc)(self, _cmd, desc)
         : nil;
     if (!enc) return nil;
-    BOOL dgActive = (__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) != 0);
-    BOOL trackGpu = (gPreviewAdaptiveMode && __atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED) == 0);
-    if (__builtin_expect(!dgActive && !trackGpu, 1)) {
+    if (__builtin_expect(__atomic_load_n(&gAMDeepGlowAnyPSOActive, __ATOMIC_RELAXED) == 0, 1)) {
         return enc;
     }
     id<MTLTexture> dstTex = desc ? desc.colorAttachments[0].texture : nil;
-    if (trackGpu && dstTex && dstTex.iosurface != NULL) {
-        gAMAdaptiveFinalCB = self;
-    }
-    if (dgActive) {
-        if (dstTex) {
-            gAMDeepGlowEncState.reset();
-            gAMDeepGlowEncState.enc = enc;
-            gAMDeepGlowEncState.cmdBuf = (id<MTLCommandBuffer>)self;
-            gAMDeepGlowEncState.dstTex = dstTex;
-        } else if (gAMDeepGlowEncState.enc != nil) {
-            gAMDeepGlowEncState.reset();
-        }
+    if (dstTex) {
+        gAMDeepGlowEncState.reset();
+        gAMDeepGlowEncState.enc = enc;
+        gAMDeepGlowEncState.cmdBuf = (id<MTLCommandBuffer>)self;
+        gAMDeepGlowEncState.dstTex = dstTex;
+    } else if (gAMDeepGlowEncState.enc != nil) {
+        gAMDeepGlowEncState.reset();
     }
     return enc;
-}
-
-static void AMHook_mtlCmdBufCommit(id self, SEL _cmd) {
-    if (__builtin_expect(gAMAdaptiveFinalCB == self, 0)) {
-        gAMAdaptiveFinalCB = nil;
-        if (gPreviewAdaptiveMode && __atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED) == 0) {
-            @try {
-                uint64_t commitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                    uint64_t doneNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                    double gpuExecMs = 0.0;
-                    if (cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime) {
-                        gpuExecMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-                    }
-                    double wallMs = (doneNs > commitNs) ? ((double)(doneNs - commitNs) / 1000000.0) : 0.0;
-                    AMAdaptiveResRecordSampleMs(fmax(gpuExecMs, wallMs), YES);
-                }];
-            } @catch (__unused NSException *ex) {}
-        }
-    }
-    if (gOrigMTLCmdBufCommit) {
-        ((void (*)(id, SEL))gOrigMTLCmdBufCommit)(self, _cmd);
-    }
 }
 
 static void AMHook_mtlEncSetRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> pso) {
@@ -40935,13 +40845,13 @@ static void AMInstallDeepGlowMetalHooks(void) {
         };
 
         hookCls(cbCls, @selector(renderCommandEncoderWithDescriptor:), (IMP)AMHook_mtlCmdBufRenderEncoderWithDesc, &gOrigMTLCmdBufRenderEncoderWithDesc);
-        hookCls(cbCls, @selector(commit), (IMP)AMHook_mtlCmdBufCommit, &gOrigMTLCmdBufCommit);
         hookCls(encCls, @selector(setRenderPipelineState:), (IMP)AMHook_mtlEncSetRenderPipelineState, &gOrigMTLEncSetRenderPipelineState);
         hookCls(encCls, @selector(setFragmentTexture:atIndex:), (IMP)AMHook_mtlEncSetFragmentTexture, &gOrigMTLEncSetFragmentTexture);
         hookCls(encCls, @selector(drawPrimitives:vertexStart:vertexCount:), (IMP)AMHook_mtlEncDrawPrimitives, &gOrigMTLEncDrawPrimitives);
         hookCls(encCls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:), (IMP)AMHook_mtlEncDrawPrimitivesInst, &gOrigMTLEncDrawPrimitivesInst);
         hookCls(encCls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:), (IMP)AMHook_mtlEncDrawIndexedPrimitives, &gOrigMTLEncDrawIndexedPrimitives);
         hookCls(encCls, @selector(endEncoding), (IMP)AMHook_mtlEncEndEncoding, &gOrigMTLEncEndEncoding);
+        AMInstallPuppetMetalHook();
     });
 }
 
@@ -45799,6 +45709,14 @@ static void AlightMotionModsInit(void) {
                     @"startVideoCompositionRequest:",
                     (IMP)AMHook_startVideoCompositionRequest,
                     &gOrigStartVideoCompReq);
+    AMSwizzleMethod(@"_TtC12AlightMotion12AMCompositor",
+                    @"sourcePixelBufferAttributes",
+                    (IMP)AMHook_compSourcePixelBufferAttrs,
+                    &gOrigCompSourcePixelBufferAttrs);
+    AMSwizzleMethod(@"_TtC12AlightMotion12AMCompositor",
+                    @"requiredPixelBufferAttributesForRenderContext",
+                    (IMP)AMHook_compReqPixelBufferAttrs,
+                    &gOrigCompReqPixelBufferAttrs);
     {
         Class compCls = NSClassFromString(@"_TtC12AlightMotion12AMCompositor");
         SEL cancelSel = @selector(cancelAllPendingVideoCompositionRequests);
@@ -46047,12 +45965,8 @@ static void AlightMotionModsInit(void) {
                     (IMP)AMHook_projHolderExecSaveSync,
                     &gOrigProjHolderExecSaveSync);
 
-    // Module 7: Puppet Tool (EditingPanelVC native cards, Timeline KeyframeView diamonds, Metal uniform hook)
+    // Module 7: Puppet Tool (EditingPanelVC native cards, Timeline KeyframeView diamonds, lazy Metal hooks)
     [AMPuppetStore shared];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        AMInstallPuppetMetalHook();
-        AMInstallDeepGlowMetalHooks();
-    });
     AMSwizzleMethod(@"_TtC12AlightMotion14EditingPanelVC",
                     @"collectionView:numberOfItemsInSection:",
                     (IMP)AMHook_editingPanelNumItems,
