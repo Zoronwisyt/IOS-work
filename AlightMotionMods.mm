@@ -50,7 +50,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.24-11";
+static NSString *const kAMModBuildVersion = @"2026.12.24-12";
 static NSString *const kAMTweaksDisabledKey = @"AMModTweaksDisabled";
 static BOOL gAMTweaksDisabled = NO;
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
@@ -1112,7 +1112,7 @@ static void AMConfigurePreviewPlaybackItem(AVPlayer *player, AVPlayerItem *item)
             item.canUseNetworkResourcesForLiveStreamingWhilePaused = NO;
         }
         if ([item respondsToSelector:@selector(setPreferredMaximumResolution:)]) {
-            NSInteger div = gPreviewAdaptiveMode ? 1 : gPreviewDivisor;
+            NSInteger div = AMCurrentEffectivePreviewDivisor();
             if (div >= 2 && div <= 4) {
                 AVVideoComposition *vc = item.videoComposition;
                 CGSize rSize = vc ? vc.renderSize : CGSizeZero;
@@ -2376,9 +2376,10 @@ static NSString *AMProjectShadersDirPath(void) {
 }
 
 static NSString *AMComputeBinaryArchiveStamp(id<MTLDevice> dev) {
+    NSString *appShortVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"6.2.60";
     NSString *osVer = [[NSProcessInfo processInfo] operatingSystemVersionString] ?: @"";
     NSString *devName = (dev && [dev respondsToSelector:@selector(name)]) ? (dev.name ?: @"") : @"";
-    return [NSString stringWithFormat:@"%@|%@|%@", kAMModBuildVersion, osVer, devName];
+    return [NSString stringWithFormat:@"%@|%@|%@", appShortVer, osVer, devName];
 }
 
 static id AMGetLoadedManagedBinaryArchiveNoInit(void) {
@@ -3577,9 +3578,34 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                     return;
                 }
 
-                // Load existing per-project shader manifest (if any)
+                // Load existing per-project shader manifest (if any), or fall back to most recent manifest for new projects
+                BOOL isFallbackManifest = NO;
                 NSString *manifestPath = AMProjectManifestPathForUUID(uuidCopy);
                 NSData *mData = manifestPath.length ? [NSData dataWithContentsOfFile:manifestPath] : nil;
+                if (mData.length == 0) {
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    NSString *dirPath = AMProjectShadersDirPath();
+                    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dirPath error:nil];
+                    NSString *newestPath = nil;
+                    NSDate *newestDate = nil;
+                    for (NSString *entry in entries) {
+                        if (![entry hasSuffix:@".plist"]) continue;
+                        NSString *fullPath = [dirPath stringByAppendingPathComponent:entry];
+                        NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+                        NSDate *modDate = attrs[NSFileModificationDate];
+                        if (!newestPath || (modDate && (!newestDate || [modDate compare:newestDate] == NSOrderedDescending))) {
+                            newestPath = fullPath;
+                            newestDate = modDate;
+                        }
+                    }
+                    if (newestPath.length > 0) {
+                        mData = [NSData dataWithContentsOfFile:newestPath];
+                        if (mData.length > 0) {
+                            isFallbackManifest = YES;
+                            AMLogEvent(@"PREWARM", @"project=%@ using fallback manifest %@", uuidCopy, [newestPath lastPathComponent]);
+                        }
+                    }
+                }
                 if (mData.length == 0) {
                     AMLogEvent(@"PREWARM", @"project=%@ no manifest yet (first open; live HUD active)", uuidCopy);
                     return;
@@ -3592,20 +3618,25 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                     AMLogEvent(@"PREWARM", @"project=%@ empty manifest", uuidCopy);
                     return;
                 }
-
-                // Seed active session manifest with disk recipes so new edits merge cleanly
-                os_unfair_lock_lock(&gAMProjectManifestLock);
-                if ([gAMActiveProjectUUID isEqualToString:uuidCopy]) {
-                    for (NSDictionary *r in diskRecipes) {
-                        if (![r isKindOfClass:[NSDictionary class]]) continue;
-                        NSString *rk = [r[@"rk"] isKindOfClass:[NSString class]] ? r[@"rk"] : nil;
-                        if (!rk.length || [gAMActiveProjectRecipeKeys containsObject:rk]) continue;
-                        if (gAMActiveProjectRecipes.count >= kAMProjectManifestMaxPSOs) break;
-                        [gAMActiveProjectRecipeKeys addObject:rk];
-                        [gAMActiveProjectRecipes addObject:r];
-                    }
+                if (isFallbackManifest && diskRecipes.count > 32) {
+                    diskRecipes = [diskRecipes subarrayWithRange:NSMakeRange(0, 32)];
                 }
-                os_unfair_lock_unlock(&gAMProjectManifestLock);
+
+                // Seed active session manifest with disk recipes so new edits merge cleanly (never pollute new project manifests with fallback shaders)
+                if (!isFallbackManifest) {
+                    os_unfair_lock_lock(&gAMProjectManifestLock);
+                    if ([gAMActiveProjectUUID isEqualToString:uuidCopy]) {
+                        for (NSDictionary *r in diskRecipes) {
+                            if (![r isKindOfClass:[NSDictionary class]]) continue;
+                            NSString *rk = [r[@"rk"] isKindOfClass:[NSString class]] ? r[@"rk"] : nil;
+                            if (!rk.length || [gAMActiveProjectRecipeKeys containsObject:rk]) continue;
+                            if (gAMActiveProjectRecipes.count >= kAMProjectManifestMaxPSOs) break;
+                            [gAMActiveProjectRecipeKeys addObject:rk];
+                            [gAMActiveProjectRecipes addObject:r];
+                        }
+                    }
+                    os_unfair_lock_unlock(&gAMProjectManifestLock);
+                }
 
                 if (!AMPrewarmSystemAllowsWork()) {
                     AMLogEvent(@"PREWARM", @"project=%@ skipped (lpm=%d thermal=%ld export=%d availMB=%zu)",
@@ -4038,6 +4069,8 @@ static int gAMAdaptiveFastStreak = 0;
 static uint64_t gAMAdaptiveLastStepNs = 0;
 static uint64_t gAMAdaptiveLastStartNs = 0;
 static uint64_t gAMAdaptiveIdleSeq = 0;
+static uint64_t gAMAdaptiveLastFinishNs = 0;
+static double gAMAdaptiveLastGpuMs = 0.0;
 
 static void AMRefreshVisibleQualityButtonAsync(void);
 
@@ -4050,6 +4083,8 @@ static void AMAdaptiveResReset(NSInteger initialDiv) {
     gAMAdaptiveFastStreak = 0;
     gAMAdaptiveLastStepNs = 0;
     gAMAdaptiveLastStartNs = 0;
+    gAMAdaptiveLastFinishNs = 0;
+    gAMAdaptiveLastGpuMs = 0.0;
     gAMAdaptiveIdleSeq++;
     gAdaptiveDivisor = initialDiv;
     os_unfair_lock_unlock(&gAMAdaptiveLock);
@@ -4098,8 +4133,6 @@ static void AMAdaptiveResClearRequest(id request) {
     }
     os_unfair_lock_unlock(&gAMAdaptiveLock);
 }
-
-static double gAMAdaptiveLastGpuMs = 0.0;
 
 static void AMAdaptiveResRecordSampleMs(double frameMs, BOOL fromGPUCallback) {
     if (!gPreviewAdaptiveMode || frameMs <= 0.1 || frameMs > 15000.0) return;
@@ -4209,7 +4242,10 @@ static void AMAdaptiveResRecordSampleMs(double frameMs, BOOL fromGPUCallback) {
 static void AMAdaptiveResRecordFinish(id request, BOOL isExport) {
     if (!request || isExport || !gPreviewAdaptiveMode) return;
     uintptr_t key = (uintptr_t)(__bridge const void *)request;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t startNs = 0;
+    uint64_t prevFinishNs = 0;
+    BOOL paused = gAMPreviewPlayerPaused;
     os_unfair_lock_lock(&gAMAdaptiveLock);
     for (int i = 0; i < 16; i++) {
         if (gAMAdaptiveSlots[i].reqKey == key) {
@@ -4219,11 +4255,36 @@ static void AMAdaptiveResRecordFinish(id request, BOOL isExport) {
             break;
         }
     }
+    prevFinishNs = gAMAdaptiveLastFinishNs;
+    if (paused) {
+        gAMAdaptiveLastFinishNs = 0;
+    } else if (startNs != 0) {
+        gAMAdaptiveLastFinishNs = nowNs;
+    }
     os_unfair_lock_unlock(&gAMAdaptiveLock);
     if (startNs == 0) return;
 
-    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     double frameMs = (nowNs > startNs) ? ((double)(nowNs - startNs) / 1000000.0) : 0.0;
+    if (!paused && prevFinishNs > 0 && nowNs > prevFinishNs) {
+        double interFrameMs = (double)(nowNs - prevFinishNs) / 1000000.0;
+        if (interFrameMs <= 500.0) {
+            double targetMs = 16.67;
+            @try {
+                AVAsynchronousVideoCompositionRequest *avReq = (AVAsynchronousVideoCompositionRequest *)request;
+                if ([avReq respondsToSelector:@selector(renderContext)] && avReq.renderContext && avReq.renderContext.videoComposition) {
+                    CMTime fd = avReq.renderContext.videoComposition.frameDuration;
+                    if (CMTIME_IS_NUMERIC(fd) && fd.value > 0 && fd.timescale > 0) {
+                        double fdMs = CMTimeGetSeconds(fd) * 1000.0;
+                        targetMs = fmin(66.7, fmax(8.0, fdMs));
+                    }
+                }
+            } @catch (__unused NSException *ex) {}
+            if (interFrameMs > targetMs * 1.25) {
+                double normDeliveryMs = (interFrameMs / targetMs) * 16.67;
+                frameMs = fmax(frameMs, normDeliveryMs);
+            }
+        }
+    }
     AMAdaptiveResRecordSampleMs(frameMs, NO);
 }
 
