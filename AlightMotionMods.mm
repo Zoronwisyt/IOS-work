@@ -53,7 +53,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.25-2";
+static NSString *const kAMModBuildVersion = @"2026.12.25-3";
 static NSString *const kAMTweaksDisabledKey = @"AMModTweaksDisabled";
 static BOOL gAMTweaksDisabled = NO;
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
@@ -14207,12 +14207,90 @@ static UIColor *AMTweaksAmberColor(void) {
 @property (nonatomic, copy, nullable) NSArray<NSDictionary *> *cachedDiskProjects;
 @property (nonatomic, copy, nullable) NSSet<NSString *> *cachedProjectTitles;
 @property (nonatomic, assign) NSTimeInterval lastDiskRefresh;
+@property (nonatomic, assign) BOOL lastSelectionMode;
+@property (nonatomic, assign) BOOL lastTopButtonsVisible;
+@property (nonatomic, assign) BOOL lastFoldersVisible;
 + (instancetype)shared;
 - (void)start;
 - (void)tick;
 - (void)scheduleImmediateTick;
+- (void)layoutTopBarNowForMainVC:(UIViewController *)mainVC;
+- (void)syncFoldersWithProjectsScrollView:(UIScrollView *)scrollView;
 - (void)purgeTransientCaches;
 @end
+
+static UIView *AMSafeKVCView(id obj, NSString *key) {
+    if (!obj || !key.length) return nil;
+    @try {
+        id val = [obj valueForKey:key];
+        if ([val isKindOfClass:[UIView class]]) return (UIView *)val;
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    return nil;
+}
+
+static void AMSetViewVisibleAnimated(UIView *v, BOOL visible, CGFloat duration, BOOL withScale) {
+    if (!v) return;
+    if (visible) {
+        if (!v.hidden && v.alpha > 0.98) return;
+        v.hidden = NO;
+        if (duration <= 0.01) {
+            v.alpha = 1.0;
+            if (withScale) v.transform = CGAffineTransformIdentity;
+            return;
+        }
+        if (v.alpha < 0.05) {
+            v.alpha = 0.0;
+            if (withScale) v.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        }
+        [UIView animateWithDuration:duration
+                              delay:0.0
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut)
+                         animations:^{
+            v.alpha = 1.0;
+            if (withScale) v.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        if (v.hidden) return;
+        if (duration <= 0.01) {
+            v.alpha = 0.0;
+            v.hidden = YES;
+            if (withScale) v.transform = CGAffineTransformIdentity;
+            return;
+        }
+        [UIView animateWithDuration:duration
+                              delay:0.0
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseIn)
+                         animations:^{
+            v.alpha = 0.0;
+            if (withScale) v.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        } completion:^(BOOL finished) {
+            if (finished && v.alpha < 0.05) {
+                v.hidden = YES;
+                if (withScale) v.transform = CGAffineTransformIdentity;
+            }
+        }];
+    }
+}
+
+static CGRect AMFindMainVCLogoRectInView(UIView *topBarContent, UIView *targetView, CGFloat fallbackWidth, CGFloat fallbackSafeTop) {
+    if (topBarContent && targetView) {
+        UIImageView *bestLogo = nil;
+        CGFloat bestW = 0.0;
+        for (UIView *sub in topBarContent.subviews) {
+            if ([sub isKindOfClass:[UIImageView class]] && !sub.hidden && sub.bounds.size.width > bestW) {
+                bestW = sub.bounds.size.width;
+                bestLogo = (UIImageView *)sub;
+            }
+        }
+        if (bestLogo && bestW >= 60.0) {
+            CGRect r = [targetView convertRect:bestLogo.bounds fromView:bestLogo];
+            if (r.size.width >= 60.0) return r;
+        }
+    }
+    return CGRectMake((fallbackWidth - 135.0) * 0.5, fallbackSafeTop, 135.0, 56.0);
+}
 
 @implementation AMHomepageSearchOverlayManager
 
@@ -14338,7 +14416,34 @@ static UIColor *AMTweaksAmberColor(void) {
     });
 }
 
-- (void)ensureTweaksButtonInHostView:(UIView *)hostView {
+- (void)onTopButtonPressDown:(UIButton *)btn {
+    [UIView animateWithDuration:0.10
+                          delay:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut)
+                     animations:^{
+        btn.transform = CGAffineTransformMakeScale(0.90, 0.90);
+        btn.alpha = 0.72;
+    } completion:nil];
+}
+
+- (void)onTopButtonPressUp:(UIButton *)btn {
+    [UIView animateWithDuration:0.18
+                          delay:0.0
+         usingSpringWithDamping:0.75
+          initialSpringVelocity:0.6
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        btn.transform = CGAffineTransformIdentity;
+        btn.alpha = 1.0;
+    } completion:nil];
+}
+
+- (void)attachPressFeedbackToButton:(UIButton *)btn {
+    [btn addTarget:self action:@selector(onTopButtonPressDown:) forControlEvents:UIControlEventTouchDown];
+    [btn addTarget:self action:@selector(onTopButtonPressUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+}
+
+- (void)ensureTweaksButtonInTopHost:(UIView *)topHost {
     if (!self.tweaksButton) {
         UIButton *tbtn = [UIButton buttonWithType:UIButtonTypeSystem];
         tbtn.accessibilityLabel = gAMTweaksDisabled ? @"Rock Motion Tweaks (Safe Mode)" : @"Rock Motion Tweaks";
@@ -14347,11 +14452,12 @@ static UIColor *AMTweaksAmberColor(void) {
             tbtn.tintColor = [UIColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:1.0];
             tbtn.layer.borderColor = [UIColor colorWithRed:0.961 green:0.620 blue:0.043 alpha:0.55].CGColor;
         } else {
-            tbtn.backgroundColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08];
-            tbtn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0];
-            tbtn.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
+            // Native MainVC settingButton ink #1E2239
+            tbtn.backgroundColor = [UIColor colorWithRed:0.118 green:0.133 blue:0.224 alpha:0.07];
+            tbtn.tintColor = [UIColor colorWithRed:0.118 green:0.133 blue:0.224 alpha:1.0];
+            tbtn.layer.borderColor = [UIColor colorWithRed:0.118 green:0.133 blue:0.224 alpha:0.10].CGColor;
         }
-        tbtn.layer.cornerRadius = 16.0;
+        tbtn.layer.cornerRadius = 15.0;
         tbtn.layer.borderWidth = 0.5;
         if (@available(iOS 13.0, *)) {
             UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightSemibold];
@@ -14361,58 +14467,71 @@ static UIColor *AMTweaksAmberColor(void) {
             [tbtn setTitle:(gAMTweaksDisabled ? @"!" : @"T") forState:UIControlStateNormal];
         }
         [tbtn addTarget:self action:@selector(onTapTweaks) forControlEvents:UIControlEventTouchUpInside];
+        [self attachPressFeedbackToButton:tbtn];
         self.tweaksButton = tbtn;
     }
-    if (self.tweaksButton.superview != hostView) [hostView addSubview:self.tweaksButton];
-    [hostView bringSubviewToFront:self.tweaksButton];
+    if (self.tweaksButton.superview != topHost) {
+        [topHost addSubview:self.tweaksButton];
+    }
 }
 
-- (void)ensureButtonsInHostView:(UIView *)hostView {
-    [self ensureTweaksButtonInHostView:hostView];
+- (void)ensureButtonsInMainVC:(UIViewController *)mainVC fallbackHost:(UIView *)fallbackHost {
+    UIView *mainView = AMSafeKVCView(mainVC, @"mainView") ?: fallbackHost;
+    UIView *topBar = AMSafeKVCView(mainVC, @"topBar");
+    UIView *topHost = topBar ?: mainView;
+
+    [self ensureTweaksButtonInTopHost:topHost];
+
+    UIColor *nativeInk = [UIColor colorWithRed:0.118 green:0.133 blue:0.224 alpha:1.0]; // #1E2239 from MainVC nib
+    UIColor *nativeFill = [UIColor colorWithRed:0.118 green:0.133 blue:0.224 alpha:0.07];
+    CGColorRef nativeBorder = [UIColor colorWithRed:0.118 green:0.133 blue:0.224 alpha:0.10].CGColor;
+
     if (!self.searchButton) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
         btn.accessibilityLabel = @"Search Projects";
-        btn.backgroundColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08]; // subtle gray matching header
-        btn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0]; // #1D1E2C
-        btn.layer.cornerRadius = 16.0;
+        btn.backgroundColor = nativeFill;
+        btn.tintColor = nativeInk;
+        btn.layer.cornerRadius = 15.0;
         btn.layer.borderWidth = 0.5;
-        btn.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
+        btn.layer.borderColor = nativeBorder;
         if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.5 weight:UIImageSymbolWeightSemibold];
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightSemibold];
             [btn setImage:[UIImage systemImageNamed:@"magnifyingglass" withConfiguration:cfg] forState:UIControlStateNormal];
         } else {
             [btn setTitle:@"Q" forState:UIControlStateNormal];
         }
         [btn addTarget:self action:@selector(onTapSearch) forControlEvents:UIControlEventTouchUpInside];
+        [self attachPressFeedbackToButton:btn];
         self.searchButton = btn;
     }
 
     if (!self.importProjectsButton) {
         UIButton *ibtn = [UIButton buttonWithType:UIButtonTypeSystem];
         ibtn.accessibilityLabel = @"Import Projects";
-        ibtn.backgroundColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08];
-        ibtn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0];
-        ibtn.layer.cornerRadius = 16.0;
+        ibtn.backgroundColor = nativeFill;
+        ibtn.tintColor = nativeInk;
+        ibtn.layer.cornerRadius = 15.0;
         ibtn.layer.borderWidth = 0.5;
-        ibtn.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
+        ibtn.layer.borderColor = nativeBorder;
         if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightSemibold];
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightSemibold];
             [ibtn setImage:[UIImage systemImageNamed:@"square.and.arrow.down" withConfiguration:cfg] forState:UIControlStateNormal];
         } else {
             [ibtn setTitle:@"+" forState:UIControlStateNormal];
         }
         [ibtn addTarget:self action:@selector(onTapImportProjects) forControlEvents:UIControlEventTouchUpInside];
+        [self attachPressFeedbackToButton:ibtn];
         self.importProjectsButton = ibtn;
     }
 
     if (!self.backupButton) {
         UIButton *bbtn = [UIButton buttonWithType:UIButtonTypeSystem];
         bbtn.accessibilityLabel = @"Save and Backup Vault";
-        bbtn.backgroundColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08];
-        bbtn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0];
-        bbtn.layer.cornerRadius = 16.0;
+        bbtn.backgroundColor = nativeFill;
+        bbtn.tintColor = nativeInk;
+        bbtn.layer.cornerRadius = 15.0;
         bbtn.layer.borderWidth = 0.5;
-        bbtn.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
+        bbtn.layer.borderColor = nativeBorder;
         if (@available(iOS 13.0, *)) {
             UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightSemibold];
             NSString *sym = [[AMBackupManager shared] hasLinkedExternalFolder] ? @"externaldrive.badge.checkmark" : @"externaldrive";
@@ -14421,6 +14540,7 @@ static UIColor *AMTweaksAmberColor(void) {
             [bbtn setTitle:@"S" forState:UIControlStateNormal];
         }
         [bbtn addTarget:self action:@selector(onTapBackupVault) forControlEvents:UIControlEventTouchUpInside];
+        [self attachPressFeedbackToButton:bbtn];
         self.backupButton = bbtn;
     }
 
@@ -14428,12 +14548,12 @@ static UIColor *AMTweaksAmberColor(void) {
         UIButton *fbtn = [UIButton buttonWithType:UIButtonTypeSystem];
         fbtn.accessibilityLabel = @"Create Folder";
         fbtn.backgroundColor = [UIColor whiteColor];
-        fbtn.tintColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0];
-        [fbtn setTitleColor:[UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0] forState:UIControlStateNormal];
+        fbtn.tintColor = nativeInk;
+        [fbtn setTitleColor:nativeInk forState:UIControlStateNormal];
         fbtn.titleLabel.font = AMThemeFont(13.0, UIFontWeightSemibold);
         fbtn.layer.cornerRadius = 15.0;
         fbtn.layer.borderWidth = 1.0;
-        fbtn.layer.borderColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:0.08].CGColor;
+        fbtn.layer.borderColor = [UIColor colorWithRed:0.118 green:0.133 blue:0.224 alpha:0.09].CGColor;
         fbtn.layer.shadowColor = [UIColor blackColor].CGColor;
         fbtn.layer.shadowOpacity = 0.05;
         fbtn.layer.shadowRadius = 6.0;
@@ -14444,13 +14564,14 @@ static UIColor *AMTweaksAmberColor(void) {
             [fbtn setImage:[UIImage systemImageNamed:@"folder.badge.plus" withConfiguration:cfg] forState:UIControlStateNormal];
         }
         [fbtn addTarget:self action:@selector(onTapCreateFolder) forControlEvents:UIControlEventTouchUpInside];
+        [self attachPressFeedbackToButton:fbtn];
         self.foldersButton = fbtn;
     }
 
     if (!self.assignFolderButton) {
         UIButton *abtn = [UIButton buttonWithType:UIButtonTypeSystem];
         abtn.accessibilityLabel = @"Assign Folder";
-        abtn.backgroundColor = [UIColor colorWithRed:0.114 green:0.118 blue:0.173 alpha:1.0]; // #1D1E2C
+        abtn.backgroundColor = nativeInk;
         abtn.tintColor = [UIColor whiteColor];
         [abtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         abtn.titleLabel.font = AMThemeFont(14.0, UIFontWeightSemibold);
@@ -14467,6 +14588,7 @@ static UIColor *AMTweaksAmberColor(void) {
             [abtn setImage:[UIImage systemImageNamed:@"folder.badge.plus" withConfiguration:cfg] forState:UIControlStateNormal];
         }
         [abtn addTarget:self action:@selector(onTapAssignFolder) forControlEvents:UIControlEventTouchUpInside];
+        [self attachPressFeedbackToButton:abtn];
         self.assignFolderButton = abtn;
     }
 
@@ -14474,9 +14596,189 @@ static UIColor *AMTweaksAmberColor(void) {
         self.inlineFoldersView = [[AMHomepageFoldersInlineView alloc] initWithFrame:CGRectZero];
     }
 
-    for (UIView *v in @[self.inlineFoldersView, self.backupButton, self.tweaksButton, self.importProjectsButton, self.searchButton, self.foldersButton, self.assignFolderButton]) {
-        if (v.superview != hostView) [hostView addSubview:v];
-        [hostView bringSubviewToFront:v];
+    // Attach top-bar buttons inside MainVC.topBar so they slide at 120fps with mainViewOffsetX drawer
+    // and sit naturally under selectionHeaderContainer / modals.
+    for (UIView *v in @[self.backupButton, self.tweaksButton, self.importProjectsButton, self.searchButton]) {
+        if (v.superview != topHost) {
+            [topHost addSubview:v];
+        }
+    }
+
+    // Attach folders views inside MainVC.mainView BELOW topBar so they tuck cleanly underneath topBar on scroll
+    // and slide with mainView during Settings drawer / push-pop transitions.
+    for (UIView *v in @[self.inlineFoldersView, self.foldersButton]) {
+        if (v.superview != mainView) {
+            if (topBar && topBar.superview == mainView) {
+                [mainView insertSubview:v belowSubview:topBar];
+            } else {
+                [mainView addSubview:v];
+            }
+        }
+    }
+
+    if (self.assignFolderButton.superview != mainView) {
+        [mainView addSubview:self.assignFolderButton];
+    }
+}
+
+- (void)layoutTopBarNowForMainVC:(UIViewController *)mainVC {
+    if (!mainVC || !mainVC.isViewLoaded) return;
+    UIWindow *win = mainVC.view.window ?: AMKeyWindow();
+    if (!win) return;
+    UIView *mainView = AMSafeKVCView(mainVC, @"mainView") ?: mainVC.view;
+    UIView *topBar = AMSafeKVCView(mainVC, @"topBar");
+    UIView *topBarContent = AMSafeKVCView(mainVC, @"topBarContent");
+    UIView *settingBtn = AMSafeKVCView(mainVC, @"settingButton");
+    UIView *accountBtn = AMSafeKVCView(mainVC, @"accountButton");
+    UIView *topHost = topBar ?: mainView;
+    if (!topHost || topHost.bounds.size.width < 100.0) return;
+
+    CGFloat hostW = topHost.bounds.size.width;
+    CGFloat safeTopInHost = (topHost == topBar) ? topHost.safeAreaInsets.top : win.safeAreaInsets.top;
+    if (safeTopInHost < 1.0 && topHost == topBar && topHost.bounds.size.height > 56.5) {
+        safeTopInHost = topHost.bounds.size.height - 56.0;
+    }
+
+    CGRect settingRect = (settingBtn && settingBtn.window == win && settingBtn.bounds.size.width > 1.0)
+        ? [topHost convertRect:settingBtn.bounds fromView:settingBtn]
+        : CGRectMake(10.0, safeTopInHost + 13.0, 30.0, 30.0);
+    CGRect accountRect = (accountBtn && accountBtn.window == win && accountBtn.bounds.size.width > 1.0)
+        ? [topHost convertRect:accountBtn.bounds fromView:accountBtn]
+        : CGRectMake(hostW - 40.0, safeTopInHost + 13.0, 30.0, 30.0);
+    CGRect logoRect = AMFindMainVCLogoRectInView(topBarContent, topHost, hostW, safeTopInHost);
+
+    // Match native settingButton/accountButton diameter (30pt on iPhone, up to 34pt on iPad)
+    CGFloat size = round(MIN(34.0, MAX(28.0, settingRect.size.height > 1.0 ? settingRect.size.height : 30.0)));
+    CGFloat centerY = CGRectGetMidY(settingRect);
+    CGFloat sy = round(centerY - size * 0.5);
+
+    // Exact mirror-symmetric horizontal slot math between outer native buttons and centered logo
+    CGFloat leftStart = CGRectGetMaxX(settingRect);
+    CGFloat leftEnd = CGRectGetMinX(logoRect);
+    CGFloat rightStart = CGRectGetMaxX(logoRect);
+    CGFloat rightEnd = CGRectGetMinX(accountRect);
+    CGFloat slotW = MIN(leftEnd - leftStart, rightEnd - rightStart);
+    CGFloat availGap = MAX(0.0, slotW - 2.0 * size);
+    CGFloat gap = MIN(8.0, floor((availGap / 3.0) * 2.0) * 0.5);
+    if (gap < 4.0) gap = 4.0;
+
+    if (gAMTweaksDisabled) {
+        if (self.tweaksButton) {
+            CGFloat tx = round(leftStart + gap);
+            self.tweaksButton.layer.cornerRadius = size * 0.5;
+            self.tweaksButton.frame = CGRectMake(tx, sy, size, size);
+        }
+        return;
+    }
+
+    CGFloat bx = round(leftStart + gap);
+    CGFloat tx = round(bx + size + gap);
+    CGFloat sx = round(rightEnd - gap - size);
+    CGFloat ix = round(sx - gap - size);
+
+    self.backupButton.layer.cornerRadius = size * 0.5;
+    self.backupButton.frame = CGRectMake(bx, sy, size, size);
+
+    self.tweaksButton.layer.cornerRadius = size * 0.5;
+    self.tweaksButton.frame = CGRectMake(tx, sy, size, size);
+
+    self.importProjectsButton.layer.cornerRadius = size * 0.5;
+    self.importProjectsButton.frame = CGRectMake(ix, sy, size, size);
+
+    self.searchButton.layer.cornerRadius = size * 0.5;
+    self.searchButton.frame = CGRectMake(sx, sy, size, size);
+}
+
+- (void)positionFoldersForYourProjectsRect:(CGRect)ypRectInWin
+                                    inWindow:(UIWindow *)win
+                                      mainVC:(UIViewController *)mainVC
+                                    animated:(BOOL)animated {
+    UIView *mainView = AMSafeKVCView(mainVC, @"mainView") ?: mainVC.view;
+    UIView *topBar = AMSafeKVCView(mainVC, @"topBar");
+    UIView *tabBar = AMSafeKVCView(mainVC, @"tabBarView");
+    if (!mainView || !win) return;
+
+    CGRect ypRect = [mainView convertRect:ypRectInWin fromView:win];
+    CGFloat topLimitY = (topBar && topBar.superview == mainView) ? CGRectGetMaxY(topBar.frame) : (win.safeAreaInsets.top + 56.0);
+    CGFloat bottomLimitY = (tabBar && tabBar.superview == mainView && CGRectGetMinY(tabBar.frame) > 200.0)
+        ? (CGRectGetMinY(tabBar.frame) - 6.0)
+        : (mainView.bounds.size.height - win.safeAreaInsets.bottom - 75.0);
+
+    CGFloat midY = CGRectGetMidY(ypRect);
+    CGFloat midX = CGRectGetMidX(ypRect);
+    BOOL inBounds = (midY > topLimitY - 12.0 && midY < bottomLimitY && midX > 0.0 && midX < mainView.bounds.size.width);
+
+    if (!inBounds) {
+        AMSetViewVisibleAnimated(self.foldersButton, NO, animated ? 0.16 : 0.0, NO);
+        AMSetViewVisibleAnimated(self.inlineFoldersView, NO, animated ? 0.16 : 0.0, NO);
+        self.lastFoldersVisible = NO;
+        return;
+    }
+
+    // Smooth fade as the header approaches topBar so it never clips harshly
+    CGFloat fadeProgress = MIN(1.0, MAX(0.0, (midY - (topLimitY - 6.0)) / 18.0));
+
+    CGFloat fw = 102.0;
+    CGFloat fh = 30.0;
+    CGFloat fx = mainView.bounds.size.width - 16.0 - fw;
+    CGFloat fy = round(midY - (fh * 0.5));
+    self.foldersButton.frame = CGRectMake(fx, fy, fw, fh);
+    if (animated && !self.lastFoldersVisible) {
+        AMSetViewVisibleAnimated(self.foldersButton, YES, 0.18, NO);
+    } else {
+        self.foldersButton.hidden = (fadeProgress < 0.02);
+        self.foldersButton.alpha = fadeProgress;
+    }
+
+    [self.inlineFoldersView reloadForce:NO diskProjects:self.cachedDiskProjects ?: @[]];
+    CGFloat topY = round(CGRectGetMaxY(ypRect) + 6.0);
+    CGFloat maxH = MAX(0.0, bottomLimitY - topY);
+    CGFloat h = [self.inlineFoldersView desiredHeightWithMaxHeight:maxH];
+    if (h > 10.0) {
+        self.inlineFoldersView.frame = CGRectMake(0.0, topY, mainView.bounds.size.width, h);
+        if (animated && !self.lastFoldersVisible) {
+            AMSetViewVisibleAnimated(self.inlineFoldersView, YES, 0.18, NO);
+        } else {
+            self.inlineFoldersView.hidden = (fadeProgress < 0.02);
+            self.inlineFoldersView.alpha = fadeProgress;
+        }
+    } else {
+        AMSetViewVisibleAnimated(self.inlineFoldersView, NO, animated ? 0.14 : 0.0, NO);
+    }
+    self.lastFoldersVisible = YES;
+}
+
+- (void)syncFoldersWithProjectsScrollView:(UIScrollView *)scrollView {
+    if (gAMTweaksDisabled || gAMInProjectEditor || self.lastSelectionMode) return;
+    if (![scrollView isKindOfClass:[UICollectionView class]]) return;
+    UIWindow *win = scrollView.window ?: AMKeyWindow();
+    if (!win || !AMIsOnHomepage(win)) return;
+    UIViewController *mainVC = AMFindMainVCInHierarchy(win.rootViewController, 0);
+    if (!mainVC || !mainVC.isViewLoaded || AMHomepageModalCovering(win, mainVC)) return;
+
+    UICollectionView *cv = (UICollectionView *)scrollView;
+    NSArray<UICollectionReusableView *> *headers = [cv visibleSupplementaryViewsOfKind:UICollectionElementKindSectionHeader];
+    for (UICollectionReusableView *hdr in headers) {
+        if (hdr.hidden || hdr.alpha < 0.05) continue;
+        UILabel *titleLbl = nil;
+        @try {
+            id t = [hdr valueForKey:@"titleLabel"];
+            if ([t isKindOfClass:[UILabel class]]) titleLbl = (UILabel *)t;
+        } @catch (NSException *e) {
+            (void)e;
+        }
+        NSString *txt = titleLbl.text.lowercaseString;
+        if ([txt isEqualToString:@"your projects"]) {
+            CGRect ypWin = [win convertRect:titleLbl.bounds fromView:titleLbl];
+            [self positionFoldersForYourProjectsRect:ypWin inWindow:win mainVC:mainVC animated:NO];
+            return;
+        }
+    }
+    // Header scrolled off-screen: immediately hide instead of waiting for next timer tick
+    if (self.lastFoldersVisible) {
+        self.foldersButton.hidden = YES;
+        self.inlineFoldersView.hidden = YES;
+        self.lastFoldersVisible = NO;
     }
 }
 
@@ -14506,13 +14808,10 @@ static UIColor *AMTweaksAmberColor(void) {
         if (AMHomepageModalCovering(win, mainVC)) {
             return;
         }
-        UIView *hostView = mainVC.view;
-        [self ensureTweaksButtonInHostView:hostView];
-        CGFloat size = 32.0;
-        CGFloat sy = win.safeAreaInsets.top + 9.0;
-        CGFloat tx = 50.0;
-        self.tweaksButton.frame = [hostView convertRect:CGRectMake(tx, sy, size, size) fromView:win];
-        self.tweaksButton.hidden = NO;
+        UIView *topHost = AMSafeKVCView(mainVC, @"topBar") ?: AMSafeKVCView(mainVC, @"mainView") ?: mainVC.view;
+        [self ensureTweaksButtonInTopHost:topHost];
+        [self layoutTopBarNowForMainVC:mainVC];
+        AMSetViewVisibleAnimated(self.tweaksButton, YES, 0.18, NO);
         return;
     }
 
@@ -14523,6 +14822,9 @@ static UIColor *AMTweaksAmberColor(void) {
     gAMInProjectEditor = inEditor;
     if (!AMIsOnHomepage(win)) {
         [self setPollInterval:(inEditor ? 1.50 : 0.60)];
+        self.lastTopButtonsVisible = NO;
+        self.lastFoldersVisible = NO;
+        self.lastSelectionMode = NO;
         self.searchButton.hidden = YES;
         self.importProjectsButton.hidden = YES;
         self.backupButton.hidden = YES;
@@ -14535,17 +14837,17 @@ static UIColor *AMTweaksAmberColor(void) {
     [self setPollInterval:0.40];
 
     UIViewController *mainVC = AMFindMainVCInHierarchy(win.rootViewController, 0);
-    UIView *hostView = (mainVC && mainVC.isViewLoaded && mainVC.view.window == win) ? mainVC.view : win;
+    UIView *fallbackHost = (mainVC && mainVC.isViewLoaded && mainVC.view.window == win) ? mainVC.view : win;
 
     // When a native modal sheet (e.g. Create Project) covers the homepage, leave our HUD
-    // subviews attached inside mainVC.view untouched so they stay naturally behind the sheet
+    // subviews attached inside MainVC untouched so they stay naturally behind the sheet
     // and dim with the backdrop instead of disappearing.
     if (AMHomepageModalCovering(win, mainVC)) {
         return;
     }
 
     [self refreshProjectCacheIfNeeded:NO];
-    [self ensureButtonsInHostView:hostView];
+    [self ensureButtonsInMainVC:mainVC fallbackHost:fallbackHost];
 
     AMHomepageProbeInfo probe = AMProbeHomepageAndTrackSelection(win,
                                                                  self.cachedProjectTitles ?: [NSSet set],
@@ -14555,79 +14857,53 @@ static UIColor *AMTweaksAmberColor(void) {
         return;
     }
 
+    UIView *mainView = AMSafeKVCView(mainVC, @"mainView") ?: fallbackHost;
+
     if (probe.isSelectionMode) {
-        self.searchButton.hidden = YES;
-        self.importProjectsButton.hidden = YES;
-        self.backupButton.hidden = YES;
-        self.tweaksButton.hidden = YES;
-        self.foldersButton.hidden = YES;
-        self.inlineFoldersView.hidden = YES;
+        self.lastSelectionMode = YES;
+        self.lastTopButtonsVisible = NO;
+        self.lastFoldersVisible = NO;
+        AMSetViewVisibleAnimated(self.searchButton, NO, 0.16, NO);
+        AMSetViewVisibleAnimated(self.importProjectsButton, NO, 0.16, NO);
+        AMSetViewVisibleAnimated(self.backupButton, NO, 0.16, NO);
+        AMSetViewVisibleAnimated(self.tweaksButton, NO, 0.16, NO);
+        AMSetViewVisibleAnimated(self.foldersButton, NO, 0.16, NO);
+        AMSetViewVisibleAnimated(self.inlineFoldersView, NO, 0.16, NO);
 
         CGFloat w = 164.0;
         CGFloat h = 42.0;
-        CGFloat x = (win.bounds.size.width - w) * 0.5;
+        CGFloat x = round((win.bounds.size.width - w) * 0.5);
         CGFloat barTopY = !CGRectIsEmpty(probe.bottomBarFrame)
             ? (CGRectGetMinY(probe.bottomBarFrame) - 14.0)
             : (win.bounds.size.height - win.safeAreaInsets.bottom - 72.0);
-        CGFloat y = barTopY - h - 10.0;
-        self.assignFolderButton.frame = [hostView convertRect:CGRectMake(x, y, w, h) fromView:win];
-        self.assignFolderButton.hidden = NO;
+        CGFloat y = round(barTopY - h - 10.0);
+        self.assignFolderButton.frame = [mainView convertRect:CGRectMake(x, y, w, h) fromView:win];
+        AMSetViewVisibleAnimated(self.assignFolderButton, YES, 0.20, YES);
         return;
     }
 
-    self.assignFolderButton.hidden = YES;
+    self.lastSelectionMode = NO;
+    AMSetViewVisibleAnimated(self.assignFolderButton, NO, 0.16, YES);
 
-    CGFloat size = 32.0;
-    CGFloat sy = win.safeAreaInsets.top + 9.0;
+    [self layoutTopBarNowForMainVC:mainVC];
 
-    // Right cluster: Search + Import tucked cleanly beside the native profile avatar (~36pt from right edge)
-    CGFloat sx = win.bounds.size.width - 44.0 - size;
-    self.searchButton.frame = [hostView convertRect:CGRectMake(sx, sy, size, size) fromView:win];
-    self.searchButton.hidden = NO;
-
-    CGFloat ix = sx - 6.0 - size;
-    self.importProjectsButton.frame = [hostView convertRect:CGRectMake(ix, sy, size, size) fromView:win];
-    self.importProjectsButton.hidden = NO;
-
-    // Left slot: Backup Vault button placed cleanly beside the hamburger menu (clear of centered "Alight Motion" logo)
-    CGFloat bx = 50.0;
-    self.backupButton.frame = [hostView convertRect:CGRectMake(bx, sy, size, size) fromView:win];
-    self.backupButton.hidden = NO;
-
-    CGFloat tx = bx + size + 6.0;
-    self.tweaksButton.frame = [hostView convertRect:CGRectMake(tx, sy, size, size) fromView:win];
-    self.tweaksButton.hidden = NO;
+    BOOL fadeInTop = !self.lastTopButtonsVisible;
+    CGFloat topDur = fadeInTop ? 0.18 : 0.0;
+    AMSetViewVisibleAnimated(self.searchButton, YES, topDur, NO);
+    AMSetViewVisibleAnimated(self.importProjectsButton, YES, topDur, NO);
+    AMSetViewVisibleAnimated(self.backupButton, YES, topDur, NO);
+    AMSetViewVisibleAnimated(self.tweaksButton, YES, topDur, NO);
+    self.lastTopButtonsVisible = YES;
 
     if (probe.hasYourProjects) {
-        CGFloat midY = CGRectGetMidY(probe.yourProjectsFrame);
-        CGFloat midX = CGRectGetMidX(probe.yourProjectsFrame);
-        CGFloat minVisY = win.safeAreaInsets.top + 58.0;
-        CGFloat maxVisY = win.bounds.size.height - win.safeAreaInsets.bottom - 75.0;
-        if (midY > minVisY && midY < maxVisY && midX > 0.0 && midX < win.bounds.size.width) {
-            CGFloat fw = 102.0;
-            CGFloat fh = 30.0;
-            CGFloat fx = win.bounds.size.width - 16.0 - fw;
-            CGFloat fy = midY - (fh * 0.5);
-            self.foldersButton.frame = [hostView convertRect:CGRectMake(fx, fy, fw, fh) fromView:win];
-            self.foldersButton.hidden = NO;
-
-            [self.inlineFoldersView reloadForce:NO diskProjects:self.cachedDiskProjects ?: @[]];
-            CGFloat topY = CGRectGetMaxY(probe.yourProjectsFrame) + 6.0;
-            CGFloat maxH = MAX(0.0, (win.bounds.size.height - win.safeAreaInsets.bottom - 78.0) - topY);
-            CGFloat h = [self.inlineFoldersView desiredHeightWithMaxHeight:maxH];
-            if (h > 10.0) {
-                self.inlineFoldersView.frame = [hostView convertRect:CGRectMake(0.0, topY, win.bounds.size.width, h) fromView:win];
-                self.inlineFoldersView.hidden = NO;
-            } else {
-                self.inlineFoldersView.hidden = YES;
-            }
-        } else {
-            self.foldersButton.hidden = YES;
-            self.inlineFoldersView.hidden = YES;
-        }
+        [self positionFoldersForYourProjectsRect:probe.yourProjectsFrame
+                                        inWindow:win
+                                          mainVC:mainVC
+                                        animated:YES];
     } else {
-        self.foldersButton.hidden = YES;
-        self.inlineFoldersView.hidden = YES;
+        AMSetViewVisibleAnimated(self.foldersButton, NO, 0.16, NO);
+        AMSetViewVisibleAnimated(self.inlineFoldersView, NO, 0.16, NO);
+        self.lastFoldersVisible = NO;
     }
 }
 
@@ -14682,7 +14958,7 @@ static UIColor *AMTweaksAmberColor(void) {
     __weak AMHomepageSearchOverlayManager *weakSelf = self;
     vc.onDismissCallback = ^{
         if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightSemibold];
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightSemibold];
             NSString *sym = [[AMBackupManager shared] hasLinkedExternalFolder] ? @"externaldrive.badge.checkmark" : @"externaldrive";
             [weakSelf.backupButton setImage:[UIImage systemImageNamed:sym withConfiguration:cfg] forState:UIControlStateNormal];
         }
@@ -16825,6 +17101,35 @@ static void AMHook_tabBarSetSelectedItem(id self, SEL _cmd, UITabBarItem *item) 
         ((void (*)(id, SEL, UITabBarItem *))gOrigTabBarSetSelectedItem)(self, _cmd, item);
     }
     [[AMHomepageSearchOverlayManager shared] scheduleImmediateTick];
+}
+
+static IMP gOrigMainVCViewDidLayoutSubviews = NULL;
+static void AMHook_mainVCViewDidLayoutSubviews(id self, SEL _cmd) {
+    if (gOrigMainVCViewDidLayoutSubviews) {
+        ((void (*)(id, SEL))gOrigMainVCViewDidLayoutSubviews)(self, _cmd);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        [[AMHomepageSearchOverlayManager shared] layoutTopBarNowForMainVC:(UIViewController *)self];
+    }
+}
+
+static IMP gOrigMainVCViewWillAppear = NULL;
+static void AMHook_mainVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigMainVCViewWillAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigMainVCViewWillAppear)(self, _cmd, animated);
+    }
+    if ([self isKindOfClass:[UIViewController class]]) {
+        [[AMHomepageSearchOverlayManager shared] layoutTopBarNowForMainVC:(UIViewController *)self];
+        [[AMHomepageSearchOverlayManager shared] scheduleImmediateTick];
+    }
+}
+
+static IMP gOrigProjectsVCScrollViewDidScroll = NULL;
+static void AMHook_projectsVCScrollViewDidScroll(id self, SEL _cmd, UIScrollView *scrollView) {
+    if (gOrigProjectsVCScrollViewDidScroll) {
+        ((void (*)(id, SEL, UIScrollView *))gOrigProjectsVCScrollViewDidScroll)(self, _cmd, scrollView);
+    }
+    [[AMHomepageSearchOverlayManager shared] syncFoldersWithProjectsScrollView:scrollView];
 }
 
 // ============================================================================
@@ -47041,6 +47346,20 @@ static void AlightMotionModsInit(void) {
                     @"viewDidLoad",
                     (IMP)AMHook_fontBrowserViewDidLoad,
                     &gOrigFontBrowserViewDidLoad);
+
+    // Homepage exact-math layout & native transition sync hooks
+    AMSwizzleMethod(@"_TtC12AlightMotion6MainVC",
+                    @"viewDidLayoutSubviews",
+                    (IMP)AMHook_mainVCViewDidLayoutSubviews,
+                    &gOrigMainVCViewDidLayoutSubviews);
+    AMSwizzleMethod(@"_TtC12AlightMotion6MainVC",
+                    @"viewWillAppear:",
+                    (IMP)AMHook_mainVCViewWillAppear,
+                    &gOrigMainVCViewWillAppear);
+    AMSwizzleMethod(@"_TtC12AlightMotion10ProjectsVC",
+                    @"scrollViewDidScroll:",
+                    (IMP)AMHook_projectsVCScrollViewDidScroll,
+                    &gOrigProjectsVCScrollViewDidScroll);
 
     [[AMBackupManager shared] startAutoSaveObservers];
     [[AMHomepageSearchOverlayManager shared] start];
