@@ -540,20 +540,6 @@ static id<MTLFunction> AMHook_mtlNewFunctionWithName(id self, SEL _cmd, NSString
     return fn;
 }
 
-typedef id<MTLLibrary> (*AMOrigMTLNewDefaultLibFn)(id, SEL) NS_RETURNS_RETAINED;
-static id<MTLLibrary> AMHook_mtlNewDefaultLibrary(id self, SEL _cmd) NS_RETURNS_RETAINED {
-    id<MTLLibrary> defLib = gOrigMTLNewDefaultLib
-        ? ((AMOrigMTLNewDefaultLibFn)gOrigMTLNewDefaultLib)(self, _cmd)
-        : nil;
-    if (defLib) {
-        @try {
-            AMEnsureMTLLibraryClassHooked(defLib);
-            objc_setAssociatedObject(defLib, kAMShaderLibContentHashKey, @"__default__", OBJC_ASSOCIATION_COPY_NONATOMIC);
-        } @catch (__unused NSException *ex) {}
-    }
-    return defLib;
-}
-
 static void AMEnsureMTLLibraryClassHooked(id<MTLLibrary> lib) {
     if (!lib) return;
     Class cls = object_getClass(lib);
@@ -572,6 +558,20 @@ static void AMEnsureMTLLibraryClassHooked(id<MTLLibrary> lib) {
         }
     }
     os_unfair_lock_unlock(&gAMSwizzledLibLock);
+}
+
+typedef id<MTLLibrary> (*AMOrigMTLNewDefaultLibFn)(id, SEL) NS_RETURNS_RETAINED;
+static id<MTLLibrary> AMHook_mtlNewDefaultLibrary(id self, SEL _cmd) NS_RETURNS_RETAINED {
+    id<MTLLibrary> defLib = gOrigMTLNewDefaultLib
+        ? ((AMOrigMTLNewDefaultLibFn)gOrigMTLNewDefaultLib)(self, _cmd)
+        : nil;
+    if (defLib) {
+        @try {
+            AMEnsureMTLLibraryClassHooked(defLib);
+            objc_setAssociatedObject(defLib, kAMShaderLibContentHashKey, @"__default__", OBJC_ASSOCIATION_COPY_NONATOMIC);
+        } @catch (__unused NSException *ex) {}
+    }
+    return defLib;
 }
 
 typedef id<MTLLibrary> (*AMOrigMTLNewLibSyncFn)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
@@ -828,7 +828,7 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
                     if (managedArchive) {
                         MTLRenderPipelineDescriptor *compileDesc = [desc copy];
                         compileDesc.binaryArchives = @[managedArchive];
-                        NSError *archErr = nil;
+                        NSError *__autoreleasing archErr = nil;
                         rps = gOrigMTLNewRenderPipelineSync
                             ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, compileDesc, error ? error : &archErr)
                             : nil;
