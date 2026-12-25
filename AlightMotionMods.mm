@@ -49,7 +49,6 @@
 #import <execinfo.h>
 #import <fcntl.h>
 #import <unistd.h>
-#import <malloc/malloc.h>
 
 static NSString *const kAMModBuildVersion = @"2026.12.24-7";
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
