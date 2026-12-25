@@ -50,11 +50,12 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.24-7";
+static NSString *const kAMModBuildVersion = @"2026.12.24-8";
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
 static NSString *const kAMPreviewAdaptiveKey = @"AMModPreviewAdaptiveMode";
+static NSString *const kAMPreviewAdaptiveDefaultV2Key = @"AMModPreviewAdaptiveDefaultV2";
 static NSInteger gPreviewDivisor = 1; // 1=Full, 2=Half, 3=Third, 4=Quarter
-static volatile BOOL gPreviewAdaptiveMode = NO;
+static volatile BOOL gPreviewAdaptiveMode = YES;
 static volatile NSInteger gAdaptiveDivisor = 1;
 static __weak UIButton *gAMActiveQualityButton = nil;
 static volatile BOOL gAMInProjectEditor = NO;
@@ -45723,7 +45724,19 @@ static void AlightMotionModsInit(void) {
     if (saved >= 1 && saved <= 4) {
         gPreviewDivisor = saved;
     }
-    gPreviewAdaptiveMode = [initUD boolForKey:kAMPreviewAdaptiveKey];
+    id adaptiveObj = [initUD objectForKey:kAMPreviewAdaptiveKey];
+    if (adaptiveObj == nil) {
+        gPreviewAdaptiveMode = YES;
+        [initUD setBool:YES forKey:kAMPreviewAdaptiveKey];
+        [initUD setBool:YES forKey:kAMPreviewAdaptiveDefaultV2Key];
+    } else {
+        gPreviewAdaptiveMode = [initUD boolForKey:kAMPreviewAdaptiveKey];
+        if (!gPreviewAdaptiveMode && gPreviewDivisor == 1 && ![initUD boolForKey:kAMPreviewAdaptiveDefaultV2Key]) {
+            gPreviewAdaptiveMode = YES;
+            [initUD setBool:YES forKey:kAMPreviewAdaptiveKey];
+        }
+        [initUD setBool:YES forKey:kAMPreviewAdaptiveDefaultV2Key];
+    }
     if (gPreviewAdaptiveMode) {
         AMAdaptiveResReset(1);
     }
