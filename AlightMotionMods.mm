@@ -53,7 +53,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.25-1";
+static NSString *const kAMModBuildVersion = @"2026.12.25-2";
 static NSString *const kAMTweaksDisabledKey = @"AMModTweaksDisabled";
 static BOOL gAMTweaksDisabled = NO;
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
@@ -4944,10 +4944,12 @@ static IMP gOrigCancelAllPendingCompReqs = NULL;
 static IMP gOrigCompSourcePixelBufferAttrs = NULL;
 static IMP gOrigCompReqPixelBufferAttrs = NULL;
 static ptrdiff_t gCompImplOffset = -1;
+static ptrdiff_t gCompRendererOffset = -1;
 static ptrdiff_t gDynaResOffset = -1;
 static ptrdiff_t gAccumValOffset = -1;
 static ptrdiff_t gSurfaceCacheOffset = -1;
 static ptrdiff_t gSurfaceCacheMaxSizeOffset = -1;
+static volatile int32_t gAMTextParentInvalidateRendererCache = 0;
 static Class gCompositorMetalClass = Nil;
 static Class gMCGSurfaceCacheClass = Nil;
 static volatile int64_t gAMExportFrameCount = 0;
@@ -4992,9 +4994,11 @@ static void AMResolveCompositorOffsets(Class compClass) {
         if (compImplIvar) gCompImplOffset = ivar_getOffset(compImplIvar);
         gCompositorMetalClass = NSClassFromString(@"_TtC12AlightMotion17AMCompositorMetal");
         if (gCompositorMetalClass) {
+            Ivar rendererIvar = class_getInstanceVariable(gCompositorMetalClass, "renderer");
             Ivar dynaIvar = class_getInstanceVariable(gCompositorMetalClass, "dynaResMode");
             Ivar accumIvar = class_getInstanceVariable(gCompositorMetalClass, "accumVal");
             Ivar scIvar = class_getInstanceVariable(gCompositorMetalClass, "surfaceCache");
+            if (rendererIvar) gCompRendererOffset = ivar_getOffset(rendererIvar);
             if (dynaIvar) gDynaResOffset = ivar_getOffset(dynaIvar);
             if (accumIvar) gAccumValOffset = ivar_getOffset(accumIvar);
             if (scIvar) gSurfaceCacheOffset = ivar_getOffset(scIvar);
@@ -5040,6 +5044,16 @@ static void AMApplyCompositorPreviewDivisor(id comp, BOOL isExportRequest) {
                 NSInteger div = isExportRequest ? 1 : AMCurrentEffectivePreviewDivisor();
                 if (div < 1 || div > 4) div = 1;
                 uint8_t *base = (uint8_t *)compImplPtr;
+                if (!isExportRequest && __atomic_exchange_n(&gAMTextParentInvalidateRendererCache, 0, __ATOMIC_ACQ_REL) != 0) {
+                    ptrdiff_t rOff = (gCompRendererOffset >= 0) ? gCompRendererOffset : 0x70;
+                    void *rendererPtr = *(void **)(base + rOff);
+                    if (rendererPtr != NULL && ((uintptr_t)rendererPtr > 0x100000000ULL) && (((uintptr_t)rendererPtr & 7ULL) == 0)) {
+                        *(int64_t *)((uint8_t *)rendererPtr + 0x18) = INT64_MIN; // frontBackCacheTime
+                        *(int64_t *)((uint8_t *)rendererPtr + 0x58) = INT64_MIN; // frontBackCacheUndoSerial
+                        *(int64_t *)((uint8_t *)rendererPtr + 0x60) = INT64_MIN; // selectedLayerCacheTime
+                        *(int64_t *)((uint8_t *)rendererPtr + 0x68) = INT64_MIN; // selectedLayerCacheUndoSerial
+                    }
+                }
                 *(uint8_t *)(base + gDynaResOffset) = (div > 1) ? 1 : 0;
                 *(int64_t *)(base + gAccumValOffset) = (int64_t)div;
             }
@@ -15486,17 +15500,33 @@ static void AMCopySwiftStringAssign(void *destStrPtr, const void *srcStrPtr) {
     releaseFn(oldW1);
 }
 
+static os_unfair_lock gAMTextSyncLock = OS_UNFAIR_LOCK_INIT;
 typedef struct {
     uint64_t sourceId;
-    uint64_t *groupIds;
+    uint64_t groupIds[128];
     NSUInteger groupCount;
     BOOL didMutate;
 } AMTextSyncEditContext;
 
 static AMTextSyncEditContext gAMTextSyncCtx;
+static int64_t gAMTextSyncModBump = 1000000;
 
 static void AMTextSyncEditCallback(void *scenePtr) {
-    if (!scenePtr || !gAMTextSyncCtx.groupIds || gAMTextSyncCtx.groupCount <= 1) return;
+    if (!scenePtr) return;
+
+    uint64_t sourceId = 0;
+    uint64_t localGroupIds[128];
+    NSUInteger localGroupCount = 0;
+    os_unfair_lock_lock(&gAMTextSyncLock);
+    sourceId = gAMTextSyncCtx.sourceId;
+    localGroupCount = gAMTextSyncCtx.groupCount;
+    if (localGroupCount > 128) localGroupCount = 128;
+    if (localGroupCount > 0) {
+        memcpy(localGroupIds, gAMTextSyncCtx.groupIds, localGroupCount * sizeof(uint64_t));
+    }
+    os_unfair_lock_unlock(&gAMTextSyncLock);
+
+    if (sourceId == 0 || localGroupCount <= 1) return;
     intptr_t slide = AMMainBinarySlide();
 
     typedef void *(*MetaFn)(uintptr_t);
@@ -15528,7 +15558,7 @@ static void AMTextSyncEditCallback(void *scenePtr) {
     uint8_t *srcElRead = NULL;
     for (int64_t i = 0; i < count; i++) {
         uint8_t *elPtr = basePtr + (size_t)i * elStride;
-        if (*(uint64_t *)(elPtr + idOff) == gAMTextSyncCtx.sourceId) {
+        if (*(uint64_t *)(elPtr + idOff) == sourceId) {
             if (*(uint8_t *)(elPtr + typeOff) == 1) {
                 srcIndex = i;
                 srcElRead = elPtr;
@@ -15544,7 +15574,7 @@ static void AMTextSyncEditCallback(void *scenePtr) {
         uint8_t *elPtr = basePtr + (size_t)i * elStride;
         if (*(uint8_t *)(elPtr + typeOff) != 1) continue;
         uint64_t eid = *(uint64_t *)(elPtr + idOff);
-        if (!AMIsIdInList(eid, gAMTextSyncCtx.groupIds, gAMTextSyncCtx.groupCount)) continue;
+        if (!AMIsIdInList(eid, localGroupIds, localGroupCount)) continue;
         if (memcmp(elPtr + textOff, srcElRead + textOff, 16) != 0 ||
             memcmp(elPtr + labelOff, srcElRead + labelOff, 16) != 0) {
             anyDiff = YES;
@@ -15580,12 +15610,13 @@ static void AMTextSyncEditCallback(void *scenePtr) {
     basePtr = (uint8_t *)arrStorage + headerOffset;
     uint8_t *srcElPtr = basePtr + (size_t)srcIndex * elStride;
 
+    BOOL localMutated = NO;
     for (int64_t i = 0; i < count; i++) {
         if (i == srcIndex) continue;
         uint8_t *elPtr = basePtr + (size_t)i * elStride;
         if (*(uint8_t *)(elPtr + typeOff) != 1) continue;
         uint64_t eid = *(uint64_t *)(elPtr + idOff);
-        if (!AMIsIdInList(eid, gAMTextSyncCtx.groupIds, gAMTextSyncCtx.groupCount)) continue;
+        if (!AMIsIdInList(eid, localGroupIds, localGroupCount)) continue;
         BOOL changed = NO;
         if (memcmp(elPtr + textOff, srcElPtr + textOff, 16) != 0) {
             AMCopySwiftStringAssign(elPtr + textOff, srcElPtr + textOff);
@@ -15595,14 +15626,42 @@ static void AMTextSyncEditCallback(void *scenePtr) {
             AMCopySwiftStringAssign(elPtr + labelOff, srcElPtr + labelOff);
             changed = YES;
         }
-static int64_t gAMTextSyncModBump = 1000000;
 
         if (changed) {
             int64_t curMod = *(int64_t *)(elPtr + modSerialOff);
             int64_t srcMod = *(int64_t *)(srcElPtr + modSerialOff);
             int64_t baseMod = (curMod > srcMod) ? curMod : srcMod;
-            *(int64_t *)(elPtr + modSerialOff) = baseMod + (++gAMTextSyncModBump);
+            int64_t bump = __atomic_add_fetch(&gAMTextSyncModBump, 1, __ATOMIC_RELAXED);
+            *(int64_t *)(elPtr + modSerialOff) = baseMod + bump;
+            localMutated = YES;
+        }
+    }
+
+    if (localMutated) {
+        // Invalidate Scene.boundsCache identically to native element edit (0x10039b5ec..0x10039b628)
+        int32_t boundsCacheOff = *(int32_t *)((uint8_t *)sceneMeta + 0x20);
+        void *bcMeta = ((MetaFn)(0x1003c4130ULL + slide))(0);
+        if (bcMeta && boundsCacheOff > 0) {
+            typedef void *(*SwiftAllocObjFn)(void *, size_t, size_t);
+            void *newBC = ((SwiftAllocObjFn)(0x1025bb380ULL + slide))(bcMeta, 0x21, 7);
+            if (newBC) {
+                *(uint64_t *)((uint8_t *)newBC + 0x10) = 0;
+                *(uint64_t *)((uint8_t *)newBC + 0x18) = 0;
+                *(uint8_t *)((uint8_t *)newBC + 0x20) = 1;
+                void *oldBC = *(void **)((uint8_t *)scenePtr + boundsCacheOff);
+                *(void **)((uint8_t *)scenePtr + boundsCacheOff) = newBC;
+                if (oldBC) ((void (*)(void *))(0x1025bb80cULL + slide))(oldBC);
+            }
+        }
+        __atomic_store_n(&gAMTextParentInvalidateRendererCache, 1, __ATOMIC_RELEASE);
+        if ([NSThread isMainThread]) {
+            os_unfair_lock_lock(&gAMTextSyncLock);
             gAMTextSyncCtx.didMutate = YES;
+            os_unfair_lock_unlock(&gAMTextSyncLock);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AMForceImmediatePreviewRedraw();
+            });
         }
     }
 }
@@ -15618,11 +15677,15 @@ static void AMSyncTextGroupFromSource(void *holder, uint64_t sourceId) {
         return;
     }
 
+    NSUInteger copyCount = (groupCount > 128) ? 128 : groupCount;
     gAMTextParentSyncInFlight = YES;
+    os_unfair_lock_lock(&gAMTextSyncLock);
     gAMTextSyncCtx.sourceId = sourceId;
-    gAMTextSyncCtx.groupIds = groupIds;
-    gAMTextSyncCtx.groupCount = groupCount;
+    memcpy(gAMTextSyncCtx.groupIds, groupIds, copyCount * sizeof(uint64_t));
+    gAMTextSyncCtx.groupCount = copyCount;
     gAMTextSyncCtx.didMutate = NO;
+    os_unfair_lock_unlock(&gAMTextSyncLock);
+    free(groupIds);
 
     intptr_t slide = AMMainBinarySlide();
     struct { uint64_t cb, holderPtr, fn; } peArgs = {
@@ -15646,10 +15709,10 @@ static void AMSyncTextGroupFromSource(void *holder, uint64_t sourceId) {
           "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
     );
 
+    os_unfair_lock_lock(&gAMTextSyncLock);
     BOOL didMutate = gAMTextSyncCtx.didMutate;
-    gAMTextSyncCtx.groupIds = NULL;
-    gAMTextSyncCtx.groupCount = 0;
-    free(groupIds);
+    os_unfair_lock_unlock(&gAMTextSyncLock);
+    // Do NOT clear gAMTextSyncCtx.groupIds/groupCount so async SceneComp.compAsync replay sees the snapshot.
     gAMTextParentSyncInFlight = NO;
 
     if (didMutate) {
