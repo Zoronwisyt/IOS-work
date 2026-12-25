@@ -32,6 +32,9 @@
 #import <os/signpost.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <vector>
+#import <list>
+#import <string>
+#import <unordered_map>
 #import <algorithm>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -50,7 +53,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.24-12";
+static NSString *const kAMModBuildVersion = @"2026.12.25-1";
 static NSString *const kAMTweaksDisabledKey = @"AMModTweaksDisabled";
 static BOOL gAMTweaksDisabled = NO;
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
@@ -72,9 +75,183 @@ static volatile int64_t gAMShaderLibHitCount = 0;
 static volatile int64_t gAMShaderPSOHitCount = 0;
 
 static void AMCopyActiveProjectUUIDForLog(char *buf, size_t bufSize);
+static void AMRefreshVisibleQualityButtonAsync(void);
+static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines);
+
+// ============================================================================
+// Metal Engine v2: RAM-Tiered Budget & Live Memory Governor (Zero XML changes)
+// ============================================================================
+
+enum AMRAMTier : int {
+    AMRAMTierUltraLow = 0, // <= 3.2 GB (2-3 GB devices)
+    AMRAMTierLow      = 1, // <= 4.8 GB (4 GB devices)
+    AMRAMTierHigh     = 2  // >  4.8 GB (6-8+ GB devices)
+};
+
+enum AMMemoryPressureTier : int {
+    AMMemTierNormal   = 0,
+    AMMemTierElevated = 1,
+    AMMemTierLow      = 2,
+    AMMemTierCritical = 3
+};
+
+struct AMMetalEngineBudget {
+    AMRAMTier tier;
+    NSUInteger shaderLibCap;
+    NSUInteger renderPSOCap;
+    NSUInteger computePSOCap;
+    NSUInteger samplerCap;
+    unsigned long long binaryArchiveMaxBytes;
+    NSUInteger prewarmMaxPSOs;
+    uint64_t prewarmMinAvailBytes;
+    int maxScratchHeaps;
+    NSUInteger primaryHeapBytes;
+    NSUInteger overflowHeapBytes;
+    size_t totalHeapHardCapBytes;
+    size_t minAvailForHeapBytes;
+    NSUInteger cmdQueueMaxBuffers;
+    int64_t surfaceCacheNormalMax;
+    int64_t surfaceCacheLowMax;
+    int64_t surfaceCacheCriticalMax;
+    NSUInteger customEffectPoolMax;
+    NSUInteger rsmbStateMax;
+};
+
+static const AMMetalEngineBudget *AMEngineBudget(void) {
+    static AMMetalEngineBudget sBudget;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        unsigned long long phys = [NSProcessInfo processInfo].physicalMemory;
+        if (phys <= 3200000000ULL) {
+            sBudget = {
+                AMRAMTierUltraLow,
+                96, 160, 32, 32,
+                48ULL * 1024ULL * 1024ULL,
+                48,
+                180ULL * 1024ULL * 1024ULL,
+                1,
+                16U * 1024U * 1024U,
+                0U,
+                16ULL * 1024ULL * 1024ULL,
+                240ULL * 1024ULL * 1024ULL,
+                128,
+                3, 2, 1,
+                1, 1
+            };
+        } else if (phys <= 4800000000ULL) {
+            sBudget = {
+                AMRAMTierLow,
+                160, 256, 64, 48,
+                64ULL * 1024ULL * 1024ULL,
+                80,
+                210ULL * 1024ULL * 1024ULL,
+                2,
+                24U * 1024U * 1024U,
+                16U * 1024U * 1024U,
+                40ULL * 1024ULL * 1024ULL,
+                260ULL * 1024ULL * 1024ULL,
+                160,
+                4, 2, 2,
+                1, 1
+            };
+        } else {
+            sBudget = {
+                AMRAMTierHigh,
+                320, 448, 96, 64,
+                128ULL * 1024ULL * 1024ULL,
+                128,
+                220ULL * 1024ULL * 1024ULL,
+                3,
+                64U * 1024U * 1024U,
+                32U * 1024U * 1024U,
+                128ULL * 1024ULL * 1024ULL,
+                256ULL * 1024ULL * 1024ULL,
+                256,
+                8, 4, 2,
+                2, 2
+            };
+        }
+    });
+    return &sBudget;
+}
+
+static volatile NSInteger gAMMemoryPreviewFloorDivisor = 1;
+static volatile int gAMMemoryCurrentTier = AMMemTierNormal;
+static volatile uint64_t gAMMemGovLastSampleNs = 0;
+static volatile uint64_t gAMMemGovLastAutoPurgeNs = 0;
+static volatile BOOL gAMMemGovInSample = NO;
+
+static AMMemoryPressureTier AMMemoryGovernorSample(BOOL force) {
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!force) {
+        uint64_t lastNs = __atomic_load_n(&gAMMemGovLastSampleNs, __ATOMIC_RELAXED);
+        if (lastNs > 0 && (nowNs - lastNs) < 250000000ULL) {
+            return (AMMemoryPressureTier)__atomic_load_n(&gAMMemoryCurrentTier, __ATOMIC_RELAXED);
+        }
+    }
+    if (__atomic_exchange_n(&gAMMemGovInSample, YES, __ATOMIC_ACQUIRE)) {
+        return (AMMemoryPressureTier)__atomic_load_n(&gAMMemoryCurrentTier, __ATOMIC_RELAXED);
+    }
+
+    __atomic_store_n(&gAMMemGovLastSampleNs, nowNs, __ATOMIC_RELAXED);
+    size_t avail = os_proc_available_memory();
+    const AMMetalEngineBudget *b = AMEngineBudget();
+    int prevTier = __atomic_load_n(&gAMMemoryCurrentTier, __ATOMIC_RELAXED);
+
+    size_t critThresh = (b->tier == AMRAMTierUltraLow) ? (80ULL * 1024ULL * 1024ULL) : (95ULL * 1024ULL * 1024ULL);
+    size_t lowThresh  = (b->tier == AMRAMTierUltraLow) ? (130ULL * 1024ULL * 1024ULL) : (155ULL * 1024ULL * 1024ULL);
+    size_t elevThresh = (b->tier == AMRAMTierUltraLow) ? (190ULL * 1024ULL * 1024ULL) : (225ULL * 1024ULL * 1024ULL);
+    size_t hyst       = 20ULL * 1024ULL * 1024ULL;
+
+    int newTier = AMMemTierNormal;
+    if (avail < critThresh || (prevTier >= AMMemTierCritical && avail < critThresh + hyst)) {
+        newTier = AMMemTierCritical;
+    } else if (avail < lowThresh || (prevTier >= AMMemTierLow && avail < lowThresh + hyst)) {
+        newTier = AMMemTierLow;
+    } else if (avail < elevThresh || (prevTier >= AMMemTierElevated && avail < elevThresh + hyst)) {
+        newTier = AMMemTierElevated;
+    }
+
+    NSInteger newFloor = 1;
+    if (newTier == AMMemTierLow) {
+        newFloor = 2;
+    } else if (newTier >= AMMemTierCritical) {
+        newFloor = (avail < (70ULL * 1024ULL * 1024ULL)) ? 4 : 3;
+    }
+
+    __atomic_store_n(&gAMMemoryCurrentTier, newTier, __ATOMIC_RELEASE);
+    NSInteger prevFloor = __atomic_exchange_n(&gAMMemoryPreviewFloorDivisor, newFloor, __ATOMIC_RELAXED);
+    BOOL shouldPurge = NO;
+    if (newTier >= AMMemTierLow && (newTier > prevTier || newTier == AMMemTierCritical)) {
+        uint64_t lastPurge = __atomic_load_n(&gAMMemGovLastAutoPurgeNs, __ATOMIC_RELAXED);
+        uint64_t minInterval = (newTier >= AMMemTierCritical) ? 2000000000ULL : 4000000000ULL;
+        if (lastPurge == 0 || (nowNs - lastPurge) >= minInterval) {
+            __atomic_store_n(&gAMMemGovLastAutoPurgeNs, nowNs, __ATOMIC_RELAXED);
+            shouldPurge = YES;
+        }
+    }
+    __atomic_store_n(&gAMMemGovInSample, NO, __ATOMIC_RELEASE);
+
+    if (newFloor != prevFloor) {
+        AMRefreshVisibleQualityButtonAsync();
+    }
+    if (shouldPurge) {
+        AMPurgeMetalEngineCaches(newTier >= AMMemTierCritical, newTier >= AMMemTierCritical);
+    }
+    return (AMMemoryPressureTier)newTier;
+}
 
 static inline NSInteger AMCurrentEffectivePreviewDivisor(void) {
     NSInteger d = gPreviewAdaptiveMode ? gAdaptiveDivisor : gPreviewDivisor;
+    NSInteger memFloor = __atomic_load_n(&gAMMemoryPreviewFloorDivisor, __ATOMIC_RELAXED);
+    if (gPreviewAdaptiveMode) {
+        if (memFloor > d) d = memFloor;
+    } else {
+        int memTier = __atomic_load_n(&gAMMemoryCurrentTier, __ATOMIC_RELAXED);
+        if (memTier >= AMMemTierCritical && memFloor >= 3 && memFloor > d) {
+            d = memFloor;
+        }
+    }
     if (d < 1 || d > 4) d = 1;
     return d;
 }
@@ -881,12 +1058,13 @@ static BOOL gAMIntroActive = NO;
 // - Dynamic ProMotion CADisplayLink pacing (120Hz editing/scrubbing, 60Hz playback headroom, 30Hz Critical/LPM)
 // ============================================================================
 
-// Persistent bounded FIFO cache immune to automatic NSCache eviction on iOS memory warnings
+// Persistent O(1) LRU cache immune to automatic NSCache eviction on iOS memory warnings
 // (callers must hold gAMPreviewShaderCacheLock).
 @interface AMBoundedEngineCache : NSObject {
 @public
     NSMutableDictionary<NSString *, id> *_dict;
-    NSMutableArray<NSString *> *_order;
+    std::list<std::string> _lruList;
+    std::unordered_map<std::string, std::list<std::string>::iterator> _lruMap;
     NSUInteger _countLimit;
 }
 - (instancetype)initWithCountLimit:(NSUInteger)limit;
@@ -903,42 +1081,72 @@ static BOOL gAMIntroActive = NO;
     if (self) {
         _countLimit = limit > 0 ? limit : 64;
         _dict = [NSMutableDictionary dictionaryWithCapacity:_countLimit];
-        _order = [NSMutableArray arrayWithCapacity:_countLimit];
     }
     return self;
 }
 - (id)objectForKey:(NSString *)key {
     if (!key) return nil;
-    return _dict[key];
+    id obj = _dict[key];
+    if (obj) {
+        const char *utf8 = key.UTF8String;
+        if (utf8) {
+            auto it = _lruMap.find(std::string(utf8));
+            if (it != _lruMap.end() && it->second != _lruList.begin()) {
+                _lruList.splice(_lruList.begin(), _lruList, it->second);
+            }
+        }
+    }
+    return obj;
 }
 - (void)setObject:(id)obj forKey:(NSString *)key {
     if (!key || !obj) return;
-    if (_dict[key] != nil) {
+    const char *utf8 = key.UTF8String;
+    if (!utf8) return;
+    std::string skey(utf8);
+    auto it = _lruMap.find(skey);
+    if (it != _lruMap.end()) {
         _dict[key] = obj;
+        if (it->second != _lruList.begin()) {
+            _lruList.splice(_lruList.begin(), _lruList, it->second);
+        }
         return;
     }
-    while (_order.count >= _countLimit && _order.count > 0) {
-        NSString *evictKey = _order[0];
-        [_order removeObjectAtIndex:0];
-        [_dict removeObjectForKey:evictKey];
+    while (_dict.count >= _countLimit && !_lruList.empty()) {
+        std::string evictStr = _lruList.back();
+        _lruList.pop_back();
+        _lruMap.erase(evictStr);
+        NSString *evictKey = [NSString stringWithUTF8String:evictStr.c_str()];
+        if (evictKey) [_dict removeObjectForKey:evictKey];
     }
     _dict[key] = obj;
-    [_order addObject:key];
+    _lruList.push_front(skey);
+    _lruMap.emplace(std::move(skey), _lruList.begin());
 }
 - (void)removeObjectForKey:(NSString *)key {
     if (!key || _dict[key] == nil) return;
     [_dict removeObjectForKey:key];
-    [_order removeObject:key];
+    const char *utf8 = key.UTF8String;
+    if (utf8) {
+        std::string skey(utf8);
+        auto it = _lruMap.find(skey);
+        if (it != _lruMap.end()) {
+            _lruList.erase(it->second);
+            _lruMap.erase(it);
+        }
+    }
 }
 - (void)removeAllObjects {
     [_dict removeAllObjects];
-    [_order removeAllObjects];
+    _lruList.clear();
+    _lruMap.clear();
 }
 - (void)trimToLimit:(NSUInteger)maxCount {
-    while (_order.count > maxCount && _order.count > 0) {
-        NSString *evictKey = _order[0];
-        [_order removeObjectAtIndex:0];
-        [_dict removeObjectForKey:evictKey];
+    while (_dict.count > maxCount && !_lruList.empty()) {
+        std::string evictStr = _lruList.back();
+        _lruList.pop_back();
+        _lruMap.erase(evictStr);
+        NSString *evictKey = [NSString stringWithUTF8String:evictStr.c_str()];
+        if (evictKey) [_dict removeObjectForKey:evictKey];
     }
 }
 @end
@@ -988,6 +1196,11 @@ static IMP gOrigMTLNewRenderPipelineAsync = NULL;
 static IMP gOrigMTLNewComputePipelineSync = NULL;
 static IMP gOrigMTLNewSamplerState = NULL;
 static IMP gOrigMTLNewTextureWithDesc = NULL;
+static IMP gOrigMTLNewCommandQueue = NULL;
+static IMP gOrigMTLQueueCmdBuf = NULL;
+static IMP gOrigMTLQueueCmdBufUnretained = NULL;
+static os_unfair_lock gAMCmdQueueHookLock = OS_UNFAIR_LOCK_INIT;
+static Class gAMHookedCmdQueueClass = Nil;
 static IMP gOrigMTKNewTexCGImage = NULL;
 
 // Forward declarations for on-device MTLBinaryArchive cache & project-scoped shader prewarming
@@ -999,12 +1212,14 @@ static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev);
 static BOOL AMDescriptorHasForeignBinaryArchives(MTLRenderPipelineDescriptor *desc);
 static void AMScheduleAddPSOToBinaryArchive(id archive, MTLRenderPipelineDescriptor *desc, NSString *cacheKey);
 static void AMFlushManagedBinaryArchiveNow(BOOL synchronous);
+static void AMDetachManagedBinaryArchiveUnderPressure(void);
 static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc, NSString *ramCacheKey);
 static void AMProjectPrewarmCancel(BOOL hideHUD);
 static void AMFlushActiveProjectManifestNow(void);
 static void AMInstallProjectShaderPrewarmHooks(void);
 static void AMHUDNotifyLiveCompileStart(void);
 static void AMHUDNotifyLiveCompileDone(BOOL isPSO);
+static void AMGlitchifyPurgeCaches(void);
 
 static os_unfair_lock gAMSwizzledLibLock = OS_UNFAIR_LOCK_INIT;
 static Class gAMSwizzledLibClasses[8] = {};
@@ -1056,7 +1271,10 @@ static void AMInstallPuppetMetalHook(void);
 static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines) {
     AMCustomShaderPurgeCaches();
     size_t availBytes = os_proc_available_memory();
-    BOOL dropPrimary = releaseAllHeaps || (availBytes < (160ULL * 1024ULL * 1024ULL));
+    AMMemoryPressureTier memTier = (AMMemoryPressureTier)__atomic_load_n(&gAMMemoryCurrentTier, __ATOMIC_RELAXED);
+    BOOL isCritical = (availBytes < (95ULL * 1024ULL * 1024ULL));
+    BOOL isLow = (availBytes < (155ULL * 1024ULL * 1024ULL));
+    BOOL dropPrimary = releaseAllHeaps || (availBytes < (180ULL * 1024ULL * 1024ULL)) || memTier >= AMMemTierLow;
     id<MTLHeap> heapsToPurge[kAMMaxPrivateScratchHeaps] = {};
     int purgeCount = 0;
     os_unfair_lock_lock(&gAMPrivateHeapLock);
@@ -1072,7 +1290,7 @@ static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines) 
         gAMPrivateScratchHeapCount = startIdx;
         if (dropPrimary) {
             gAMPrivateScratchHeapDev = nil;
-            gAMPrivateHeapCooldownUntilNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2500000000ULL;
+            gAMPrivateHeapCooldownUntilNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 3000000000ULL;
         }
     }
     os_unfair_lock_unlock(&gAMPrivateHeapLock);
@@ -1081,20 +1299,36 @@ static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines) 
     for (int i = 0; i < purgeCount; i++) {
         heapsToPurge[i] = nil;
     }
-    if (clearPipelines && gAMPreviewPlayerPaused) {
+
+    const AMMetalEngineBudget *b = AMEngineBudget();
+    if (isCritical) {
+        // LRU keeps the active frame's hot shaders while evicting cold entries even during playback
         os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
         @try {
-            [gAMPreviewPipelineCache trimToLimit:256];
-            [gAMPreviewComputePipelineCache trimToLimit:64];
-            [gAMPreviewSamplerCache trimToLimit:32];
-            [gAMPreviewShaderLibCache trimToLimit:192];
+            [gAMPreviewShaderLibCache trimToLimit:32];
+            [gAMPreviewPipelineCache trimToLimit:64];
+            [gAMPreviewComputePipelineCache trimToLimit:16];
+            [gAMPreviewSamplerCache trimToLimit:16];
+        } @finally {
+            os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
+        }
+        AMProjectPrewarmCancel(YES);
+        AMDetachManagedBinaryArchiveUnderPressure();
+    } else if ((clearPipelines || isLow) && (gAMPreviewPlayerPaused || isLow)) {
+        os_unfair_lock_lock(&gAMPreviewShaderCacheLock);
+        @try {
+            [gAMPreviewShaderLibCache trimToLimit:b->shaderLibCap / 2];
+            [gAMPreviewPipelineCache trimToLimit:b->renderPSOCap / 2];
+            [gAMPreviewComputePipelineCache trimToLimit:b->computePSOCap / 2];
+            [gAMPreviewSamplerCache trimToLimit:b->samplerCap / 2];
         } @finally {
             os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
         }
     }
     AMFlushCapturedCVMetalTextureCache();
-    AMLogEvent(@"METAL", @"purgeMetalCaches releaseAll=%d droppedHeaps=%d clearPSO=%d paused=%d availMB=%zu",
+    AMLogEvent(@"METAL", @"purgeMetalCaches releaseAll=%d droppedHeaps=%d clearPSO=%d crit=%d low=%d paused=%d availMB=%zu",
                releaseAllHeaps ? 1 : 0, purgeCount, clearPipelines ? 1 : 0,
+               isCritical ? 1 : 0, isLow ? 1 : 0,
                gAMPreviewPlayerPaused ? 1 : 0, (size_t)(availBytes / (1024ULL * 1024ULL)));
 }
 
@@ -1230,7 +1464,7 @@ static id<MTLFunction> AMHook_mtlNewFunctionWithName(id self, SEL _cmd, NSString
                     fCache = [NSMutableDictionary dictionaryWithCapacity:4];
                     objc_setAssociatedObject(self, kAMShaderLibFuncCacheKey, fCache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 }
-                if (fCache.count < 64) {
+                if (fCache.count < 32) {
                     fCache[name] = fn;
                 }
             } @finally {
@@ -1805,19 +2039,20 @@ static id<MTLSamplerState> AMHook_mtlNewSamplerState(id self, SEL _cmd, MTLSampl
 
 static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOverflow, NSUInteger *outHeapSize) {
     if (outHeapSize) *outHeapSize = 0;
-    unsigned long long physMem = [NSProcessInfo processInfo].physicalMemory;
-    BOOL lowRamDevice = (physMem <= 4800000000ULL);
-    int maxHeaps = lowRamDevice ? 2 : kAMMaxPrivateScratchHeaps;
-    if (!dev || gAMPrivateScratchHeapCount >= maxHeaps) {
+    const AMMetalEngineBudget *b = AMEngineBudget();
+    if (!dev || gAMPrivateScratchHeapCount >= b->maxScratchHeaps) {
         return nil;
     }
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (nowNs < gAMPrivateHeapCooldownUntilNs) {
         return nil;
     }
+    AMMemoryPressureTier memTier = AMMemoryGovernorSample(NO);
+    if (memTier >= AMMemTierLow) {
+        return nil;
+    }
     size_t avail = os_proc_available_memory();
-    size_t minAvail = lowRamDevice ? (300ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
-    if (avail < minAvail) {
+    if (avail < b->minAvailForHeapBytes) {
         return nil;
     }
     size_t totalHeapBytes = 0;
@@ -1826,18 +2061,16 @@ static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOv
     }
     NSUInteger targetSize = 0;
     if (!isOverflow) {
-        targetSize = 32U * 1024U * 1024U;
-        if (physMem > 5400000000ULL && avail >= (512ULL * 1024ULL * 1024ULL)) {
-            targetSize = 80U * 1024U * 1024U;
-        } else if (physMem > 4800000000ULL) {
-            targetSize = 64U * 1024U * 1024U;
-        }
-        size_t primCap = (avail / 5) & ~(size_t)0xFFFFF;
+        targetSize = b->primaryHeapBytes;
+        size_t primCap = (avail / 6) & ~(size_t)0xFFFFF;
         if (targetSize > primCap) targetSize = (NSUInteger)primCap;
     } else {
-        targetSize = lowRamDevice ? (16U * 1024U * 1024U) : (32U * 1024U * 1024U);
-        size_t hardTotalCap = lowRamDevice ? (48ULL * 1024ULL * 1024ULL) : (160ULL * 1024ULL * 1024ULL);
-        size_t availCap = avail / 3;
+        if (b->overflowHeapBytes == 0) {
+            return nil;
+        }
+        targetSize = b->overflowHeapBytes;
+        size_t hardTotalCap = b->totalHeapHardCapBytes;
+        size_t availCap = avail / 4;
         if (availCap < hardTotalCap) hardTotalCap = availCap;
         if (totalHeapBytes >= hardTotalCap) {
             return nil;
@@ -1845,7 +2078,8 @@ static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOv
         size_t room = (hardTotalCap - totalHeapBytes) & ~(size_t)0xFFFFF;
         if (targetSize > room) targetSize = (NSUInteger)room;
     }
-    if (targetSize < 16U * 1024U * 1024U) {
+    NSUInteger minHeapSize = (b->tier == AMRAMTierUltraLow) ? (12U * 1024U * 1024U) : (16U * 1024U * 1024U);
+    if (targetSize < minHeapSize) {
         return nil;
     }
     MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
@@ -1863,23 +2097,25 @@ static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOv
         if (outHeapSize) *outHeapSize = targetSize;
         return heap;
     }
-    gAMPrivateHeapCooldownUntilNs = nowNs + 2500000000ULL;
+    gAMPrivateHeapCooldownUntilNs = nowNs + 3000000000ULL;
     return nil;
 }
 
 typedef id<MTLTexture> (*AMOrigMTLNewTextureWithDescFn)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
 static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTextureDescriptor *desc) NS_RETURNS_RETAINED {
+    MTLTextureDescriptor *promotedDesc = nil;
     if (desc && gAMInMTKLoaderDepth == 0 &&
         desc.textureType == MTLTextureType2D &&
-        desc.storageMode == MTLStorageModeShared &&
         desc.mipmapLevelCount == 1 &&
         desc.sampleCount == 1 &&
         desc.arrayLength == 1 &&
         desc.pixelFormat != MTLPixelFormatInvalid) {
         MTLTextureUsage u = desc.usage;
-        // Exact match for GPU-only scratch textures in AMContextMetal (usage=7) and MPSEffectShader (usage=3)
-        if (u == (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget) ||
-            u == (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) {
+        BOOL isScratchUsage = (u == (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget) ||
+                               u == (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite));
+        BOOL isSharedPromote = isScratchUsage && (desc.storageMode == MTLStorageModeShared);
+        BOOL isPrivateSuballoc = isScratchUsage && (desc.storageMode == MTLStorageModePrivate);
+        if (isSharedPromote || isPrivateSuballoc) {
             @try {
                 MTLTextureDescriptor *pDesc = [desc copy];
                 if (pDesc.width == 0) pDesc.width = 1;
@@ -1888,84 +2124,180 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
                 pDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                 pDesc.hazardTrackingMode = MTLHazardTrackingModeDefault;
                 pDesc.allowGPUOptimizedContents = YES;
+                if (isSharedPromote) promotedDesc = pDesc;
 
-                id<MTLDevice> dev = (id<MTLDevice>)self;
-                MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:pDesc];
-                if (sa.size > 0) {
-                    id<MTLHeap> localHeaps[kAMMaxPrivateScratchHeaps] = {};
-                    NSUInteger localSizes[kAMMaxPrivateScratchHeaps] = {};
-                    int localCount = 0;
+                AMMemoryPressureTier memTier = AMMemoryGovernorSample(NO);
+                const AMMetalEngineBudget *b = AMEngineBudget();
+                BOOL allowHeap = isSharedPromote ? (memTier < AMMemTierLow) : (memTier == AMMemTierNormal);
+                if (allowHeap) {
+                    id<MTLDevice> dev = (id<MTLDevice>)self;
+                    MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:pDesc];
+                    size_t maxSuballocBytes = isPrivateSuballoc ? (16ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
+                    if (sa.size > 0 && sa.size <= maxSuballocBytes) {
+                        id<MTLHeap> localHeaps[kAMMaxPrivateScratchHeaps] = {};
+                        NSUInteger localSizes[kAMMaxPrivateScratchHeaps] = {};
+                        int localCount = 0;
 
-                    NSUInteger createdPrimarySize = 0;
-                    os_unfair_lock_lock(&gAMPrivateHeapLock);
-                    if (gAMPrivateScratchHeapDev != dev) {
-                        for (int i = 0; i < kAMMaxPrivateScratchHeaps; i++) {
-                            gAMPrivateScratchHeaps[i] = nil;
-                            gAMPrivateScratchHeapSizes[i] = 0;
-                        }
-                        gAMPrivateScratchHeapCount = 0;
-                        gAMPrivateScratchHeapDev = dev;
-                    }
-                    if (gAMPrivateScratchHeapCount == 0) {
-                        AMCreatePrivateScratchHeapLocked(dev, NO, &createdPrimarySize);
-                    }
-                    localCount = gAMPrivateScratchHeapCount;
-                    for (int i = 0; i < localCount; i++) {
-                        localHeaps[i] = gAMPrivateScratchHeaps[i];
-                        localSizes[i] = gAMPrivateScratchHeapSizes[i];
-                    }
-                    os_unfair_lock_unlock(&gAMPrivateHeapLock);
-                    if (createdPrimarySize > 0) {
-                        AMLogEvent(@"METAL", @"created primary MTLHeap size=%luMB count=%d availMB=%zu",
-                                   (unsigned long)(createdPrimarySize / (1024U * 1024U)), localCount,
-                                   (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
-                    }
-
-                    for (int i = 0; i < localCount; i++) {
-                        id<MTLHeap> h = localHeaps[i];
-                        if (h && sa.size <= ((localSizes[i] * 7) / 8) &&
-                            [h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
-                            id<MTLTexture> hTex = [h newTextureWithDescriptor:pDesc];
-                            if (hTex) {
-                                return hTex;
-                            }
-                        }
-                    }
-
-                    if (localCount < kAMMaxPrivateScratchHeaps && sa.size <= (32U * 1024U * 1024U)) {
-                        id<MTLHeap> overflowHeap = nil;
-                        NSUInteger overflowSize = 0;
+                        NSUInteger createdPrimarySize = 0;
                         os_unfair_lock_lock(&gAMPrivateHeapLock);
-                        if (gAMPrivateScratchHeapDev == dev &&
-                            gAMPrivateScratchHeapCount == localCount &&
-                            gAMPrivateScratchHeapCount < kAMMaxPrivateScratchHeaps) {
-                            overflowHeap = AMCreatePrivateScratchHeapLocked(dev, YES, &overflowSize);
+                        if (gAMPrivateScratchHeapDev != dev) {
+                            for (int i = 0; i < kAMMaxPrivateScratchHeaps; i++) {
+                                gAMPrivateScratchHeaps[i] = nil;
+                                gAMPrivateScratchHeapSizes[i] = 0;
+                            }
+                            gAMPrivateScratchHeapCount = 0;
+                            gAMPrivateScratchHeapDev = dev;
+                        }
+                        if (gAMPrivateScratchHeapCount == 0 && isSharedPromote) {
+                            AMCreatePrivateScratchHeapLocked(dev, NO, &createdPrimarySize);
+                        }
+                        localCount = gAMPrivateScratchHeapCount;
+                        for (int i = 0; i < localCount; i++) {
+                            localHeaps[i] = gAMPrivateScratchHeaps[i];
+                            localSizes[i] = gAMPrivateScratchHeapSizes[i];
                         }
                         os_unfair_lock_unlock(&gAMPrivateHeapLock);
-                        if (overflowHeap && overflowSize > 0) {
-                            AMLogEvent(@"METAL", @"created overflow MTLHeap size=%luMB availMB=%zu",
-                                       (unsigned long)(overflowSize / (1024U * 1024U)),
+                        if (createdPrimarySize > 0) {
+                            AMLogEvent(@"METAL", @"created primary MTLHeap size=%luMB count=%d availMB=%zu",
+                                       (unsigned long)(createdPrimarySize / (1024U * 1024U)), localCount,
                                        (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
                         }
-                        if (overflowHeap && sa.size <= ((overflowSize * 7) / 8) &&
-                            [overflowHeap maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
-                            id<MTLTexture> hTex = [overflowHeap newTextureWithDescriptor:pDesc];
-                            if (hTex) {
-                                return hTex;
+
+                        for (int i = 0; i < localCount; i++) {
+                            id<MTLHeap> h = localHeaps[i];
+                            if (h && sa.size <= ((localSizes[i] * 7) / 8) &&
+                                [h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                                id<MTLTexture> hTex = [h newTextureWithDescriptor:pDesc];
+                                if (hTex) {
+                                    return hTex;
+                                }
+                            }
+                        }
+
+                        if (isSharedPromote && b->overflowHeapBytes > 0 && localCount < b->maxScratchHeaps) {
+                            id<MTLHeap> overflowHeap = nil;
+                            NSUInteger overflowSize = 0;
+                            os_unfair_lock_lock(&gAMPrivateHeapLock);
+                            if (gAMPrivateScratchHeapDev == dev &&
+                                gAMPrivateScratchHeapCount == localCount &&
+                                gAMPrivateScratchHeapCount < b->maxScratchHeaps) {
+                                overflowHeap = AMCreatePrivateScratchHeapLocked(dev, YES, &overflowSize);
+                            }
+                            os_unfair_lock_unlock(&gAMPrivateHeapLock);
+                            if (overflowHeap && overflowSize > 0) {
+                                AMLogEvent(@"METAL", @"created overflow MTLHeap size=%luMB availMB=%zu",
+                                           (unsigned long)(overflowSize / (1024U * 1024U)),
+                                           (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+                            }
+                            if (overflowHeap && sa.size <= ((overflowSize * 7) / 8) &&
+                                [overflowHeap maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                                id<MTLTexture> hTex = [overflowHeap newTextureWithDescriptor:pDesc];
+                                if (hTex) {
+                                    return hTex;
+                                }
                             }
                         }
                     }
                 }
-                if (gOrigMTLNewTextureWithDesc) {
+                if (isSharedPromote && gOrigMTLNewTextureWithDesc) {
                     id<MTLTexture> pTex = ((AMOrigMTLNewTextureWithDescFn)gOrigMTLNewTextureWithDesc)(self, _cmd, pDesc);
                     if (pTex) return pTex;
                 }
             } @catch (__unused NSException *ex) {}
         }
     }
-    return gOrigMTLNewTextureWithDesc
-        ? ((AMOrigMTLNewTextureWithDescFn)gOrigMTLNewTextureWithDesc)(self, _cmd, desc)
+    if (!gOrigMTLNewTextureWithDesc) return nil;
+    id<MTLTexture> tex = ((AMOrigMTLNewTextureWithDescFn)gOrigMTLNewTextureWithDesc)(self, _cmd, desc);
+    if (!tex) {
+        AMLogEvent(@"METAL", @"texAlloc nil -> emergency purge & retry %lux%lu fmt=%lu availMB=%zu",
+                   (unsigned long)(desc ? desc.width : 0),
+                   (unsigned long)(desc ? desc.height : 0),
+                   (unsigned long)(desc ? desc.pixelFormat : 0),
+                   (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+        AMPurgeMetalEngineCaches(YES, YES);
+        if (promotedDesc) {
+            tex = ((AMOrigMTLNewTextureWithDescFn)gOrigMTLNewTextureWithDesc)(self, _cmd, promotedDesc);
+        }
+        if (!tex) {
+            tex = ((AMOrigMTLNewTextureWithDescFn)gOrigMTLNewTextureWithDesc)(self, _cmd, desc);
+        }
+    }
+    return tex;
+}
+
+typedef id<MTLCommandBuffer> (*AMOrigMTLQueueCmdBufFn)(id, SEL);
+static id<MTLCommandBuffer> AMHook_mtlQueueCmdBuf(id self, SEL _cmd) {
+    id<MTLCommandBuffer> cb = gOrigMTLQueueCmdBuf
+        ? ((AMOrigMTLQueueCmdBufFn)gOrigMTLQueueCmdBuf)(self, _cmd)
         : nil;
+    if (__builtin_expect(cb != nil, 1)) return cb;
+
+    AMLogEvent(@"METAL", @"cmdBuf nil -> emergency purge & retry availMB=%zu",
+               (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+    AMPurgeMetalEngineCaches(YES, YES);
+    for (int attempt = 0; attempt < 3 && !cb; attempt++) {
+        usleep(12000);
+        if (gOrigMTLQueueCmdBuf) {
+            cb = ((AMOrigMTLQueueCmdBufFn)gOrigMTLQueueCmdBuf)(self, _cmd);
+        }
+    }
+    return cb;
+}
+
+static id<MTLCommandBuffer> AMHook_mtlQueueCmdBufUnretained(id self, SEL _cmd) {
+    id<MTLCommandBuffer> cb = gOrigMTLQueueCmdBufUnretained
+        ? ((AMOrigMTLQueueCmdBufFn)gOrigMTLQueueCmdBufUnretained)(self, _cmd)
+        : nil;
+    if (__builtin_expect(cb != nil, 1)) return cb;
+
+    AMLogEvent(@"METAL", @"cmdBufUnretained nil -> emergency purge & retry availMB=%zu",
+               (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+    AMPurgeMetalEngineCaches(YES, YES);
+    for (int attempt = 0; attempt < 3 && !cb; attempt++) {
+        usleep(12000);
+        if (gOrigMTLQueueCmdBufUnretained) {
+            cb = ((AMOrigMTLQueueCmdBufFn)gOrigMTLQueueCmdBufUnretained)(self, _cmd);
+        }
+        if (!cb && attempt == 2 && gOrigMTLQueueCmdBuf) {
+            cb = ((AMOrigMTLQueueCmdBufFn)gOrigMTLQueueCmdBuf)(self, @selector(commandBuffer));
+        }
+    }
+    return cb;
+}
+
+static void AMEnsureCmdQueueClassHooked(id<MTLCommandQueue> q) {
+    if (!q) return;
+    Class qCls = object_getClass(q);
+    if (!qCls) return;
+    os_unfair_lock_lock(&gAMCmdQueueHookLock);
+    if (gAMHookedCmdQueueClass != qCls) {
+        Method mCB = class_getInstanceMethod(qCls, @selector(commandBuffer));
+        if (mCB && method_getImplementation(mCB) != (IMP)AMHook_mtlQueueCmdBuf) {
+            gOrigMTLQueueCmdBuf = method_setImplementation(mCB, (IMP)AMHook_mtlQueueCmdBuf);
+        }
+        Method mCBU = class_getInstanceMethod(qCls, @selector(commandBufferWithUnretainedReferences));
+        if (mCBU && method_getImplementation(mCBU) != (IMP)AMHook_mtlQueueCmdBufUnretained) {
+            gOrigMTLQueueCmdBufUnretained = method_setImplementation(mCBU, (IMP)AMHook_mtlQueueCmdBufUnretained);
+        }
+        gAMHookedCmdQueueClass = qCls;
+    }
+    os_unfair_lock_unlock(&gAMCmdQueueHookLock);
+}
+
+typedef id<MTLCommandQueue> (*AMOrigMTLNewCommandQueueFn)(id, SEL) NS_RETURNS_RETAINED;
+static id<MTLCommandQueue> AMHook_mtlNewCommandQueue(id self, SEL _cmd) NS_RETURNS_RETAINED {
+    id<MTLCommandQueue> q = nil;
+    NSUInteger maxCB = AMEngineBudget()->cmdQueueMaxBuffers;
+    if ([self respondsToSelector:@selector(newCommandQueueWithMaxCommandBufferCount:)]) {
+        q = [(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:maxCB];
+    }
+    if (!q && gOrigMTLNewCommandQueue) {
+        q = ((AMOrigMTLNewCommandQueueFn)gOrigMTLNewCommandQueue)(self, _cmd);
+    }
+    if (q) {
+        AMEnsureCmdQueueClassHooked(q);
+    }
+    return q;
 }
 
 typedef id<MTLTexture> (*AMOrigMTKNewTexCGImageFn)(id, SEL, CGImageRef, NSDictionary *, NSError **) NS_RETURNS_RETAINED;
@@ -2087,11 +2419,14 @@ static void *AMHook_initWithPlayerItem(void *selfPtr, SEL _cmd, AVPlayerItem *it
     return resPtr;
 }
 
+static volatile uint64_t gAMPauseIdleSeq = 0;
+
 static void AMUpdatePreviewPlayerPausedState(AVPlayer *p, BOOL newPaused, const char *srcTag) {
     if (!p) return;
     if (p == gActivePreviewPlayer || AMItemUsesAMCompositor(p.currentItem)) {
         if (newPaused != gAMPreviewPlayerPaused) {
             gAMPreviewPlayerPaused = newPaused;
+            uint64_t idleSeq = __atomic_add_fetch(&gAMPauseIdleSeq, 1, __ATOMIC_RELAXED);
             double curSec = CMTIME_IS_NUMERIC(p.currentTime) ? CMTimeGetSeconds(p.currentTime) : -1.0;
             AMLogEvent(@"PLAYBACK", @"%s -> %s rate=%.2f t=%.2fs div=%ld availMB=%zu",
                        srcTag ?: "state",
@@ -2102,6 +2437,20 @@ static void AMUpdatePreviewPlayerPausedState(AVPlayer *p, BOOL newPaused, const 
                        (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
             if (gAMPreviewMaxScreenFPS >= 90) {
                 AMRefreshTrackedDisplayLinks();
+            }
+            if (newPaused) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    if (!gAMPreviewPlayerPaused) return;
+                    if (__atomic_load_n(&gAMPauseIdleSeq, __ATOMIC_RELAXED) != idleSeq) return;
+                    if (__atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED) > 0) return;
+                    const AMMetalEngineBudget *b = AMEngineBudget();
+                    size_t avail = os_proc_available_memory();
+                    if (b->tier != AMRAMTierHigh || avail < (260ULL * 1024ULL * 1024ULL)) {
+                        BOOL dropAll = (b->tier == AMRAMTierUltraLow || avail < (180ULL * 1024ULL * 1024ULL));
+                        AMPurgeMetalEngineCaches(dropAll, NO);
+                    }
+                });
             }
         }
     }
@@ -2151,10 +2500,11 @@ static void AMInstallPreviewEngineOptimizer(void) {
             if (fps > 0) gAMPreviewMaxScreenFPS = fps;
         }
 
-        gAMPreviewShaderLibCache = [[AMBoundedEngineCache alloc] initWithCountLimit:384];
-        gAMPreviewPipelineCache = [[AMBoundedEngineCache alloc] initWithCountLimit:512];
-        gAMPreviewComputePipelineCache = [[AMBoundedEngineCache alloc] initWithCountLimit:128];
-        gAMPreviewSamplerCache = [[AMBoundedEngineCache alloc] initWithCountLimit:64];
+        const AMMetalEngineBudget *budget = AMEngineBudget();
+        gAMPreviewShaderLibCache = [[AMBoundedEngineCache alloc] initWithCountLimit:budget->shaderLibCap];
+        gAMPreviewPipelineCache = [[AMBoundedEngineCache alloc] initWithCountLimit:budget->renderPSOCap];
+        gAMPreviewComputePipelineCache = [[AMBoundedEngineCache alloc] initWithCountLimit:budget->computePSOCap];
+        gAMPreviewSamplerCache = [[AMBoundedEngineCache alloc] initWithCountLimit:budget->samplerCap];
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification
@@ -2274,6 +2624,10 @@ static void AMInstallPreviewEngineOptimizer(void) {
                 Method mTex = class_getInstanceMethod(devCls, @selector(newTextureWithDescriptor:));
                 if (mTex) {
                     gOrigMTLNewTextureWithDesc = method_setImplementation(mTex, (IMP)AMHook_mtlNewTextureWithDesc);
+                }
+                Method mCQ = class_getInstanceMethod(devCls, @selector(newCommandQueue));
+                if (mCQ) {
+                    gOrigMTLNewCommandQueue = method_setImplementation(mCQ, (IMP)AMHook_mtlNewCommandQueue);
                 }
             }
         } @catch (__unused NSException *ex) {}
@@ -2447,7 +2801,7 @@ static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev) {
             if (diskStamp && [diskStamp isEqualToString:expectedStamp] && [fm fileExistsAtPath:archURL.path]) {
                 NSDictionary *attrs = [fm attributesOfItemAtPath:archURL.path error:nil];
                 unsigned long long fileSize = [attrs fileSize];
-                if (fileSize > 0 && fileSize <= kAMBinaryArchiveSoftCapBytes) {
+                if (fileSize > 0 && fileSize <= AMEngineBudget()->binaryArchiveMaxBytes) {
                     canLoadExisting = YES;
                     loadedSizeKB = fileSize / 1024ULL;
                 } else {
@@ -2547,7 +2901,8 @@ static void AMSerializeManagedBinaryArchiveOnUtilityQueue(void) {
 
             NSDictionary *attrs = [fm attributesOfItemAtPath:tmpURL.path error:nil];
             unsigned long long sz = [attrs fileSize];
-            if (sz > kAMBinaryArchiveSoftCapBytes) {
+            unsigned long long maxArchBytes = AMEngineBudget()->binaryArchiveMaxBytes;
+            if (sz > maxArchBytes) {
                 [fm removeItemAtURL:tmpURL error:nil];
                 AMResetBinaryArchiveFilesOnDisk();
                 os_unfair_lock_lock(&gAMBinaryArchiveLock);
@@ -2556,7 +2911,8 @@ static void AMSerializeManagedBinaryArchiveOnUtilityQueue(void) {
                 gAMBinaryArchiveDirty = NO;
                 [gAMArchivedPSOKeys removeAllObjects];
                 os_unfair_lock_unlock(&gAMBinaryArchiveLock);
-                AMLogEvent(@"SHADER", @"MTLBinaryArchive exceeded cap (%lluMB > 128MB), reset", sz / (1024ULL * 1024ULL));
+                AMLogEvent(@"SHADER", @"MTLBinaryArchive exceeded cap (%lluMB > %lluMB), reset",
+                           sz / (1024ULL * 1024ULL), maxArchBytes / (1024ULL * 1024ULL));
                 return;
             }
 
@@ -2590,6 +2946,56 @@ static void AMFlushManagedBinaryArchiveNow(BOOL synchronous) {
         dispatch_async(q, ^{
             AMSerializeManagedBinaryArchiveOnUtilityQueue();
         });
+    }
+}
+
+static void AMDetachManagedBinaryArchiveUnderPressure(void) {
+    if (@available(iOS 14.0, *)) {
+        id<MTLBinaryArchive> toFlush = nil;
+        id<MTLDevice> dev = nil;
+        BOOL dirty = NO;
+        os_unfair_lock_lock(&gAMBinaryArchiveLock);
+        if (gAMManagedBinaryArchive) {
+            toFlush = gAMManagedBinaryArchive;
+            dev = gAMManagedBinaryArchiveDev;
+            dirty = gAMBinaryArchiveDirty;
+            gAMManagedBinaryArchive = nil;
+            gAMBinaryArchiveInitialized = NO;
+            gAMBinaryArchiveDirty = NO;
+            [gAMArchivedPSOKeys removeAllObjects];
+        }
+        os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+
+        if (toFlush && dirty && dev) {
+            dispatch_async(AMBinaryArchiveSerialQueue(), ^{
+                @try {
+                    if (![toFlush respondsToSelector:@selector(serializeToURL:error:)]) return;
+                    NSURL *tmpURL = AMShaderArchiveTempURL();
+                    NSURL *finalURL = AMShaderArchiveFileURL();
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    [fm removeItemAtURL:tmpURL error:nil];
+                    NSError *serErr = nil;
+                    if ([toFlush serializeToURL:tmpURL error:&serErr] && !serErr) {
+                        unsigned long long sz = [[fm attributesOfItemAtPath:tmpURL.path error:nil] fileSize];
+                        if (sz > 0 && sz <= AMEngineBudget()->binaryArchiveMaxBytes) {
+                            if (rename(tmpURL.fileSystemRepresentation, finalURL.fileSystemRepresentation) != 0) {
+                                [fm removeItemAtURL:finalURL error:nil];
+                                [fm moveItemAtURL:tmpURL toURL:finalURL error:nil];
+                            }
+                            NSString *stamp = AMComputeBinaryArchiveStamp(dev);
+                            [stamp writeToFile:AMShaderArchiveStampPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        } else {
+                            [fm removeItemAtURL:tmpURL error:nil];
+                        }
+                    } else {
+                        [fm removeItemAtURL:tmpURL error:nil];
+                    }
+                } @catch (__unused NSException *ex) {}
+            });
+        }
+        if (toFlush) {
+            AMLogEvent(@"SHADER", @"MTLBinaryArchive detached under memory pressure dirty=%d", dirty ? 1 : 0);
+        }
     }
 }
 
@@ -2931,7 +3337,7 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
     if (gAMActiveProjectUUID.length > 0) {
         if (!gAMActiveProjectRecipes) gAMActiveProjectRecipes = [NSMutableArray arrayWithCapacity:32];
         if (!gAMActiveProjectRecipeKeys) gAMActiveProjectRecipeKeys = [NSMutableSet setWithCapacity:32];
-        if (![gAMActiveProjectRecipeKeys containsObject:recipeKey] && gAMActiveProjectRecipes.count < kAMProjectManifestMaxPSOs) {
+        if (![gAMActiveProjectRecipeKeys containsObject:recipeKey] && gAMActiveProjectRecipes.count < AMEngineBudget()->prewarmMaxPSOs) {
             [gAMActiveProjectRecipeKeys addObject:recipeKey];
             [gAMActiveProjectRecipes addObject:recipe];
             gAMActiveProjectManifestDirty = YES;
@@ -3360,7 +3766,7 @@ static BOOL AMPrewarmSystemAllowsWork(void) {
     if (gAMPreviewLowPowerMode) return NO;
     if (gAMPreviewThermalState >= NSProcessInfoThermalStateCritical) return NO;
     if (__atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED) > 0) return NO;
-    if (os_proc_available_memory() < kAMPrewarmMinAvailMemoryBytes) return NO;
+    if (os_proc_available_memory() < AMEngineBudget()->prewarmMinAvailBytes) return NO;
     return YES;
 }
 
@@ -3630,7 +4036,7 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                             if (![r isKindOfClass:[NSDictionary class]]) continue;
                             NSString *rk = [r[@"rk"] isKindOfClass:[NSString class]] ? r[@"rk"] : nil;
                             if (!rk.length || [gAMActiveProjectRecipeKeys containsObject:rk]) continue;
-                            if (gAMActiveProjectRecipes.count >= kAMProjectManifestMaxPSOs) break;
+                            if (gAMActiveProjectRecipes.count >= AMEngineBudget()->prewarmMaxPSOs) break;
                             [gAMActiveProjectRecipeKeys addObject:rk];
                             [gAMActiveProjectRecipes addObject:r];
                         }
@@ -4540,7 +4946,11 @@ static IMP gOrigCompReqPixelBufferAttrs = NULL;
 static ptrdiff_t gCompImplOffset = -1;
 static ptrdiff_t gDynaResOffset = -1;
 static ptrdiff_t gAccumValOffset = -1;
+static ptrdiff_t gSurfaceCacheOffset = -1;
+static ptrdiff_t gSurfaceCacheMaxSizeOffset = -1;
 static Class gCompositorMetalClass = Nil;
+static Class gMCGSurfaceCacheClass = Nil;
+static volatile int64_t gAMExportFrameCount = 0;
 
 static NSDictionary *AMAugmentCompositorPixelBufferAttrs(NSDictionary *orig) {
     if (![orig isKindOfClass:[NSDictionary class]]) {
@@ -4584,10 +4994,38 @@ static void AMResolveCompositorOffsets(Class compClass) {
         if (gCompositorMetalClass) {
             Ivar dynaIvar = class_getInstanceVariable(gCompositorMetalClass, "dynaResMode");
             Ivar accumIvar = class_getInstanceVariable(gCompositorMetalClass, "accumVal");
+            Ivar scIvar = class_getInstanceVariable(gCompositorMetalClass, "surfaceCache");
             if (dynaIvar) gDynaResOffset = ivar_getOffset(dynaIvar);
             if (accumIvar) gAccumValOffset = ivar_getOffset(accumIvar);
+            if (scIvar) gSurfaceCacheOffset = ivar_getOffset(scIvar);
+        }
+        gMCGSurfaceCacheClass = NSClassFromString(@"_TtC12AlightMotionP33_78A3B74CCBBDC4BD18C9F5D3DB328BF215MCGSurfaceCache");
+        if (gMCGSurfaceCacheClass) {
+            Ivar maxIvar = class_getInstanceVariable(gMCGSurfaceCacheClass, "maxSize");
+            if (maxIvar) gSurfaceCacheMaxSizeOffset = ivar_getOffset(maxIvar);
         }
     });
+}
+
+static void AMAdaptNativeSurfaceCacheMaxSize(void *compImplPtr, BOOL isExportRequest, AMMemoryPressureTier tier) {
+    if (!compImplPtr || gSurfaceCacheOffset < 0 || gSurfaceCacheMaxSizeOffset < 0 || gMCGSurfaceCacheClass == Nil) return;
+    void *scPtr = *(void **)((uint8_t *)compImplPtr + gSurfaceCacheOffset);
+    if (!scPtr) return;
+    id scObj = (__bridge id)scPtr;
+    if (object_getClass(scObj) != gMCGSurfaceCacheClass) return;
+
+    const AMMetalEngineBudget *b = AMEngineBudget();
+    int64_t targetMax = b->surfaceCacheNormalMax;
+    if (tier >= AMMemTierCritical) {
+        targetMax = b->surfaceCacheCriticalMax;
+    } else if (tier >= AMMemTierElevated || (isExportRequest && b->tier != AMRAMTierHigh)) {
+        targetMax = b->surfaceCacheLowMax;
+    }
+    int64_t *maxPtr = (int64_t *)((uint8_t *)scPtr + gSurfaceCacheMaxSizeOffset);
+    int64_t curVal = *maxPtr;
+    if (curVal >= 1 && curVal <= 16 && curVal != targetMax) {
+        *maxPtr = targetMax;
+    }
 }
 
 static void AMApplyCompositorPreviewDivisor(id comp, BOOL isExportRequest) {
@@ -4597,6 +5035,8 @@ static void AMApplyCompositorPreviewDivisor(id comp, BOOL isExportRequest) {
             id compObj = (__bridge id)compImplPtr;
             if (object_getClass(compObj) == gCompositorMetalClass) {
                 AMCaptureCVMetalTextureCacheFromCompImpl(compImplPtr);
+                AMMemoryPressureTier tier = AMMemoryGovernorSample(NO);
+                AMAdaptNativeSurfaceCacheMaxSize(compImplPtr, isExportRequest, tier);
                 NSInteger div = isExportRequest ? 1 : AMCurrentEffectivePreviewDivisor();
                 if (div < 1 || div > 4) div = 1;
                 uint8_t *base = (uint8_t *)compImplPtr;
@@ -4632,7 +5072,18 @@ static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
         objc_setAssociatedObject(request, kAMReqIsExportKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         int32_t expCnt = __atomic_add_fetch(&gAMExportRequestsInFlight, 1, __ATOMIC_RELAXED);
         if (expCnt == 1) {
+            AMProjectPrewarmCancel(YES);
+            AMFlushCapturedCVMetalTextureCache();
+            [[NSURLCache sharedURLCache] removeAllCachedResponses];
             AMLogEvent(@"EXPORT", @"compositor export frame rendering started");
+        }
+        int64_t frameIdx = __atomic_add_fetch(&gAMExportFrameCount, 1, __ATOMIC_RELAXED);
+        if ((frameIdx % 30) == 0) {
+            AMFlushCapturedCVMetalTextureCache();
+            AMMemoryPressureTier tier = AMMemoryGovernorSample(YES);
+            if (tier >= AMMemTierLow) {
+                AMPurgeMetalEngineCaches(tier >= AMMemTierCritical, tier >= AMMemTierCritical);
+            }
         }
     } else if (isAvReq) {
         __atomic_add_fetch(&gAMPreviewCompInFlight, 1, __ATOMIC_RELAXED);
@@ -4646,7 +5097,9 @@ static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
     // synchronously inside sceneRenderQueue (custom re-entrant queueing deadlocks GCD).
     AMApplyCompositorPreviewDivisor(self, isExportRequest);
     if (gOrigStartVideoCompReq) {
-        ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(self, _cmd, request);
+        @autoreleasepool {
+            ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(self, _cmd, request);
+        }
     }
 }
 
@@ -29977,7 +30430,8 @@ static void AMPurgeSideStoreMemoryCaches(BOOL isCritical) {
     gAMLastMemoryPressureEpoch = [[NSDate date] timeIntervalSince1970];
     AMLogEvent(@"APP", @"memPressure critical=%d playing=%d availMB=%zu purging=1",
                isCritical ? 1 : 0, playing ? 1 : 0, availMB);
-    AMPurgeMetalEngineCaches(isCritical, NO);
+    AMPurgeMetalEngineCaches(isCritical, isCritical);
+    AMMemoryGovernorSample(YES);
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     dispatch_async(dispatch_get_main_queue(), ^{
         [AMCategoryThumbCache() removeAllObjects];
@@ -34259,6 +34713,7 @@ static void AMCustomShaderPurgeCaches(void) {
     AMTimeSlicePurgeCaches();
     AMMBLooksPurgeCaches();
     AMRSMBPurgeCaches();
+    AMGlitchifyPurgeCaches();
 }
 
 static id<MTLTexture> AMDGFMakePrivateRGBA16F(id<MTLDevice> dev, uint32_t w, uint32_t h) {
@@ -40387,7 +40842,7 @@ static AMRSMBState *AMRSMBCheckoutState(id<MTLDevice> dev, uint32_t srcW, uint32
             break;
         }
     }
-    if (!found && gAMRSMBStates.count >= 2) {
+    if (!found && gAMRSMBStates.count >= AMEngineBudget()->rsmbStateMax) {
         NSInteger oldestIdx = 0;
         uint64_t oldestStamp = UINT64_MAX;
         for (NSInteger i = 0; i < (NSInteger)gAMRSMBStates.count; ++i) {
@@ -40443,7 +40898,7 @@ static void AMRSMBReturnState(AMRSMBState *st) {
     os_unfair_lock_lock(&gAMDeepGlowLock);
     if (!gAMRSMBStates) gAMRSMBStates = [NSMutableArray array];
     st->stamp = ++gAMRSMBStamp;
-    if (gAMRSMBStates.count >= 2) {
+    if (gAMRSMBStates.count >= AMEngineBudget()->rsmbStateMax) {
         NSInteger oldestIdx = 0;
         uint64_t oldestStamp = UINT64_MAX;
         for (NSInteger i = 0; i < (NSInteger)gAMRSMBStates.count; ++i) {
@@ -40831,6 +41286,12 @@ static float AMGlitchWiggleCPU(float x, float y, float qSteps, float speedMult, 
 static NSMutableArray<AMGlitchifyDevicePipelines *> *gAMGlitchifyBanks = nil;
 static NSMutableArray<AMGlitchifyTexPool *> *gAMGlitchifyPools = nil;
 
+static void AMGlitchifyPurgeCaches(void) {
+    os_unfair_lock_lock(&gAMDeepGlowLock);
+    [gAMGlitchifyPools removeAllObjects];
+    os_unfair_lock_unlock(&gAMDeepGlowLock);
+}
+
 static AMGlitchifyDevicePipelines *AMGlitchifyGetPipelinesForDevice(id<MTLDevice> dev) {
     if (!dev) return nil;
     os_unfair_lock_lock(&gAMDeepGlowLock);
@@ -40965,7 +41426,7 @@ static void AMGlitchifyReturnPool(AMGlitchifyTexPool *p) {
     if (!p) return;
     os_unfair_lock_lock(&gAMDeepGlowLock);
     if (!gAMGlitchifyPools) gAMGlitchifyPools = [NSMutableArray array];
-    if (gAMGlitchifyPools.count < 4) {
+    if (gAMGlitchifyPools.count < AMEngineBudget()->customEffectPoolMax) {
         [gAMGlitchifyPools addObject:p];
     }
     os_unfair_lock_unlock(&gAMDeepGlowLock);
