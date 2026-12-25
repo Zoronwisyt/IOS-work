@@ -39,12 +39,19 @@
 #import <stdint.h>
 #import <stdlib.h>
 #import <stdio.h>
+#import <string.h>
 #import <dlfcn.h>
 #import <sys/xattr.h>
+#import <sys/sysctl.h>
 #import <mach-o/dyld.h>
 #import <time.h>
+#import <signal.h>
+#import <execinfo.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <malloc/malloc.h>
 
-static NSString *const kAMModBuildVersion = @"2026.12.24-6";
+static NSString *const kAMModBuildVersion = @"2026.12.24-7";
 static NSString *const kAMPreviewQualityKey = @"AMModPreviewQualityDivisor";
 static NSString *const kAMPreviewAdaptiveKey = @"AMModPreviewAdaptiveMode";
 static NSInteger gPreviewDivisor = 1; // 1=Full, 2=Half, 3=Third, 4=Quarter
@@ -52,11 +59,740 @@ static volatile BOOL gPreviewAdaptiveMode = NO;
 static volatile NSInteger gAdaptiveDivisor = 1;
 static __weak UIButton *gAMActiveQualityButton = nil;
 static volatile BOOL gAMInProjectEditor = NO;
+static volatile NSInteger gAMPreviewThermalState = 0; // NSProcessInfoThermalState
+static volatile BOOL gAMPreviewLowPowerMode = NO;
+static volatile NSInteger gAMPreviewMaxScreenFPS = 60;
+static volatile BOOL gAMPreviewPlayerPaused = YES;
+static volatile int32_t gAMExportRequestsInFlight = 0;
+static volatile int32_t gAMPreviewCompInFlight = 0;
+static volatile int64_t gAMCompositorStartCount = 0;
+static volatile int64_t gAMShaderLibHitCount = 0;
+static volatile int64_t gAMShaderPSOHitCount = 0;
+
+static void AMCopyActiveProjectUUIDForLog(char *buf, size_t bufSize);
 
 static inline NSInteger AMCurrentEffectivePreviewDivisor(void) {
     NSInteger d = gPreviewAdaptiveMode ? gAdaptiveDivisor : gPreviewDivisor;
     if (d < 1 || d > 4) d = 1;
     return d;
+}
+
+// ============================================================================
+// Module 0: Daily Files App Logger (Documents/LOGS/YYYY-MM-DD/),
+//           Main-Thread Breadcrumbs, Hang Watchdog & Crash Logger
+// ============================================================================
+
+static const unsigned long long kAMLogRotateBytes = 8ULL * 1024ULL * 1024ULL;
+static const int kAMLogMaxPartsPerSession = 8;
+static const int kAMLogRetentionDays = 14;
+
+static os_unfair_lock gAMLogBufLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableString *gAMLogPendingBuf = nil;
+static BOOL gAMLogFlushScheduled = NO;
+static volatile BOOL gAMDailyLoggerReady = NO;
+static volatile BOOL gAMAppIsForegroundActive = YES;
+
+// Touched ONLY on AMDailyLoggerQueue() (no lock required)
+static int gAMLogFD = -1;
+static char gAMLogActiveDay[16] = "";
+static char gAMLogSessionStamp[16] = "";
+static int gAMLogPartIdx = 1;
+static unsigned long long gAMLogWrittenBytes = 0;
+
+// Pre-computed C-string paths updated on init/day rollover for async-signal-safe crash writing
+static char gAMCrashLogPath[512] = "";
+static char gAMHangLogPath[512] = "";
+
+// Fast main-thread breadcrumb & visible VC tracker (lock held <50ns, zero I/O, never nested)
+static os_unfair_lock gAMBreadcrumbLock = OS_UNFAIR_LOCK_INIT;
+static char gAMLastMainBreadcrumb[128] = "boot";
+static uint64_t gAMLastMainBreadcrumbNs = 0;
+static char gAMLastVisibleVC[128] = "none";
+
+// Rolling playback heartbeat stats (zero per-frame disk I/O)
+static os_unfair_lock gAMPlaybackStatsLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gAMPlaybackHbLastLogNs = 0;
+static uint32_t gAMPlaybackHbFrameCount = 0;
+static double gAMPlaybackHbSumMs = 0.0;
+static double gAMPlaybackHbMaxMs = 0.0;
+static volatile double gAMLastCompositorFrameMs = 0.0;
+
+// Hang Watchdog state
+static volatile uint64_t gAMWatchdogPingSeq = 0;
+static volatile uint64_t gAMWatchdogPongSeq = 0;
+static volatile uint64_t gAMWatchdogPingStartNs = 0;
+static volatile uint64_t gAMWatchdogLastLoggedStage = 0;
+static volatile BOOL gAMWatchdogInHang = NO;
+
+static NSUncaughtExceptionHandler *gAMPrevExceptionHandler = NULL;
+static IMP gOrigUIViewControllerViewDidAppear = NULL;
+static IMP gOrigUIViewControllerViewWillDisappear = NULL;
+static IMP gOrigUIAppSendAction = NULL;
+static volatile uint64_t gAMLastSliderActionLogNs = 0;
+
+static dispatch_queue_t AMDailyLoggerQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("com.rockmotion.dailylogger", attr);
+    });
+    return q;
+}
+
+static NSString *AMLogsRootDirPath(void) {
+    static NSString *sDir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *docs = paths.firstObject ?: NSTemporaryDirectory();
+        sDir = [docs stringByAppendingPathComponent:@"LOGS"];
+    });
+    return sDir;
+}
+
+static void AMFormatLocalDayString(char outDay[16], struct tm *outTm) {
+    time_t now = time(NULL);
+    struct tm t = {};
+    localtime_r(&now, &t);
+    snprintf(outDay, 16, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+    if (outTm) *outTm = t;
+}
+
+static void AMSetMainBreadcrumb(const char *tag) {
+    if (!tag || !tag[0]) return;
+    if (![NSThread isMainThread]) return;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gAMBreadcrumbLock);
+    strlcpy(gAMLastMainBreadcrumb, tag, sizeof(gAMLastMainBreadcrumb));
+    gAMLastMainBreadcrumbNs = nowNs;
+    os_unfair_lock_unlock(&gAMBreadcrumbLock);
+}
+
+static void AMSetVisibleVCName(const char *name) {
+    if (!name || !name[0]) return;
+    os_unfair_lock_lock(&gAMBreadcrumbLock);
+    strlcpy(gAMLastVisibleVC, name, sizeof(gAMLastVisibleVC));
+    os_unfair_lock_unlock(&gAMBreadcrumbLock);
+}
+
+static void AMDailyLoggerEnsureOpenOnQueue(void) {
+    char dayBuf[16] = "";
+    struct tm tmNow = {};
+    AMFormatLocalDayString(dayBuf, &tmNow);
+
+    if (gAMLogSessionStamp[0] == '\0') {
+        snprintf(gAMLogSessionStamp, sizeof(gAMLogSessionStamp), "%02d%02d%02d",
+                 tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
+    }
+
+    BOOL dayChanged = (strcmp(gAMLogActiveDay, dayBuf) != 0);
+    BOOL needRotate = (gAMLogFD >= 0 && gAMLogWrittenBytes >= kAMLogRotateBytes && gAMLogPartIdx < kAMLogMaxPartsPerSession);
+    if (!dayChanged && !needRotate && gAMLogFD >= 0) return;
+
+    if (gAMLogFD >= 0) {
+        close(gAMLogFD);
+        gAMLogFD = -1;
+    }
+
+    if (dayChanged) {
+        strlcpy(gAMLogActiveDay, dayBuf, sizeof(gAMLogActiveDay));
+        gAMLogPartIdx = 1;
+        gAMLogWrittenBytes = 0;
+    } else if (needRotate) {
+        gAMLogPartIdx++;
+        gAMLogWrittenBytes = 0;
+    }
+
+    NSString *dayDir = [AMLogsRootDirPath() stringByAppendingPathComponent:[NSString stringWithUTF8String:gAMLogActiveDay]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:dayDir]) {
+        [fm createDirectoryAtPath:dayDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+
+    NSString *sessionFile = (gAMLogPartIdx <= 1)
+        ? [NSString stringWithFormat:@"session-%s.log", gAMLogSessionStamp]
+        : [NSString stringWithFormat:@"session-%s-part%d.log", gAMLogSessionStamp, gAMLogPartIdx];
+    NSString *sessionPath = [dayDir stringByAppendingPathComponent:sessionFile];
+    NSString *hangPath = [dayDir stringByAppendingPathComponent:[NSString stringWithFormat:@"hangs-%s.log", gAMLogSessionStamp]];
+    NSString *crashPath = [dayDir stringByAppendingPathComponent:[NSString stringWithFormat:@"crash-%s.log", gAMLogSessionStamp]];
+
+    strlcpy(gAMHangLogPath, hangPath.fileSystemRepresentation, sizeof(gAMHangLogPath));
+    strlcpy(gAMCrashLogPath, crashPath.fileSystemRepresentation, sizeof(gAMCrashLogPath));
+
+    gAMLogFD = open(sessionPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (gAMLogFD >= 0) {
+        off_t endPos = lseek(gAMLogFD, 0, SEEK_END);
+        if (endPos > 0) gAMLogWrittenBytes = (unsigned long long)endPos;
+    }
+}
+
+static void AMDailyLoggerDrainBufferOnQueue(void) {
+    NSString *chunk = nil;
+    os_unfair_lock_lock(&gAMLogBufLock);
+    if (gAMLogPendingBuf.length > 0) {
+        chunk = [gAMLogPendingBuf copy];
+        [gAMLogPendingBuf setString:@""];
+    }
+    gAMLogFlushScheduled = NO;
+    os_unfair_lock_unlock(&gAMLogBufLock);
+
+    if (chunk.length == 0) return;
+
+    @autoreleasepool {
+        AMDailyLoggerEnsureOpenOnQueue();
+        if (gAMLogFD < 0) return;
+        NSData *utf8 = [chunk dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8.length) return;
+        if (gAMLogPartIdx >= kAMLogMaxPartsPerSession && gAMLogWrittenBytes >= kAMLogRotateBytes * 2ULL) {
+            return;
+        }
+        const uint8_t *ptr = (const uint8_t *)utf8.bytes;
+        size_t rem = utf8.length;
+        while (rem > 0) {
+            ssize_t w = write(gAMLogFD, ptr, rem);
+            if (w <= 0) break;
+            ptr += (size_t)w;
+            rem -= (size_t)w;
+            gAMLogWrittenBytes += (unsigned long long)w;
+        }
+    }
+}
+
+static void AMLogFlushNow(BOOL synchronous) {
+    if (!gAMDailyLoggerReady) return;
+    dispatch_queue_t q = AMDailyLoggerQueue();
+    if (synchronous) {
+        dispatch_sync(q, ^{
+            AMDailyLoggerDrainBufferOnQueue();
+        });
+    } else {
+        dispatch_async(q, ^{
+            AMDailyLoggerDrainBufferOnQueue();
+        });
+    }
+}
+
+static void AMLogWriteDirectToHangFile(const char *utf8Text, size_t len) {
+    if (!utf8Text || len == 0 || gAMHangLogPath[0] == '\0') return;
+    int fd = open(gAMHangLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        const char *p = utf8Text;
+        size_t rem = len;
+        while (rem > 0) {
+            ssize_t w = write(fd, p, rem);
+            if (w <= 0) break;
+            p += (size_t)w;
+            rem -= (size_t)w;
+        }
+        close(fd);
+    }
+}
+
+static void AMLogEvent(NSString *cat, NSString *fmt, ...) NS_FORMAT_FUNCTION(2, 3);
+static void AMLogEvent(NSString *cat, NSString *fmt, ...) {
+    if (!cat.length || !fmt.length) return;
+    @autoreleasepool {
+        va_list ap;
+        va_start(ap, fmt);
+        NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+        va_end(ap);
+        if (!msg) return;
+
+        struct timespec ts = {};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        struct tm tmNow = {};
+        localtime_r(&ts.tv_sec, &tmNow);
+        int ms = (int)(ts.tv_nsec / 1000000L);
+        char thr = [NSThread isMainThread] ? 'M' : 'B';
+
+        NSString *line = [NSString stringWithFormat:@"[%02d:%02d:%02d.%03d] [%c] [%@] %@\n",
+                          tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec, ms, thr, cat, msg];
+
+        BOOL triggerImmediate = NO;
+        BOOL triggerDelayed = NO;
+        os_unfair_lock_lock(&gAMLogBufLock);
+        if (!gAMLogPendingBuf) {
+            gAMLogPendingBuf = [NSMutableString stringWithCapacity:8192];
+        }
+        if (gAMLogPendingBuf.length < 262144) {
+            [gAMLogPendingBuf appendString:line];
+        }
+        if (gAMLogPendingBuf.length >= 4096) {
+            triggerImmediate = YES;
+        } else if (!gAMLogFlushScheduled) {
+            gAMLogFlushScheduled = YES;
+            triggerDelayed = YES;
+        }
+        os_unfair_lock_unlock(&gAMLogBufLock);
+
+        if (!gAMDailyLoggerReady) return;
+        if (triggerImmediate) {
+            dispatch_async(AMDailyLoggerQueue(), ^{
+                AMDailyLoggerDrainBufferOnQueue();
+            });
+        } else if (triggerDelayed) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), AMDailyLoggerQueue(), ^{
+                AMDailyLoggerDrainBufferOnQueue();
+            });
+        }
+    }
+}
+
+static void AMLogPruneOldDayFoldersAsync(void) {
+    dispatch_async(AMDailyLoggerQueue(), ^{
+        @autoreleasepool {
+            @try {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSString *root = AMLogsRootDirPath();
+                NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:root error:nil];
+                if (items.count == 0) return;
+
+                time_t cutoff = time(NULL) - (time_t)(kAMLogRetentionDays * 86400);
+                struct tm cutoffTm = {};
+                localtime_r(&cutoff, &cutoffTm);
+                NSString *cutoffStr = [NSString stringWithFormat:@"%04d-%02d-%02d",
+                                       cutoffTm.tm_year + 1900, cutoffTm.tm_mon + 1, cutoffTm.tm_mday];
+
+                for (NSString *name in items) {
+                    if (name.length != 10) continue;
+                    if ([name characterAtIndex:4] != '-' || [name characterAtIndex:7] != '-') continue;
+                    if ([name compare:cutoffStr] == NSOrderedAscending) {
+                        NSString *full = [root stringByAppendingPathComponent:name];
+                        [fm removeItemAtPath:full error:nil];
+                    }
+                }
+            } @catch (__unused NSException *ex) {}
+        }
+    });
+}
+
+static void AMLogRecordCompositorFrame(double frameMs) {
+    if (frameMs > 0.0 && frameMs < 60000.0) {
+        gAMLastCompositorFrameMs = frameMs;
+    }
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    BOOL emitSlow = (frameMs >= 250.0);
+    BOOL emitHb = NO;
+    uint32_t frames = 0;
+    double avgMs = 0.0;
+    double maxMs = 0.0;
+
+    os_unfair_lock_lock(&gAMPlaybackStatsLock);
+    gAMPlaybackHbFrameCount++;
+    gAMPlaybackHbSumMs += frameMs;
+    if (frameMs > gAMPlaybackHbMaxMs) gAMPlaybackHbMaxMs = frameMs;
+    if (gAMPlaybackHbLastLogNs == 0) {
+        gAMPlaybackHbLastLogNs = nowNs;
+    } else if ((nowNs - gAMPlaybackHbLastLogNs) >= 2000000000ULL && gAMPlaybackHbFrameCount > 0) {
+        frames = gAMPlaybackHbFrameCount;
+        avgMs = gAMPlaybackHbSumMs / (double)frames;
+        maxMs = gAMPlaybackHbMaxMs;
+        gAMPlaybackHbFrameCount = 0;
+        gAMPlaybackHbSumMs = 0.0;
+        gAMPlaybackHbMaxMs = 0.0;
+        gAMPlaybackHbLastLogNs = nowNs;
+        emitHb = YES;
+    }
+    os_unfair_lock_unlock(&gAMPlaybackStatsLock);
+
+    if (emitSlow) {
+        size_t availMB = os_proc_available_memory() / (1024ULL * 1024ULL);
+        AMLogEvent(@"PLAYBACK", @"SLOW FRAME %.1fms inFlight=%d div=%ld adaptive=%d availMB=%zu thermal=%ld",
+                   frameMs,
+                   (int)__atomic_load_n(&gAMPreviewCompInFlight, __ATOMIC_RELAXED),
+                   (long)AMCurrentEffectivePreviewDivisor(),
+                   gPreviewAdaptiveMode ? 1 : 0,
+                   availMB,
+                   (long)gAMPreviewThermalState);
+    }
+    if (emitHb) {
+        size_t availMB = os_proc_available_memory() / (1024ULL * 1024ULL);
+        AMLogEvent(@"PLAYBACK", @"hb frames=%u inFlight=%d avg=%.1fms max=%.1fms div=%ld adaptive=%d paused=%d availMB=%zu thermal=%ld libHits=%lld psoHits=%lld",
+                   frames,
+                   (int)__atomic_load_n(&gAMPreviewCompInFlight, __ATOMIC_RELAXED),
+                   avgMs,
+                   maxMs,
+                   (long)AMCurrentEffectivePreviewDivisor(),
+                   gPreviewAdaptiveMode ? 1 : 0,
+                   gAMPreviewPlayerPaused ? 1 : 0,
+                   availMB,
+                   (long)gAMPreviewThermalState,
+                   (long long)__atomic_load_n(&gAMShaderLibHitCount, __ATOMIC_RELAXED),
+                   (long long)__atomic_load_n(&gAMShaderPSOHitCount, __ATOMIC_RELAXED));
+    }
+}
+
+static void AMUncaughtExceptionLogger(NSException *ex) {
+    @try {
+        size_t availMB = os_proc_available_memory() / (1024ULL * 1024ULL);
+        char uuidBuf[64] = "";
+        AMCopyActiveProjectUUIDForLog(uuidBuf, sizeof(uuidBuf));
+        char crumb[128] = "";
+        char vcName[128] = "";
+        os_unfair_lock_lock(&gAMBreadcrumbLock);
+        strlcpy(crumb, gAMLastMainBreadcrumb, sizeof(crumb));
+        strlcpy(vcName, gAMLastVisibleVC, sizeof(vcName));
+        os_unfair_lock_unlock(&gAMBreadcrumbLock);
+
+        NSString *stack = [[ex callStackSymbols] componentsJoinedByString:@"\n  "] ?: @"(no stack)";
+        NSString *report = [NSString stringWithFormat:
+                            @"\n=== UNCAUGHT EXCEPTION ===\n"
+                            @"name=%@ reason=%@\n"
+                            @"build=%@ inEditor=%d paused=%d uuid=%s availMB=%zu thermal=%ld topVC=%s lastCrumb=%s\n"
+                            @"stack:\n  %@\n==========================\n",
+                            ex.name ?: @"(nil)", ex.reason ?: @"(nil)",
+                            kAMModBuildVersion,
+                            gAMInProjectEditor ? 1 : 0,
+                            gAMPreviewPlayerPaused ? 1 : 0,
+                            uuidBuf[0] ? uuidBuf : "none",
+                            availMB,
+                            (long)gAMPreviewThermalState,
+                            vcName,
+                            crumb,
+                            stack];
+        NSData *utf8 = [report dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8.length > 0) {
+            AMLogWriteDirectToHangFile((const char *)utf8.bytes, utf8.length);
+        }
+        AMLogEvent(@"CRASH", @"UncaughtException %@: %@ (availMB=%zu topVC=%s crumb=%s)",
+                   ex.name ?: @"(nil)", ex.reason ?: @"(nil)", availMB, vcName, crumb);
+        AMLogFlushNow(YES);
+    } @catch (__unused NSException *inner) {}
+
+    if (gAMPrevExceptionHandler) {
+        gAMPrevExceptionHandler(ex);
+    }
+}
+
+static void AMFatalSignalHandler(int sig) {
+    // Async-signal-safe ONLY (POSIX open/write/backtrace_symbols_fd/close)
+    if (gAMCrashLogPath[0] != '\0') {
+        int fd = open(gAMCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            const char hdr[] = "\n=== FATAL SIGNAL ===\nsig=";
+            (void)write(fd, hdr, sizeof(hdr) - 1);
+            char numBuf[16];
+            int n = sig;
+            int idx = 0;
+            if (n < 0) { numBuf[idx++] = '-'; n = -n; }
+            char rev[12];
+            int r = 0;
+            do { rev[r++] = (char)('0' + (n % 10)); n /= 10; } while (n > 0 && r < 11);
+            while (r > 0) numBuf[idx++] = rev[--r];
+            numBuf[idx++] = '\n';
+            (void)write(fd, numBuf, (size_t)idx);
+
+            const char cHdr[] = "lastMainBreadcrumb=";
+            (void)write(fd, cHdr, sizeof(cHdr) - 1);
+            size_t clen = 0;
+            while (clen < sizeof(gAMLastMainBreadcrumb) - 1 && gAMLastMainBreadcrumb[clen] != '\0') clen++;
+            (void)write(fd, gAMLastMainBreadcrumb, clen);
+            (void)write(fd, "\ntopVC=", 7);
+            size_t vlen = 0;
+            while (vlen < sizeof(gAMLastVisibleVC) - 1 && gAMLastVisibleVC[vlen] != '\0') vlen++;
+            (void)write(fd, gAMLastVisibleVC, vlen);
+            (void)write(fd, "\nbacktrace:\n", 12);
+
+            void *frames[48];
+            int count = backtrace(frames, 48);
+            if (count > 0) {
+                backtrace_symbols_fd(frames, count, fd);
+            }
+            (void)write(fd, "=====================\n", 22);
+            close(fd);
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void AMStartMainThreadHangWatchdog(void) {
+    static dispatch_source_t sWatchdogTimer = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_queue_t q = dispatch_queue_create("com.rockmotion.hangwatchdog", attr);
+        sWatchdogTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        if (!sWatchdogTimer) return;
+
+        dispatch_source_set_timer(sWatchdogTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                                  (uint64_t)(500 * NSEC_PER_MSEC),
+                                  (uint64_t)(100 * NSEC_PER_MSEC));
+        dispatch_source_set_event_handler(sWatchdogTimer, ^{
+            if (!__atomic_load_n(&gAMAppIsForegroundActive, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t ping = __atomic_load_n(&gAMWatchdogPingSeq, __ATOMIC_ACQUIRE);
+            uint64_t pong = __atomic_load_n(&gAMWatchdogPongSeq, __ATOMIC_ACQUIRE);
+
+            if (ping == pong) {
+                if (__atomic_load_n(&gAMWatchdogInHang, __ATOMIC_ACQUIRE)) {
+                    uint64_t startNs = __atomic_load_n(&gAMWatchdogPingStartNs, __ATOMIC_RELAXED);
+                    double totalMs = (nowNs > startNs) ? ((double)(nowNs - startNs) / 1000000.0) : 0.0;
+                    __atomic_store_n(&gAMWatchdogInHang, NO, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gAMWatchdogLastLoggedStage, 0, __ATOMIC_RELEASE);
+                    NSString *rec = [NSString stringWithFormat:@"[HANG-RECOVERED] main thread resumed after %.0fms\n", totalMs];
+                    NSData *utf8 = [rec dataUsingEncoding:NSUTF8StringEncoding];
+                    if (utf8.length > 0) AMLogWriteDirectToHangFile((const char *)utf8.bytes, utf8.length);
+                    AMLogEvent(@"HANG", @"RECOVERED after %.0fms", totalMs);
+                    AMLogFlushNow(NO);
+                }
+                uint64_t nextSeq = ping + 1;
+                __atomic_store_n(&gAMWatchdogPingStartNs, nowNs, __ATOMIC_RELAXED);
+                __atomic_store_n(&gAMWatchdogPingSeq, nextSeq, __ATOMIC_RELEASE);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    __atomic_store_n(&gAMWatchdogPongSeq, nextSeq, __ATOMIC_RELEASE);
+                });
+                return;
+            }
+
+            uint64_t startNs = __atomic_load_n(&gAMWatchdogPingStartNs, __ATOMIC_RELAXED);
+            if (startNs == 0 || nowNs <= startNs) return;
+            uint64_t stallMs = (nowNs - startNs) / 1000000ULL;
+            if (stallMs < 1000ULL) return;
+
+            uint64_t stage = 0;
+            if (stallMs >= 20000ULL) stage = 5 + ((stallMs - 20000ULL) / 15000ULL);
+            else if (stallMs >= 10000ULL) stage = 4;
+            else if (stallMs >= 5000ULL) stage = 3;
+            else if (stallMs >= 2500ULL) stage = 2;
+            else stage = 1;
+
+            uint64_t prevStage = __atomic_load_n(&gAMWatchdogLastLoggedStage, __ATOMIC_RELAXED);
+            if (stage <= prevStage) return;
+
+            __atomic_store_n(&gAMWatchdogLastLoggedStage, stage, __ATOMIC_RELEASE);
+            __atomic_store_n(&gAMWatchdogInHang, YES, __ATOMIC_RELEASE);
+
+            char crumb[128] = "";
+            char vcName[128] = "";
+            uint64_t crumbNs = 0;
+            os_unfair_lock_lock(&gAMBreadcrumbLock);
+            strlcpy(crumb, gAMLastMainBreadcrumb, sizeof(crumb));
+            strlcpy(vcName, gAMLastVisibleVC, sizeof(vcName));
+            crumbNs = gAMLastMainBreadcrumbNs;
+            os_unfair_lock_unlock(&gAMBreadcrumbLock);
+
+            uint64_t crumbAgeMs = (crumbNs > 0 && nowNs > crumbNs) ? ((nowNs - crumbNs) / 1000000ULL) : 0;
+            char uuidBuf[64] = "";
+            AMCopyActiveProjectUUIDForLog(uuidBuf, sizeof(uuidBuf));
+            size_t availMB = os_proc_available_memory() / (1024ULL * 1024ULL);
+
+            struct timespec ts = {};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            struct tm tmNow = {};
+            localtime_r(&ts.tv_sec, &tmNow);
+
+            NSString *snap = [NSString stringWithFormat:
+                              @"[%02d:%02d:%02d.%03d] [HANG] main thread stalled %llums | inEditor=%d paused=%d uuid=%s | compInFlight=%d totalFrames=%lld lastFrame=%.1fms exportInFlight=%d div=%ld | availMB=%zu thermal=%ld lpm=%d | topVC=%s | lastCrumb=%s (%llums ago)\n",
+                              tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec, (int)(ts.tv_nsec / 1000000L),
+                              (unsigned long long)stallMs,
+                              gAMInProjectEditor ? 1 : 0,
+                              gAMPreviewPlayerPaused ? 1 : 0,
+                              uuidBuf[0] ? uuidBuf : "none",
+                              (int)__atomic_load_n(&gAMPreviewCompInFlight, __ATOMIC_RELAXED),
+                              (long long)__atomic_load_n(&gAMCompositorStartCount, __ATOMIC_RELAXED),
+                              gAMLastCompositorFrameMs,
+                              (int)__atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED),
+                              (long)AMCurrentEffectivePreviewDivisor(),
+                              availMB,
+                              (long)gAMPreviewThermalState,
+                              gAMPreviewLowPowerMode ? 1 : 0,
+                              vcName,
+                              crumb,
+                              (unsigned long long)crumbAgeMs];
+            NSData *utf8 = [snap dataUsingEncoding:NSUTF8StringEncoding];
+            if (utf8.length > 0) {
+                AMLogWriteDirectToHangFile((const char *)utf8.bytes, utf8.length);
+            }
+            AMLogEvent(@"HANG", @"stalled %llums inEditor=%d paused=%d uuid=%s compInFlight=%d lastFrame=%.1fms availMB=%zu thermal=%ld topVC=%s lastCrumb=%s (%llums ago)",
+                       (unsigned long long)stallMs,
+                       gAMInProjectEditor ? 1 : 0,
+                       gAMPreviewPlayerPaused ? 1 : 0,
+                       uuidBuf[0] ? uuidBuf : "none",
+                       (int)__atomic_load_n(&gAMPreviewCompInFlight, __ATOMIC_RELAXED),
+                       gAMLastCompositorFrameMs,
+                       availMB,
+                       (long)gAMPreviewThermalState,
+                       vcName,
+                       crumb,
+                       (unsigned long long)crumbAgeMs);
+            AMLogFlushNow(NO);
+        });
+        dispatch_resume(sWatchdogTimer);
+    });
+}
+
+static BOOL AMShouldLogViewControllerClass(const char *clsName) {
+    if (!clsName || !clsName[0]) return NO;
+    if (strncmp(clsName, "_TtC12AlightMotion", 18) == 0) return YES;
+    if (strncmp(clsName, "AM", 2) == 0) return YES;
+    if (strcmp(clsName, "UIAlertController") == 0) return YES;
+    if (strcmp(clsName, "UIDocumentPickerViewController") == 0) return YES;
+    return NO;
+}
+
+static void AMHook_uiViewControllerViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    const char *clsName = object_getClassName(self);
+    if (AMShouldLogViewControllerClass(clsName)) {
+        AMSetMainBreadcrumb(clsName);
+        AMSetVisibleVCName(clsName);
+    }
+    if (gOrigUIViewControllerViewDidAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigUIViewControllerViewDidAppear)(self, _cmd, animated);
+    }
+    if (AMShouldLogViewControllerClass(clsName)) {
+        @try {
+            if ([self isKindOfClass:[UIAlertController class]]) {
+                UIAlertController *ac = (UIAlertController *)self;
+                AMLogEvent(@"VC", @"APPEAR UIAlertController title=\"%@\" msg=\"%@\"",
+                           ac.title ?: @"", ac.message ?: @"");
+            } else {
+                AMLogEvent(@"VC", @"APPEAR %s", clsName);
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+}
+
+static void AMHook_uiViewControllerViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    const char *clsName = object_getClassName(self);
+    if (gOrigUIViewControllerViewWillDisappear) {
+        ((void (*)(id, SEL, BOOL))gOrigUIViewControllerViewWillDisappear)(self, _cmd, animated);
+    }
+    if (AMShouldLogViewControllerClass(clsName)) {
+        @try {
+            AMLogEvent(@"VC", @"DISAPPEAR %s", clsName);
+        } @catch (__unused NSException *ex) {}
+    }
+}
+
+static BOOL AMHook_uiAppSendAction(id self, SEL _cmd, SEL action, id target, id sender, UIEvent *event) {
+    const char *selName = action ? sel_getName(action) : "null";
+    const char *tgtCls = target ? object_getClassName(target) : "firstResponder";
+    @try {
+        char crumbBuf[128];
+        snprintf(crumbBuf, sizeof(crumbBuf), "action:%s.%s", tgtCls, selName);
+        AMSetMainBreadcrumb(crumbBuf);
+
+        BOOL isSlider = (sender && [sender isKindOfClass:[UISlider class]]);
+        BOOL shouldLog = !isSlider;
+        if (isSlider) {
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t prevNs = __atomic_load_n(&gAMLastSliderActionLogNs, __ATOMIC_RELAXED);
+            if (nowNs > prevNs && (nowNs - prevNs) >= 500000000ULL) {
+                __atomic_store_n(&gAMLastSliderActionLogNs, nowNs, __ATOMIC_RELAXED);
+                shouldLog = YES;
+            }
+        }
+        if (shouldLog) {
+            AMLogEvent(@"ACTION", @"%s.%s (from=%s)", tgtCls, selName, sender ? object_getClassName(sender) : "nil");
+        }
+    } @catch (__unused NSException *ex) {}
+
+    return gOrigUIAppSendAction
+        ? ((BOOL (*)(id, SEL, SEL, id, id, UIEvent *))gOrigUIAppSendAction)(self, _cmd, action, target, sender, event)
+        : NO;
+}
+
+static void AMInstallDailyLoggerAndWatchdog(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gAMDailyLoggerReady = YES;
+
+        // Open today's log file immediately so Documents/LOGS/YYYY-MM-DD/ appears right at launch
+        dispatch_async(AMDailyLoggerQueue(), ^{
+            AMDailyLoggerEnsureOpenOnQueue();
+        });
+        AMLogPruneOldDayFoldersAsync();
+
+        // Hardware model string (e.g. iPhone12,1)
+        char hwModel[64] = "unknown";
+        size_t hwLen = sizeof(hwModel);
+        if (sysctlbyname("hw.machine", hwModel, &hwLen, NULL, 0) != 0) {
+            strlcpy(hwModel, "unknown", sizeof(hwModel));
+        }
+        NSProcessInfo *pi = [NSProcessInfo processInfo];
+        unsigned long long physMB = pi.physicalMemory / (1024ULL * 1024ULL);
+        size_t availMB = os_proc_available_memory() / (1024ULL * 1024ULL);
+        NSString *osVer = pi.operatingSystemVersionString ?: @"unknown";
+        NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+        NSString *appBuild = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+
+        AMLogEvent(@"BOOT", @"Rock Motion %@ | App %@ (%@) | hw=%s | iOS=%@ | physRAM=%lluMB availRAM=%zuMB | thermal=%ld lpm=%d | div=%ld adaptive=%d | logsDir=%@",
+                   kAMModBuildVersion, appVer, appBuild, hwModel, osVer,
+                   physMB, availMB, (long)pi.thermalState, pi.lowPowerModeEnabled ? 1 : 0,
+                   (long)gPreviewDivisor, gPreviewAdaptiveMode ? 1 : 0, AMLogsRootDirPath());
+        AMLogFlushNow(NO);
+
+        // Uncaught Objective-C exception & fatal signal handlers
+        gAMPrevExceptionHandler = NSGetUncaughtExceptionHandler();
+        NSSetUncaughtExceptionHandler(&AMUncaughtExceptionLogger);
+        int fatalSigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+        for (size_t i = 0; i < sizeof(fatalSigs) / sizeof(fatalSigs[0]); i++) {
+            struct sigaction sa = {};
+            sa.sa_handler = AMFatalSignalHandler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_RESETHAND;
+            sigaction(fatalSigs[i], &sa, NULL);
+        }
+
+        // Swizzle UIViewController appear/disappear + UIApplication.sendAction for full activity trail
+        Method mVDA = class_getInstanceMethod([UIViewController class], @selector(viewDidAppear:));
+        if (mVDA) {
+            gOrigUIViewControllerViewDidAppear = method_setImplementation(mVDA, (IMP)AMHook_uiViewControllerViewDidAppear);
+        }
+        Method mVWD = class_getInstanceMethod([UIViewController class], @selector(viewWillDisappear:));
+        if (mVWD) {
+            gOrigUIViewControllerViewWillDisappear = method_setImplementation(mVWD, (IMP)AMHook_uiViewControllerViewWillDisappear);
+        }
+        Method mAct = class_getInstanceMethod([UIApplication class], @selector(sendAction:to:from:forEvent:));
+        if (mAct) {
+            gOrigUIAppSendAction = method_setImplementation(mAct, (IMP)AMHook_uiAppSendAction);
+        }
+
+        // App lifecycle observers
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            __atomic_store_n(&gAMAppIsForegroundActive, YES, __ATOMIC_RELEASE);
+            AMLogEvent(@"APP", @"DidFinishLaunching availMB=%zu maxFPS=%ld",
+                       (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)),
+                       (long)([UIScreen mainScreen] ? [UIScreen mainScreen].maximumFramesPerSecond : 60));
+            AMLogFlushNow(NO);
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            __atomic_store_n(&gAMAppIsForegroundActive, YES, __ATOMIC_RELEASE);
+            AMLogEvent(@"APP", @"DidBecomeActive availMB=%zu thermal=%ld lpm=%d",
+                       (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)),
+                       (long)gAMPreviewThermalState, gAMPreviewLowPowerMode ? 1 : 0);
+        }];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            __atomic_store_n(&gAMAppIsForegroundActive, NO, __ATOMIC_RELEASE);
+            AMLogEvent(@"APP", @"WillResignActive availMB=%zu", (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+            AMLogFlushNow(NO);
+        }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            __atomic_store_n(&gAMAppIsForegroundActive, NO, __ATOMIC_RELEASE);
+            AMLogEvent(@"APP", @"DidEnterBackground availMB=%zu libHits=%lld psoHits=%lld",
+                       (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)),
+                       (long long)__atomic_load_n(&gAMShaderLibHitCount, __ATOMIC_RELAXED),
+                       (long long)__atomic_load_n(&gAMShaderPSOHitCount, __ATOMIC_RELAXED));
+            AMLogFlushNow(YES);
+        }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            __atomic_store_n(&gAMAppIsForegroundActive, YES, __ATOMIC_RELEASE);
+            AMLogEvent(@"APP", @"WillEnterForeground availMB=%zu", (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+        }];
+        [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            __atomic_store_n(&gAMAppIsForegroundActive, NO, __ATOMIC_RELEASE);
+            AMLogEvent(@"APP", @"WillTerminate availMB=%zu", (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+            AMLogFlushNow(YES);
+        }];
+
+        AMStartMainThreadHangWatchdog();
+    });
 }
 
 static __weak AVPlayer *gActivePreviewPlayer = nil;
@@ -143,11 +879,6 @@ static BOOL gAMIntroActive = NO;
 // - Dynamic ProMotion CADisplayLink pacing (120Hz editing/scrubbing, 60Hz playback headroom, 30Hz Critical/LPM)
 // ============================================================================
 
-static volatile NSInteger gAMPreviewThermalState = 0; // NSProcessInfoThermalState
-static volatile BOOL gAMPreviewLowPowerMode = NO;
-static volatile NSInteger gAMPreviewMaxScreenFPS = 60;
-static volatile BOOL gAMPreviewPlayerPaused = YES;
-
 // Persistent bounded FIFO cache immune to automatic NSCache eviction on iOS memory warnings
 // (callers must hold gAMPreviewShaderCacheLock).
 @interface AMBoundedEngineCache : NSObject {
@@ -224,7 +955,6 @@ static int gAMPrivateScratchHeapCount = 0;
 static id<MTLDevice> gAMPrivateScratchHeapDev = nil;
 static volatile uint64_t gAMPrivateHeapCooldownUntilNs = 0;
 
-static volatile int32_t gAMExportRequestsInFlight = 0;
 static const void *kAMReqIsExportKey = &kAMReqIsExportKey;
 static thread_local __unsafe_unretained id gAMAdaptiveFinalCB = nil;
 static void AMAdaptiveResRecordSampleMs(double frameMs, BOOL fromGPUCallback);
@@ -275,6 +1005,8 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
 static void AMProjectPrewarmCancel(BOOL hideHUD);
 static void AMFlushActiveProjectManifestNow(void);
 static void AMInstallProjectShaderPrewarmHooks(void);
+static void AMHUDNotifyLiveCompileStart(void);
+static void AMHUDNotifyLiveCompileDone(BOOL isPSO);
 
 static os_unfair_lock gAMSwizzledLibLock = OS_UNFAIR_LOCK_INIT;
 static Class gAMSwizzledLibClasses[8] = {};
@@ -324,7 +1056,8 @@ static void AMInstallDeepGlowMetalHooks(void);
 
 static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines) {
     AMCustomShaderPurgeCaches();
-    BOOL dropPrimary = releaseAllHeaps || (os_proc_available_memory() < (160ULL * 1024ULL * 1024ULL));
+    size_t availBytes = os_proc_available_memory();
+    BOOL dropPrimary = releaseAllHeaps || (availBytes < (160ULL * 1024ULL * 1024ULL));
     id<MTLHeap> heapsToPurge[kAMMaxPrivateScratchHeaps] = {};
     int purgeCount = 0;
     os_unfair_lock_lock(&gAMPrivateHeapLock);
@@ -340,14 +1073,13 @@ static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines) 
         gAMPrivateScratchHeapCount = startIdx;
         if (dropPrimary) {
             gAMPrivateScratchHeapDev = nil;
-            gAMPrivateHeapCooldownUntilNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1500000000ULL;
+            gAMPrivateHeapCooldownUntilNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2500000000ULL;
         }
     }
     os_unfair_lock_unlock(&gAMPrivateHeapLock);
+    // Drop strong references ONLY: never call setPurgeableState:MTLPurgeableStateEmpty while
+    // sub-allocated scratch MTLTextures may still be bound to in-flight Metal command buffers.
     for (int i = 0; i < purgeCount; i++) {
-        @try {
-            [heapsToPurge[i] setPurgeableState:MTLPurgeableStateEmpty];
-        } @catch (__unused NSException *ex) {}
         heapsToPurge[i] = nil;
     }
     if (clearPipelines && gAMPreviewPlayerPaused) {
@@ -362,6 +1094,9 @@ static void AMPurgeMetalEngineCaches(BOOL releaseAllHeaps, BOOL clearPipelines) 
         }
     }
     AMFlushCapturedCVMetalTextureCache();
+    AMLogEvent(@"METAL", @"purgeMetalCaches releaseAll=%d droppedHeaps=%d clearPSO=%d paused=%d availMB=%zu",
+               releaseAllHeaps ? 1 : 0, purgeCount, clearPipelines ? 1 : 0,
+               gAMPreviewPlayerPaused ? 1 : 0, (size_t)(availBytes / (1024ULL * 1024ULL)));
 }
 
 static void AMConfigurePreviewPlaybackItem(AVPlayer *player, AVPlayerItem *item) {
@@ -606,6 +1341,7 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
                     os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
                 }
                 if (cached) {
+                    __atomic_add_fetch(&gAMShaderLibHitCount, 1, __ATOMIC_RELAXED);
                     if (customKind != 0) AMCustomShaderTagLibrary(cached, customKind);
                     if (contentHash.length > 0) {
                         objc_setAssociatedObject(cached, kAMShaderLibContentHashKey, contentHash, OBJC_ASSOCIATION_COPY_NONATOMIC);
@@ -618,10 +1354,22 @@ static id<MTLLibrary> AMHook_mtlNewLibSync(id self, SEL _cmd, NSString *source, 
             key = nil;
         }
     }
+    BOOL notifyLive = (gAMInProjectEditor && __atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED) == 0);
+    if (notifyLive) {
+        AMHUDNotifyLiveCompileStart();
+    }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSError *__autoreleasing localLibErr = nil;
     id<MTLLibrary> lib = nil;
     if (gOrigMTLNewLibSync) {
-        lib = ((AMOrigMTLNewLibSyncFn)gOrigMTLNewLibSync)(self, _cmd, source, options, error);
+        lib = ((AMOrigMTLNewLibSyncFn)gOrigMTLNewLibSync)(self, _cmd, source, options, error ? error : &localLibErr);
     }
+    double compileMs = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000.0;
+    NSError *repErr = (error && *error) ? *error : localLibErr;
+    AMLogEvent(@"SHADER", @"libCompile ms=%.1f len=%lu custom=%u hash=%@ ok=%d err=%@",
+               compileMs, (unsigned long)source.length, (unsigned)customKind,
+               contentHash.length >= 8 ? [contentHash substringToIndex:8] : (contentHash ?: @"-"),
+               lib ? 1 : 0, repErr ? repErr.localizedDescription : @"none");
     if (lib && customKind != 0) {
         AMCustomShaderTagLibrary(lib, customKind);
     }
@@ -806,6 +1554,7 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
                     os_unfair_lock_unlock(&gAMPreviewShaderCacheLock);
                 }
                 if (cached) {
+                    __atomic_add_fetch(&gAMShaderPSOHitCount, 1, __ATOMIC_RELAXED);
                     AMCustomShaderRegisterRenderPSO(desc, cached);
                     AMRecordProjectShaderPSOIfEditing(desc, key);
                     return cached;
@@ -819,6 +1568,13 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
     BOOL canUseManagedArchive = (desc != nil && key.length > 0 && !AMDescriptorHasForeignBinaryArchives(desc));
     id managedArchive = nil;
     id<MTLRenderPipelineState> rps = nil;
+    BOOL usedFallback = NO;
+
+    BOOL notifyLive = (gAMInProjectEditor && __atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED) == 0);
+    if (notifyLive) {
+        AMHUDNotifyLiveCompileStart();
+    }
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
     if (canUseManagedArchive) {
         @try {
@@ -833,21 +1589,31 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
                             ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, compileDesc, error ? error : &archErr)
                             : nil;
                         if (!rps) {
+                            usedFallback = YES;
                             if (error) *error = nil;
                         }
                     }
                 }
             }
         } @catch (__unused NSException *ex) {
+            usedFallback = YES;
             rps = nil;
         }
     }
 
+    NSError *__autoreleasing localPsoErr = nil;
     if (!rps) {
         rps = gOrigMTLNewRenderPipelineSync
-            ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, desc, error)
+            ? ((AMOrigMTLNewRPSSyncFn)gOrigMTLNewRenderPipelineSync)(self, _cmd, desc, error ? error : &localPsoErr)
             : nil;
     }
+    double psoMs = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000.0;
+    NSString *vfName = (desc && desc.vertexFunction) ? (objc_getAssociatedObject(desc.vertexFunction, kAMShaderFuncNameKey) ?: desc.vertexFunction.name ?: @"?") : @"?";
+    NSString *ffName = (desc && desc.fragmentFunction) ? (objc_getAssociatedObject(desc.fragmentFunction, kAMShaderFuncNameKey) ?: desc.fragmentFunction.name ?: @"?") : @"?";
+    NSError *repPsoErr = (error && *error) ? *error : localPsoErr;
+    AMLogEvent(@"SHADER", @"psoCompile ms=%.1f vf=%@ ff=%@ arch=%d fallback=%d ok=%d err=%@",
+               psoMs, vfName, ffName, managedArchive ? 1 : 0, usedFallback ? 1 : 0,
+               rps ? 1 : 0, repPsoErr ? repPsoErr.localizedDescription : @"none");
 
     if (rps && desc) {
         AMCustomShaderRegisterRenderPSO(desc, rps);
@@ -865,6 +1631,9 @@ static id<MTLRenderPipelineState> AMHook_mtlNewRenderPipelineSync(id self, SEL _
                 AMScheduleAddPSOToBinaryArchive(managedArchive, desc, key);
             }
         } @catch (__unused NSException *ex) {}
+    }
+    if (rps && notifyLive) {
+        AMHUDNotifyLiveCompileDone(YES);
     }
     return rps;
 }
@@ -1071,9 +1840,17 @@ static id<MTLSamplerState> AMHook_mtlNewSamplerState(id self, SEL _cmd, MTLSampl
 typedef id<MTLCommandQueue> (*AMOrigMTLNewCommandQueueFn)(id, SEL) NS_RETURNS_RETAINED;
 static id<MTLCommandQueue> AMHook_mtlNewCommandQueue(id self, SEL _cmd) NS_RETURNS_RETAINED {
     id<MTLDevice> dev = (id<MTLDevice>)self;
+    unsigned long long physMem = [NSProcessInfo processInfo].physicalMemory;
+    // Keep tighter command-buffer cap on <=4.8 GB devices (e.g. 4 GB iPhone 11) so CPU encoding
+    // does not outrun the GPU and starve CoreAnimation/UIKit or spike wired GPU memory.
+    NSUInteger maxCB = (physMem > 4800000000ULL) ? 128 : 96;
     if ([dev respondsToSelector:@selector(newCommandQueueWithMaxCommandBufferCount:)]) {
-        id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:192];
-        if (q) return q;
+        id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:maxCB];
+        if (q) {
+            AMLogEvent(@"METAL", @"newCommandQueue maxCB=%lu physMB=%llu",
+                       (unsigned long)maxCB, physMem / (1024ULL * 1024ULL));
+            return q;
+        }
     }
     return gOrigMTLNewCommandQueue
         ? ((AMOrigMTLNewCommandQueueFn)gOrigMTLNewCommandQueue)(self, _cmd)
@@ -1082,7 +1859,10 @@ static id<MTLCommandQueue> AMHook_mtlNewCommandQueue(id self, SEL _cmd) NS_RETUR
 
 static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOverflow, NSUInteger *outHeapSize) {
     if (outHeapSize) *outHeapSize = 0;
-    if (!dev || gAMPrivateScratchHeapCount >= kAMMaxPrivateScratchHeaps) {
+    unsigned long long physMem = [NSProcessInfo processInfo].physicalMemory;
+    BOOL lowRamDevice = (physMem <= 4800000000ULL);
+    int maxHeaps = lowRamDevice ? 2 : kAMMaxPrivateScratchHeaps;
+    if (!dev || gAMPrivateScratchHeapCount >= maxHeaps) {
         return nil;
     }
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1090,14 +1870,14 @@ static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOv
         return nil;
     }
     size_t avail = os_proc_available_memory();
-    if (avail < (256ULL * 1024ULL * 1024ULL)) {
+    size_t minAvail = lowRamDevice ? (300ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+    if (avail < minAvail) {
         return nil;
     }
     size_t totalHeapBytes = 0;
     for (int i = 0; i < gAMPrivateScratchHeapCount; i++) {
         totalHeapBytes += gAMPrivateScratchHeapSizes[i];
     }
-    unsigned long long physMem = [NSProcessInfo processInfo].physicalMemory;
     NSUInteger targetSize = 0;
     if (!isOverflow) {
         targetSize = 32U * 1024U * 1024U;
@@ -1109,8 +1889,8 @@ static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOv
         size_t primCap = (avail / 5) & ~(size_t)0xFFFFF;
         if (targetSize > primCap) targetSize = (NSUInteger)primCap;
     } else {
-        targetSize = (physMem > 4800000000ULL) ? (32U * 1024U * 1024U) : (24U * 1024U * 1024U);
-        size_t hardTotalCap = 160ULL * 1024ULL * 1024ULL;
+        targetSize = lowRamDevice ? (16U * 1024U * 1024U) : (32U * 1024U * 1024U);
+        size_t hardTotalCap = lowRamDevice ? (48ULL * 1024ULL * 1024ULL) : (160ULL * 1024ULL * 1024ULL);
         size_t availCap = avail / 3;
         if (availCap < hardTotalCap) hardTotalCap = availCap;
         if (totalHeapBytes >= hardTotalCap) {
@@ -1137,7 +1917,7 @@ static id<MTLHeap> AMCreatePrivateScratchHeapLocked(id<MTLDevice> dev, BOOL isOv
         if (outHeapSize) *outHeapSize = targetSize;
         return heap;
     }
-    gAMPrivateHeapCooldownUntilNs = nowNs + 1500000000ULL;
+    gAMPrivateHeapCooldownUntilNs = nowNs + 2500000000ULL;
     return nil;
 }
 
@@ -1170,6 +1950,7 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
                     NSUInteger localSizes[kAMMaxPrivateScratchHeaps] = {};
                     int localCount = 0;
 
+                    NSUInteger createdPrimarySize = 0;
                     os_unfair_lock_lock(&gAMPrivateHeapLock);
                     if (gAMPrivateScratchHeapDev != dev) {
                         for (int i = 0; i < kAMMaxPrivateScratchHeaps; i++) {
@@ -1180,7 +1961,7 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
                         gAMPrivateScratchHeapDev = dev;
                     }
                     if (gAMPrivateScratchHeapCount == 0) {
-                        AMCreatePrivateScratchHeapLocked(dev, NO, NULL);
+                        AMCreatePrivateScratchHeapLocked(dev, NO, &createdPrimarySize);
                     }
                     localCount = gAMPrivateScratchHeapCount;
                     for (int i = 0; i < localCount; i++) {
@@ -1188,6 +1969,11 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
                         localSizes[i] = gAMPrivateScratchHeapSizes[i];
                     }
                     os_unfair_lock_unlock(&gAMPrivateHeapLock);
+                    if (createdPrimarySize > 0) {
+                        AMLogEvent(@"METAL", @"created primary MTLHeap size=%luMB count=%d availMB=%zu",
+                                   (unsigned long)(createdPrimarySize / (1024U * 1024U)), localCount,
+                                   (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+                    }
 
                     for (int i = 0; i < localCount; i++) {
                         id<MTLHeap> h = localHeaps[i];
@@ -1210,6 +1996,11 @@ static id<MTLTexture> AMHook_mtlNewTextureWithDesc(id self, SEL _cmd, MTLTexture
                             overflowHeap = AMCreatePrivateScratchHeapLocked(dev, YES, &overflowSize);
                         }
                         os_unfair_lock_unlock(&gAMPrivateHeapLock);
+                        if (overflowHeap && overflowSize > 0) {
+                            AMLogEvent(@"METAL", @"created overflow MTLHeap size=%luMB availMB=%zu",
+                                       (unsigned long)(overflowSize / (1024U * 1024U)),
+                                       (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+                        }
                         if (overflowHeap && sa.size <= ((overflowSize * 3) / 4) &&
                             [overflowHeap maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
                             id<MTLTexture> hTex = [overflowHeap newTextureWithDescriptor:pDesc];
@@ -1347,11 +2138,16 @@ static void AMTrackPlayerIfPreview(AVPlayer *player, AVPlayerItem *item) {
 static void AMOnPreviewItemReplacedForNestedRestore(AVPlayer *player, AVPlayerItem *item);
 
 static void AMHook_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) {
+    AMSetMainBreadcrumb("AVPlayer.replaceCurrentItem");
     if (gOrigReplaceCurrentItem) {
         ((void (*)(id, SEL, AVPlayerItem *))gOrigReplaceCurrentItem)(self, _cmd, item);
     }
     AMTrackPlayerIfPreview((AVPlayer *)self, item);
     AMOnPreviewItemReplacedForNestedRestore((AVPlayer *)self, item);
+    BOOL isAM = AMItemUsesAMCompositor(item);
+    CGSize rSize = (item && item.videoComposition) ? item.videoComposition.renderSize : CGSizeZero;
+    AMLogEvent(@"PLAYBACK", @"replaceCurrentItem amComp=%d size=%.0fx%.0f nilItem=%d",
+               isAM ? 1 : 0, rSize.width, rSize.height, item ? 0 : 1);
 }
 
 static void *AMHook_initWithPlayerItem(void *selfPtr, SEL _cmd, AVPlayerItem *item) {
@@ -1365,13 +2161,19 @@ static void *AMHook_initWithPlayerItem(void *selfPtr, SEL _cmd, AVPlayerItem *it
     return resPtr;
 }
 
-static volatile int64_t gAMCompositorStartCount = 0;
-
-static void AMUpdatePreviewPlayerPausedState(AVPlayer *p, BOOL newPaused) {
+static void AMUpdatePreviewPlayerPausedState(AVPlayer *p, BOOL newPaused, const char *srcTag) {
     if (!p) return;
     if (p == gActivePreviewPlayer || AMItemUsesAMCompositor(p.currentItem)) {
         if (newPaused != gAMPreviewPlayerPaused) {
             gAMPreviewPlayerPaused = newPaused;
+            double curSec = CMTIME_IS_NUMERIC(p.currentTime) ? CMTimeGetSeconds(p.currentTime) : -1.0;
+            AMLogEvent(@"PLAYBACK", @"%s -> %s rate=%.2f t=%.2fs div=%ld availMB=%zu",
+                       srcTag ?: "state",
+                       newPaused ? "PAUSED" : "PLAYING",
+                       (double)p.rate,
+                       curSec,
+                       (long)AMCurrentEffectivePreviewDivisor(),
+                       (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
             if (gAMPreviewMaxScreenFPS >= 90) {
                 AMRefreshTrackedDisplayLinks();
             }
@@ -1380,32 +2182,36 @@ static void AMUpdatePreviewPlayerPausedState(AVPlayer *p, BOOL newPaused) {
 }
 
 static void AMHook_avPlayerSetRate(id self, SEL _cmd, float rate) {
+    AMSetMainBreadcrumb("AVPlayer.setRate");
     if (gOrigAVPlayerSetRate) {
         ((void (*)(id, SEL, float))gOrigAVPlayerSetRate)(self, _cmd, rate);
     }
-    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, (rate == 0.0f));
+    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, (rate == 0.0f), "setRate");
 }
 
 static void AMHook_avPlayerPlay(id self, SEL _cmd) {
+    AMSetMainBreadcrumb("AVPlayer.play");
     if (gOrigAVPlayerPlay) {
         ((void (*)(id, SEL))gOrigAVPlayerPlay)(self, _cmd);
     }
     AVPlayer *p = (AVPlayer *)self;
-    AMUpdatePreviewPlayerPausedState(p, (p.rate == 0.0f));
+    AMUpdatePreviewPlayerPausedState(p, (p.rate == 0.0f), "play");
 }
 
 static void AMHook_avPlayerPause(id self, SEL _cmd) {
+    AMSetMainBreadcrumb("AVPlayer.pause");
     if (gOrigAVPlayerPause) {
         ((void (*)(id, SEL))gOrigAVPlayerPause)(self, _cmd);
     }
-    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, YES);
+    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, YES, "pause");
 }
 
 static void AMHook_avPlayerPlayAtRate(id self, SEL _cmd, float rate) {
+    AMSetMainBreadcrumb("AVPlayer.playImmediatelyAtRate");
     if (gOrigAVPlayerPlayAtRate) {
         ((void (*)(id, SEL, float))gOrigAVPlayerPlayAtRate)(self, _cmd, rate);
     }
-    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, (rate == 0.0f));
+    AMUpdatePreviewPlayerPausedState((AVPlayer *)self, (rate == 0.0f), "playAtRate");
 }
 
 static void AMInstallPreviewEngineOptimizer(void) {
@@ -1429,7 +2235,11 @@ static void AMInstallPreviewEngineOptimizer(void) {
                         object:nil
                          queue:nil
                     usingBlock:^(__unused NSNotification *note) {
+            NSInteger prev = gAMPreviewThermalState;
             gAMPreviewThermalState = (NSInteger)[NSProcessInfo processInfo].thermalState;
+            AMLogEvent(@"APP", @"thermalState %ld -> %ld availMB=%zu",
+                       (long)prev, (long)gAMPreviewThermalState,
+                       (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
             AMRefreshTrackedDisplayLinks();
         }];
         [nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification
@@ -1437,13 +2247,8 @@ static void AMInstallPreviewEngineOptimizer(void) {
                          queue:nil
                     usingBlock:^(__unused NSNotification *note) {
             gAMPreviewLowPowerMode = [NSProcessInfo processInfo].lowPowerModeEnabled;
+            AMLogEvent(@"APP", @"lowPowerMode=%d", gAMPreviewLowPowerMode ? 1 : 0);
             AMRefreshTrackedDisplayLinks();
-        }];
-        [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
-                        object:nil
-                         queue:nil
-                    usingBlock:^(__unused NSNotification *note) {
-            AMPurgeMetalEngineCaches(NO, NO);
         }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil
@@ -1595,6 +2400,17 @@ static volatile uint64_t gAMPrewarmGeneration = 0;
 static volatile BOOL gAMPrewarmCancelled = NO;
 static thread_local BOOL gAMInShaderPrewarmThread = NO;
 
+static void AMCopyActiveProjectUUIDForLog(char *buf, size_t bufSize) {
+    if (!buf || bufSize == 0) return;
+    buf[0] = '\0';
+    os_unfair_lock_lock(&gAMProjectManifestLock);
+    if (gAMActiveProjectUUID.length > 0) {
+        const char *u = gAMActiveProjectUUID.UTF8String;
+        if (u) strlcpy(buf, u, bufSize);
+    }
+    os_unfair_lock_unlock(&gAMProjectManifestLock);
+}
+
 static dispatch_queue_t AMBinaryArchiveSerialQueue(void) {
     static dispatch_queue_t q = nil;
     static dispatch_once_t once;
@@ -1703,6 +2519,8 @@ static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev) {
         os_unfair_lock_unlock(&gAMBinaryArchiveLock);
 
         id<MTLBinaryArchive> loadedArchive = nil;
+        NSString *initReason = @"fresh";
+        unsigned long long loadedSizeKB = 0;
         @try {
             NSFileManager *fm = [NSFileManager defaultManager];
             NSURL *archURL = AMShaderArchiveFileURL();
@@ -1716,7 +2534,12 @@ static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev) {
                 unsigned long long fileSize = [attrs fileSize];
                 if (fileSize > 0 && fileSize <= kAMBinaryArchiveSoftCapBytes) {
                     canLoadExisting = YES;
+                    loadedSizeKB = fileSize / 1024ULL;
+                } else {
+                    initReason = @"size_cap_reset";
                 }
+            } else if ([fm fileExistsAtPath:archURL.path] || [fm fileExistsAtPath:stampPath]) {
+                initReason = @"stamp_mismatch_reset";
             }
 
             if (canLoadExisting) {
@@ -1726,7 +2549,10 @@ static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev) {
                 loadedArchive = [dev newBinaryArchiveWithDescriptor:bd error:&loadErr];
                 if (!loadedArchive || loadErr) {
                     loadedArchive = nil;
+                    initReason = [NSString stringWithFormat:@"load_error(%@)", loadErr ? loadErr.localizedDescription : @"nil"];
                     AMResetBinaryArchiveFilesOnDisk();
+                } else {
+                    initReason = @"loaded_disk";
                 }
             } else if ([fm fileExistsAtPath:archURL.path] || [fm fileExistsAtPath:stampPath]) {
                 AMResetBinaryArchiveFilesOnDisk();
@@ -1737,12 +2563,17 @@ static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev) {
                 bd.url = nil;
                 NSError *createErr = nil;
                 loadedArchive = [dev newBinaryArchiveWithDescriptor:bd error:&createErr];
+                if (!loadedArchive && createErr) {
+                    initReason = [NSString stringWithFormat:@"create_error(%@)", createErr.localizedDescription];
+                }
             }
         } @catch (__unused NSException *ex) {
             loadedArchive = nil;
+            initReason = @"exception";
             AMResetBinaryArchiveFilesOnDisk();
         }
 
+        BOOL didInitialize = NO;
         os_unfair_lock_lock(&gAMBinaryArchiveLock);
         if (!gAMBinaryArchiveInitialized || gAMManagedBinaryArchiveDev != dev) {
             gAMManagedBinaryArchive = loadedArchive;
@@ -1754,9 +2585,14 @@ static id AMEnsureManagedBinaryArchiveForDevice(id<MTLDevice> dev) {
             } else {
                 [gAMArchivedPSOKeys removeAllObjects];
             }
+            didInitialize = YES;
         }
         id ret = gAMManagedBinaryArchive;
         os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+        if (didInitialize) {
+            AMLogEvent(@"SHADER", @"MTLBinaryArchive init reason=%@ ok=%d diskKB=%llu",
+                       initReason, ret ? 1 : 0, loadedSizeKB);
+        }
         return ret;
     }
     return nil;
@@ -1783,10 +2619,14 @@ static void AMSerializeManagedBinaryArchiveOnUtilityQueue(void) {
             NSFileManager *fm = [NSFileManager defaultManager];
             [fm removeItemAtURL:tmpURL error:nil];
 
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             NSError *serErr = nil;
             BOOL ok = [archive serializeToURL:tmpURL error:&serErr];
+            double serMs = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000.0;
             if (!ok || serErr) {
                 [fm removeItemAtURL:tmpURL error:nil];
+                AMLogEvent(@"SHADER", @"MTLBinaryArchive serialize FAILED ms=%.1f err=%@",
+                           serMs, serErr ? serErr.localizedDescription : @"nil");
                 return;
             }
 
@@ -1801,6 +2641,7 @@ static void AMSerializeManagedBinaryArchiveOnUtilityQueue(void) {
                 gAMBinaryArchiveDirty = NO;
                 [gAMArchivedPSOKeys removeAllObjects];
                 os_unfair_lock_unlock(&gAMBinaryArchiveLock);
+                AMLogEvent(@"SHADER", @"MTLBinaryArchive exceeded cap (%lluMB > 128MB), reset", sz / (1024ULL * 1024ULL));
                 return;
             }
 
@@ -1814,6 +2655,7 @@ static void AMSerializeManagedBinaryArchiveOnUtilityQueue(void) {
 
             NSString *stamp = AMComputeBinaryArchiveStamp(dev);
             [stamp writeToFile:AMShaderArchiveStampPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            AMLogEvent(@"SHADER", @"MTLBinaryArchive saved size=%lluKB ms=%.1f", sz / 1024ULL, serMs);
         } @catch (__unused NSException *ex) {}
     }
 }
@@ -2204,12 +3046,15 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
 }
 
 // ============================================================================
-// FigCraft-Designed Non-Intrusive Prewarm Progress Bar HUD
-// Metrics matched 1:1 from prewarm_hud.figcraft / prewarm_hud.png:
-//   - 196 x 30 pt pill, cornerRadius 12, AMSurfaceColor @ 92%, 1pt AMBorderColor
-//   - 6 x 6 pt AMAccentGreenColor status dot + "Warming effects" + "X / Y"
-//   - 174 x 3 pt bottom track (AMInputSurfaceColor) + AMAccentGreenColor fill
-//   - userInteractionEnabled = NO (100% click-through), inside ProjectEditVC.view
+// FigCraft-Designed Non-Intrusive Effects Loading / Prewarm Progress Bar HUD
+//   - 214 x 30 pt pill, cornerRadius 12, AMSurfaceColor @ 94%, 1pt AMBorderColor
+//   - 6 x 6 pt AMAccentGreenColor status dot + clear status title + live count
+//   - 192 x 3 pt bottom track (AMInputSurfaceColor) + AMAccentGreenColor fill
+//   - Shows all 3 states clearly:
+//       1) Archive prewarm: "Warming effects  X / Y" -> "Effects ready  Y / Y"
+//       2) Warm RAM reopen: "Effects cached  N ready"
+//       3) First-open / live compile: "Loading effects  N" -> "Effects cached  N cached"
+//   - userInteractionEnabled = NO + hitTest:nil (100% click-through), inside ProjectEditVC.view
 // ============================================================================
 
 @interface AMShaderPrewarmHUDView : UIView {
@@ -2221,15 +3066,27 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
     NSLayoutConstraint *_fillWidthConstraint;
     uint64_t _lastUpdateNs;
     uint64_t _fadeSeq;
+    uint64_t _liveIdleSeq;
+    NSInteger _mode; // 0=idle, 1=prewarm, 2=cachedConfirm, 3=liveCompile
+    NSUInteger _liveCount;
     BOOL _visible;
+    BOOL _hostAppeared;
+    BOOL _waitingForAppearToFade;
+    NSTimeInterval _pendingHoldSec;
 }
-- (void)showWithTotal:(NSUInteger)total;
-- (void)updateLoaded:(NSUInteger)loaded total:(NSUInteger)total force:(BOOL)force;
-- (void)finishAndFadeOut;
+- (void)markHostDidAppear;
+- (void)showWarmingWithTotal:(NSUInteger)total;
+- (void)updateWarmingLoaded:(NSUInteger)loaded total:(NSUInteger)total force:(BOOL)force;
+- (void)finishWarmingWithTotal:(NSUInteger)total;
+- (void)showCachedReadyCount:(NSUInteger)count;
+- (void)notifyLiveCompileStart;
+- (void)notifyLiveCompileIncrement;
 - (void)hideImmediately:(BOOL)animated;
 @end
 
 @implementation AMShaderPrewarmHUDView
+
+static const CGFloat kAMHUDTrackWidth = 192.0;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -2238,12 +3095,13 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
         self.userInteractionEnabled = NO;
         self.hidden = YES;
         self.alpha = 0.0;
-        self.backgroundColor = [AMSurfaceColor() colorWithAlphaComponent:0.92];
+        self.layer.zPosition = 500.0;
+        self.backgroundColor = [AMSurfaceColor() colorWithAlphaComponent:0.94];
         self.layer.cornerRadius = 12.0;
         self.layer.borderWidth = 1.0;
         self.layer.borderColor = AMBorderColor().CGColor;
         self.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.layer.shadowOpacity = 0.28;
+        self.layer.shadowOpacity = 0.30;
         self.layer.shadowRadius = 8.0;
         self.layer.shadowOffset = CGSizeMake(0.0, 3.0);
 
@@ -2259,7 +3117,7 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
         _titleLabel.userInteractionEnabled = NO;
         _titleLabel.text = @"Warming effects";
         _titleLabel.font = AMThemeFont(10.5, UIFontWeightSemibold);
-        _titleLabel.textColor = [UIColor colorWithRed:0.933 green:0.941 blue:0.969 alpha:0.95];
+        _titleLabel.textColor = [UIColor colorWithRed:0.933 green:0.941 blue:0.969 alpha:0.96];
         [self addSubview:_titleLabel];
 
         _countLabel = [[UILabel alloc] init];
@@ -2269,6 +3127,7 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
         _countLabel.textAlignment = NSTextAlignmentRight;
         _countLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightBold];
         _countLabel.textColor = AMAccentGreenColor();
+        [_countLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
         [self addSubview:_countLabel];
 
         _trackView = [[UIView alloc] init];
@@ -2289,7 +3148,7 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
         _fillWidthConstraint = [_fillView.widthAnchor constraintEqualToConstant:0.0];
 
         [NSLayoutConstraint activateConstraints:@[
-            [self.widthAnchor constraintEqualToConstant:196.0],
+            [self.widthAnchor constraintEqualToConstant:214.0],
             [self.heightAnchor constraintEqualToConstant:30.0],
 
             [_dotView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11.0],
@@ -2324,60 +3183,182 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
     return nil;
 }
 
-- (void)showWithTotal:(NSUInteger)total {
+- (void)ensureVisibleAnimated {
+    [self.superview bringSubviewToFront:self];
+    if (!_visible || self.hidden || self.alpha < 0.99) {
+        _visible = YES;
+        self.hidden = NO;
+        [self layoutIfNeeded];
+        [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+            self.alpha = 1.0;
+        } completion:nil];
+    }
+}
+
+- (void)performFadeOutForSeq:(uint64_t)seq {
+    [UIView animateWithDuration:0.32 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn animations:^{
+        self.alpha = 0.0;
+    } completion:^(__unused BOOL finished) {
+        if (self->_fadeSeq == seq) {
+            self.hidden = YES;
+            self->_visible = NO;
+            self->_mode = 0;
+            self->_liveCount = 0;
+        }
+    }];
+}
+
+- (void)scheduleFadeAfterHold:(NSTimeInterval)holdSec {
+    if (!_visible) return;
+    if (!_hostAppeared) {
+        _waitingForAppearToFade = YES;
+        _pendingHoldSec = holdSec;
+        uint64_t safetySeq = ++_fadeSeq;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((holdSec + 1.8) * (double)NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self->_fadeSeq != safetySeq) return;
+            self->_waitingForAppearToFade = NO;
+            [self performFadeOutForSeq:safetySeq];
+        });
+        return;
+    }
+    _waitingForAppearToFade = NO;
+    uint64_t seq = ++_fadeSeq;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdSec * (double)NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self->_fadeSeq != seq) return;
+        [self performFadeOutForSeq:seq];
+    });
+}
+
+- (void)markHostDidAppear {
+    _hostAppeared = YES;
+    [self.superview bringSubviewToFront:self];
+    if (_waitingForAppearToFade && _visible) {
+        NSTimeInterval hold = (_pendingHoldSec > 0.2) ? _pendingHoldSec : 1.4;
+        _waitingForAppearToFade = NO;
+        [self scheduleFadeAfterHold:hold];
+    }
+}
+
+- (void)showWarmingWithTotal:(NSUInteger)total {
     if (total == 0) {
         [self hideImmediately:NO];
         return;
     }
     _fadeSeq++;
-    _visible = YES;
+    _liveIdleSeq++;
+    _waitingForAppearToFade = NO;
+    _mode = 1;
     _lastUpdateNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    _titleLabel.text = @"Warming effects";
     _countLabel.text = [NSString stringWithFormat:@"0 / %lu", (unsigned long)total];
     _fillWidthConstraint.constant = 0.0;
-    [self.superview bringSubviewToFront:self];
-    self.hidden = NO;
-    [self layoutIfNeeded];
-    [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
-        self.alpha = 1.0;
-    } completion:nil];
+    [self ensureVisibleAnimated];
 }
 
-- (void)updateLoaded:(NSUInteger)loaded total:(NSUInteger)total force:(BOOL)force {
-    if (total == 0) return;
+- (void)updateWarmingLoaded:(NSUInteger)loaded total:(NSUInteger)total force:(BOOL)force {
+    if (total == 0 || _mode != 1) return;
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!force && loaded < total && (nowNs - _lastUpdateNs) < 50000000ULL) {
+    if (!force && loaded < total && (nowNs - _lastUpdateNs) < 40000000ULL) {
         return;
     }
     _lastUpdateNs = nowNs;
     if (loaded > total) loaded = total;
+    _titleLabel.text = @"Warming effects";
     _countLabel.text = [NSString stringWithFormat:@"%lu / %lu", (unsigned long)loaded, (unsigned long)total];
-    CGFloat trackW = 174.0;
     CGFloat pct = (CGFloat)loaded / (CGFloat)total;
-    _fillWidthConstraint.constant = floor(trackW * pct + 0.5);
+    _fillWidthConstraint.constant = floor(kAMHUDTrackWidth * pct + 0.5);
+    [self.superview bringSubviewToFront:self];
     [UIView animateWithDuration:0.09 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
         [self->_trackView layoutIfNeeded];
     } completion:nil];
 }
 
-- (void)finishAndFadeOut {
-    if (!_visible) return;
-    uint64_t seq = ++_fadeSeq;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (self->_fadeSeq != seq) return;
-        [UIView animateWithDuration:0.28 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn animations:^{
-            self.alpha = 0.0;
-        } completion:^(__unused BOOL finished) {
-            if (self->_fadeSeq == seq) {
-                self.hidden = YES;
-                self->_visible = NO;
-            }
-        }];
+- (void)finishWarmingWithTotal:(NSUInteger)total {
+    if (_mode != 1) return;
+    _titleLabel.text = @"Effects ready";
+    _countLabel.text = [NSString stringWithFormat:@"%lu / %lu", (unsigned long)total, (unsigned long)total];
+    _fillWidthConstraint.constant = kAMHUDTrackWidth;
+    [self ensureVisibleAnimated];
+    [UIView animateWithDuration:0.12 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+        [self->_trackView layoutIfNeeded];
+    } completion:nil];
+    AMLogEvent(@"PREWARM", @"HUD warming ready (%lu/%lu)", (unsigned long)total, (unsigned long)total);
+    [self scheduleFadeAfterHold:1.5];
+}
+
+- (void)showCachedReadyCount:(NSUInteger)count {
+    if (count == 0 || _mode == 1) return;
+    _fadeSeq++;
+    _liveIdleSeq++;
+    _waitingForAppearToFade = NO;
+    _mode = 2;
+    _titleLabel.text = @"Effects cached";
+    _countLabel.text = [NSString stringWithFormat:@"%lu ready", (unsigned long)count];
+    _fillWidthConstraint.constant = kAMHUDTrackWidth;
+    [self ensureVisibleAnimated];
+    AMLogEvent(@"PREWARM", @"HUD cached confirm (%lu ready)", (unsigned long)count);
+    [self scheduleFadeAfterHold:1.4];
+}
+
+- (void)scheduleLiveCompileIdleCheck {
+    uint64_t seq = ++_liveIdleSeq;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(950 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (self->_liveIdleSeq != seq || self->_mode != 3) return;
+        NSUInteger n = self->_liveCount;
+        self->_titleLabel.text = @"Effects cached";
+        self->_countLabel.text = (n > 0) ? [NSString stringWithFormat:@"%lu cached", (unsigned long)n] : @"ready";
+        self->_fillWidthConstraint.constant = kAMHUDTrackWidth;
+        [UIView animateWithDuration:0.14 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+            [self->_trackView layoutIfNeeded];
+        } completion:nil];
+        AMLogEvent(@"PREWARM", @"HUD live compile complete count=%lu", (unsigned long)n);
+        [self scheduleFadeAfterHold:1.4];
     });
+}
+
+- (void)notifyLiveCompileStart {
+    if (_mode == 1) return;
+    _fadeSeq++;
+    _waitingForAppearToFade = NO;
+    if (_mode != 3) {
+        _mode = 3;
+        _liveCount = 0;
+        _titleLabel.text = @"Loading effects";
+        _countLabel.text = @"...";
+        _fillWidthConstraint.constant = 24.0;
+        AMLogEvent(@"PREWARM", @"HUD live compile started");
+    }
+    [self ensureVisibleAnimated];
+    [self scheduleLiveCompileIdleCheck];
+}
+
+- (void)notifyLiveCompileIncrement {
+    if (_mode == 1) return;
+    _fadeSeq++;
+    _waitingForAppearToFade = NO;
+    if (_mode != 3) {
+        _mode = 3;
+        _liveCount = 0;
+    }
+    _liveCount++;
+    _titleLabel.text = @"Loading effects";
+    _countLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)_liveCount];
+    double pct = fmin(0.90, 1.0 - (1.0 / (1.0 + (double)_liveCount * 0.35)));
+    _fillWidthConstraint.constant = floor(kAMHUDTrackWidth * pct + 0.5);
+    [self ensureVisibleAnimated];
+    [UIView animateWithDuration:0.09 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
+        [self->_trackView layoutIfNeeded];
+    } completion:nil];
+    [self scheduleLiveCompileIdleCheck];
 }
 
 - (void)hideImmediately:(BOOL)animated {
     uint64_t seq = ++_fadeSeq;
+    _liveIdleSeq++;
+    _waitingForAppearToFade = NO;
     _visible = NO;
+    _mode = 0;
+    _liveCount = 0;
     if (!animated || self.hidden) {
         self.alpha = 0.0;
         self.hidden = YES;
@@ -2395,6 +3376,30 @@ static void AMRecordProjectShaderPSOIfEditing(MTLRenderPipelineDescriptor *desc,
 @end
 
 static __weak AMShaderPrewarmHUDView *gAMActivePrewarmHUD = nil;
+static volatile uint64_t gAMLastLiveStartNotifyNs = 0;
+
+static void AMHUDNotifyLiveCompileStart(void) {
+    if (gAMInShaderPrewarmThread) return;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prevNs = __atomic_load_n(&gAMLastLiveStartNotifyNs, __ATOMIC_RELAXED);
+    if (nowNs > prevNs && (nowNs - prevNs) < 80000000ULL) return;
+    __atomic_store_n(&gAMLastLiveStartNotifyNs, nowNs, __ATOMIC_RELAXED);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gAMInProjectEditor) return;
+        AMShaderPrewarmHUDView *hud = gAMActivePrewarmHUD;
+        if (hud) [hud notifyLiveCompileStart];
+    });
+}
+
+static void AMHUDNotifyLiveCompileDone(BOOL isPSO) {
+    if (!isPSO || gAMInShaderPrewarmThread) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gAMInProjectEditor) return;
+        AMShaderPrewarmHUDView *hud = gAMActivePrewarmHUD;
+        if (hud) [hud notifyLiveCompileIncrement];
+    });
+}
+
 static const void *kAMProjectEditHUDKey = &kAMProjectEditHUDKey;
 static const void *kAMProjectEditUUIDKey = &kAMProjectEditUUIDKey;
 static const void *kAMProjectEditSentinelKey = &kAMProjectEditSentinelKey;
@@ -2415,6 +3420,8 @@ static const void *kAMProjectEditSentinelKey = &kAMProjectEditSentinelKey;
     }
     os_unfair_lock_unlock(&gAMProjectManifestLock);
     if (matches) {
+        gAMInProjectEditor = NO;
+        AMLogEvent(@"PROJECT", @"ProjectEditVC.dealloc session cleanup");
         AMProjectPrewarmCancel(YES);
         AMFlushActiveProjectManifestNow();
         os_unfair_lock_lock(&gAMProjectManifestLock);
@@ -2659,12 +3666,18 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                 // Load existing per-project shader manifest (if any)
                 NSString *manifestPath = AMProjectManifestPathForUUID(uuidCopy);
                 NSData *mData = manifestPath.length ? [NSData dataWithContentsOfFile:manifestPath] : nil;
-                if (mData.length == 0) return;
+                if (mData.length == 0) {
+                    AMLogEvent(@"PREWARM", @"project=%@ no manifest yet (first open; live HUD active)", uuidCopy);
+                    return;
+                }
 
                 id mObj = [NSPropertyListSerialization propertyListWithData:mData options:NSPropertyListImmutable format:nil error:nil];
                 if (![mObj isKindOfClass:[NSDictionary class]]) return;
                 NSArray<NSDictionary *> *diskRecipes = [mObj[@"psos"] isKindOfClass:[NSArray class]] ? mObj[@"psos"] : nil;
-                if (diskRecipes.count == 0) return;
+                if (diskRecipes.count == 0) {
+                    AMLogEvent(@"PREWARM", @"project=%@ empty manifest", uuidCopy);
+                    return;
+                }
 
                 // Seed active session manifest with disk recipes so new edits merge cleanly
                 os_unfair_lock_lock(&gAMProjectManifestLock);
@@ -2680,7 +3693,13 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                 }
                 os_unfair_lock_unlock(&gAMProjectManifestLock);
 
-                if (!AMPrewarmSystemAllowsWork()) return;
+                if (!AMPrewarmSystemAllowsWork()) {
+                    AMLogEvent(@"PREWARM", @"project=%@ skipped (lpm=%d thermal=%ld export=%d availMB=%zu)",
+                               uuidCopy, gAMPreviewLowPowerMode ? 1 : 0, (long)gAMPreviewThermalState,
+                               (int)__atomic_load_n(&gAMExportRequestsInFlight, __ATOMIC_RELAXED),
+                               (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+                    return;
+                }
 
                 id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
                 if (!dev) return;
@@ -2696,7 +3715,23 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                 }
 
                 NSUInteger total = toWarm.count;
-                if (total == 0) return;
+                NSUInteger diskCount = diskRecipes.count;
+                if (total == 0) {
+                    AMLogEvent(@"PREWARM", @"project=%@ all %lu PSOs already warm in RAM", uuidCopy, (unsigned long)diskCount);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (__atomic_load_n(&gAMPrewarmCancelled, __ATOMIC_ACQUIRE) ||
+                            __atomic_load_n(&gAMPrewarmGeneration, __ATOMIC_ACQUIRE) != myGen) {
+                            return;
+                        }
+                        AMShaderPrewarmHUDView *hud = weakHUD;
+                        if (hud) [hud showCachedReadyCount:diskCount];
+                    });
+                    return;
+                }
+
+                AMLogEvent(@"PREWARM", @"project=%@ starting prewarm toWarm=%lu totalManifest=%lu availMB=%zu",
+                           uuidCopy, (unsigned long)total, (unsigned long)diskCount,
+                           (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
 
                 // Ensure managed MTLBinaryArchive is loaded before warming loop
                 (void)AMEnsureManagedBinaryArchiveForDevice(dev);
@@ -2707,9 +3742,10 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                         return;
                     }
                     AMShaderPrewarmHUDView *hud = weakHUD;
-                    if (hud) [hud showWithTotal:total];
+                    if (hud) [hud showWarmingWithTotal:total];
                 });
 
+                uint64_t warmStartNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 gAMInShaderPrewarmThread = YES;
                 NSUInteger loaded = 0;
                 BOOL aborted = NO;
@@ -2734,13 +3770,17 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                                     return;
                                 }
                                 AMShaderPrewarmHUDView *hud = weakHUD;
-                                if (hud) [hud updateLoaded:curLoaded total:total force:isFinal];
+                                if (hud) [hud updateWarmingLoaded:curLoaded total:total force:isFinal];
                             });
                         }
                     }
                 } @finally {
                     gAMInShaderPrewarmThread = NO;
                 }
+
+                double elapsedMs = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - warmStartNs) / 1000000.0;
+                AMLogEvent(@"PREWARM", @"project=%@ finished loaded=%lu/%lu elapsed=%.1fms aborted=%d",
+                           uuidCopy, (unsigned long)loaded, (unsigned long)total, elapsedMs, aborted ? 1 : 0);
 
                 dispatch_async(dispatch_get_main_queue(), ^{
                     AMShaderPrewarmHUDView *hud = weakHUD;
@@ -2749,7 +3789,7 @@ static void AMProjectPrewarmBeginForProject(NSString *projectUUID, UIViewControl
                         __atomic_load_n(&gAMPrewarmGeneration, __ATOMIC_ACQUIRE) != myGen) {
                         [hud hideImmediately:YES];
                     } else {
-                        [hud finishAndFadeOut];
+                        [hud finishWarmingWithTotal:total];
                     }
                 });
             } @catch (__unused NSException *ex) {
@@ -2824,7 +3864,9 @@ static NSString *AMExtractProjectUUIDFromEditVC(UIViewController *editVC) {
 
 static IMP gOrigProjectEditVCViewDidLoad = NULL;
 static IMP gOrigProjectEditVCViewWillAppear = NULL;
+static IMP gOrigProjectEditVCViewDidAppear = NULL;
 static IMP gOrigProjectEditVCViewWillDisappear = NULL;
+static IMP gOrigProjectEditVCOnMemWarning = NULL;
 
 static AMShaderPrewarmHUDView *AMEnsurePrewarmHUDInEditVC(UIViewController *editVC) {
     if (!editVC || !editVC.isViewLoaded || !editVC.view) return nil;
@@ -2840,11 +3882,14 @@ static AMShaderPrewarmHUDView *AMEnsurePrewarmHUDInEditVC(UIViewController *edit
     } else if (hud.superview != editVC.view) {
         [editVC.view addSubview:hud];
     }
+    [editVC.view bringSubviewToFront:hud];
     gAMActivePrewarmHUD = hud;
     return hud;
 }
 
 static void AMHook_projectEditVCViewDidLoad(id self, SEL _cmd) {
+    gAMInProjectEditor = YES;
+    AMSetMainBreadcrumb("ProjectEditVC.viewDidLoad");
     if (gOrigProjectEditVCViewDidLoad) {
         ((void (*)(id, SEL))gOrigProjectEditVCViewDidLoad)(self, _cmd);
     }
@@ -2855,16 +3900,20 @@ static void AMHook_projectEditVCViewDidLoad(id self, SEL _cmd) {
             sentinel->_vcPtr = (uintptr_t)(__bridge void *)editVC;
             objc_setAssociatedObject(editVC, kAMProjectEditSentinelKey, sentinel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        AMShaderPrewarmHUDView *hud = AMEnsurePrewarmHUDInEditVC(editVC);
         NSString *uuid = AMExtractProjectUUIDFromEditVC(editVC);
+        AMLogEvent(@"PROJECT", @"ProjectEditVC.viewDidLoad uuid=%@ availMB=%zu",
+                   uuid ?: @"nil", (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
         if (uuid.length > 0) {
             objc_setAssociatedObject(editVC, kAMProjectEditUUIDKey, uuid, OBJC_ASSOCIATION_COPY_NONATOMIC);
-            AMShaderPrewarmHUDView *hud = AMEnsurePrewarmHUDInEditVC(editVC);
             AMProjectPrewarmBeginForProject(uuid, editVC, hud);
         }
     } @catch (__unused NSException *ex) {}
 }
 
 static void AMHook_projectEditVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    gAMInProjectEditor = YES;
+    AMSetMainBreadcrumb("ProjectEditVC.viewWillAppear");
     if (gOrigProjectEditVCViewWillAppear) {
         ((void (*)(id, SEL, BOOL))gOrigProjectEditVCViewWillAppear)(self, _cmd, animated);
     }
@@ -2877,8 +3926,9 @@ static void AMHook_projectEditVCViewWillAppear(id self, SEL _cmd, BOOL animated)
                 objc_setAssociatedObject(editVC, kAMProjectEditUUIDKey, uuid, OBJC_ASSOCIATION_COPY_NONATOMIC);
             }
         }
+        AMShaderPrewarmHUDView *hud = AMEnsurePrewarmHUDInEditVC(editVC);
+        AMLogEvent(@"PROJECT", @"ProjectEditVC.viewWillAppear uuid=%@", uuid ?: @"nil");
         if (uuid.length > 0) {
-            AMShaderPrewarmHUDView *hud = AMEnsurePrewarmHUDInEditVC(editVC);
             os_unfair_lock_lock(&gAMProjectManifestLock);
             BOOL needsSession = (![gAMActiveProjectUUID isEqualToString:uuid]);
             os_unfair_lock_unlock(&gAMProjectManifestLock);
@@ -2889,16 +3939,40 @@ static void AMHook_projectEditVCViewWillAppear(id self, SEL _cmd, BOOL animated)
     } @catch (__unused NSException *ex) {}
 }
 
+static void AMHook_projectEditVCViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    gAMInProjectEditor = YES;
+    AMSetMainBreadcrumb("ProjectEditVC.viewDidAppear");
+    if (gOrigProjectEditVCViewDidAppear) {
+        ((void (*)(id, SEL, BOOL))gOrigProjectEditVCViewDidAppear)(self, _cmd, animated);
+    }
+    @try {
+        UIViewController *editVC = (UIViewController *)self;
+        AMShaderPrewarmHUDView *hud = AMEnsurePrewarmHUDInEditVC(editVC);
+        if (hud) {
+            [hud markHostDidAppear];
+        }
+        NSString *uuid = objc_getAssociatedObject(editVC, kAMProjectEditUUIDKey);
+        AMLogEvent(@"PROJECT", @"ProjectEditVC.viewDidAppear uuid=%@ availMB=%zu",
+                   uuid ?: @"nil", (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)));
+    } @catch (__unused NSException *ex) {}
+}
+
 static void AMHook_projectEditVCViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    AMSetMainBreadcrumb("ProjectEditVC.viewWillDisappear");
     if (gOrigProjectEditVCViewWillDisappear) {
         ((void (*)(id, SEL, BOOL))gOrigProjectEditVCViewWillDisappear)(self, _cmd, animated);
     }
     @try {
         UIViewController *editVC = (UIViewController *)self;
+        BOOL closing = (editVC.isMovingFromParentViewController || editVC.isBeingDismissed);
+        NSString *uuid = objc_getAssociatedObject(editVC, kAMProjectEditUUIDKey);
+        AMLogEvent(@"PROJECT", @"ProjectEditVC.viewWillDisappear closing=%d uuid=%@",
+                   closing ? 1 : 0, uuid ?: @"nil");
         // Immediately cancel/pause prewarm and flush project shader manifest on close or cover
         AMProjectPrewarmCancel(YES);
         AMFlushActiveProjectManifestNow();
-        if (editVC.isMovingFromParentViewController || editVC.isBeingDismissed) {
+        if (closing) {
+            gAMInProjectEditor = NO;
             uintptr_t vcPtr = (uintptr_t)(__bridge void *)editVC;
             os_unfair_lock_lock(&gAMProjectManifestLock);
             if (gAMActiveProjectEditVCPtr == vcPtr) {
@@ -2909,8 +3983,22 @@ static void AMHook_projectEditVCViewWillDisappear(id self, SEL _cmd, BOOL animat
                 gAMActiveProjectManifestDirty = NO;
             }
             os_unfair_lock_unlock(&gAMProjectManifestLock);
+            AMLogFlushNow(NO);
         }
     } @catch (__unused NSException *ex) {}
+}
+
+static void AMHook_projectEditVCOnMemWarning(id self, SEL _cmd, id note) {
+    AMSetMainBreadcrumb("ProjectEditVC.onMemoryWarningForEdit");
+    NSString *uuid = objc_getAssociatedObject(self, kAMProjectEditUUIDKey);
+    AMLogEvent(@"APP", @"ProjectEditVC.onMemoryWarningForEdit availMB=%zu paused=%d uuid=%@",
+               (size_t)(os_proc_available_memory() / (1024ULL * 1024ULL)),
+               gAMPreviewPlayerPaused ? 1 : 0,
+               uuid ?: @"nil");
+    AMLogFlushNow(NO);
+    if (gOrigProjectEditVCOnMemWarning) {
+        ((void (*)(id, SEL, id))gOrigProjectEditVCOnMemWarning)(self, _cmd, note);
+    }
 }
 
 static void AMInstallProjectShaderPrewarmHooks(void) {
@@ -2926,9 +4014,18 @@ static void AMInstallProjectShaderPrewarmHooks(void) {
         if (mVWA) {
             gOrigProjectEditVCViewWillAppear = method_setImplementation(mVWA, (IMP)AMHook_projectEditVCViewWillAppear);
         }
+        Method mVDA = class_getInstanceMethod(editCls, @selector(viewDidAppear:));
+        if (mVDA) {
+            gOrigProjectEditVCViewDidAppear = method_setImplementation(mVDA, (IMP)AMHook_projectEditVCViewDidAppear);
+        }
         Method mVWD = class_getInstanceMethod(editCls, @selector(viewWillDisappear:));
         if (mVWD) {
             gOrigProjectEditVCViewWillDisappear = method_setImplementation(mVWD, (IMP)AMHook_projectEditVCViewWillDisappear);
+        }
+        SEL memSel = NSSelectorFromString(@"onMemoryWarningForEdit:");
+        Method mMem = class_getInstanceMethod(editCls, memSel);
+        if (mMem) {
+            gOrigProjectEditVCOnMemWarning = method_setImplementation(mMem, (IMP)AMHook_projectEditVCOnMemWarning);
         }
     });
 }
@@ -3248,7 +4345,53 @@ static void AMTagPreviewFrameSRGBIfNeeded(CVPixelBufferRef frame) {
     }
 }
 
-static void AMCompositorFinishInFlightRequest(id req);
+static os_unfair_lock gAMCompLogTimingLock = OS_UNFAIR_LOCK_INIT;
+static AMAdaptiveInFlightSlot gAMCompLogSlots[16] = {};
+
+static void AMCompLogRecordStart(id request) {
+    if (!request) return;
+    uintptr_t key = (uintptr_t)(__bridge const void *)request;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gAMCompLogTimingLock);
+    int emptyIdx = -1;
+    int oldestIdx = 0;
+    uint64_t oldestNs = UINT64_MAX;
+    for (int i = 0; i < 16; i++) {
+        if (gAMCompLogSlots[i].reqKey == key) {
+            gAMCompLogSlots[i].startNs = nowNs;
+            os_unfair_lock_unlock(&gAMCompLogTimingLock);
+            return;
+        }
+        if (gAMCompLogSlots[i].reqKey == 0 && emptyIdx < 0) emptyIdx = i;
+        if (gAMCompLogSlots[i].startNs < oldestNs) {
+            oldestNs = gAMCompLogSlots[i].startNs;
+            oldestIdx = i;
+        }
+    }
+    int slot = (emptyIdx >= 0) ? emptyIdx : oldestIdx;
+    gAMCompLogSlots[slot].reqKey = key;
+    gAMCompLogSlots[slot].startNs = nowNs;
+    os_unfair_lock_unlock(&gAMCompLogTimingLock);
+}
+
+static double AMCompLogTakeElapsedMs(id request) {
+    if (!request) return 0.0;
+    uintptr_t key = (uintptr_t)(__bridge const void *)request;
+    uint64_t startNs = 0;
+    os_unfair_lock_lock(&gAMCompLogTimingLock);
+    for (int i = 0; i < 16; i++) {
+        if (gAMCompLogSlots[i].reqKey == key) {
+            startNs = gAMCompLogSlots[i].startNs;
+            gAMCompLogSlots[i].reqKey = 0;
+            gAMCompLogSlots[i].startNs = 0;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gAMCompLogTimingLock);
+    if (startNs == 0) return 0.0;
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return (nowNs > startNs) ? ((double)(nowNs - startNs) / 1000000.0) : 0.0;
+}
 
 static volatile int64_t gAMPreviewFramesSinceCVFlush = 0;
 
@@ -3277,36 +4420,58 @@ static void AMHook_avCompReqFinishFrame(id self, SEL _cmd, CVPixelBufferRef fram
     }
     AMFinishExportRequestTracking(self);
     AMAdaptiveResRecordFinish(self, isExport);
+    double frameMs = 0.0;
+    if (!isExport) {
+        int32_t rem = __atomic_sub_fetch(&gAMPreviewCompInFlight, 1, __ATOMIC_RELAXED);
+        if (rem < 0) __atomic_store_n(&gAMPreviewCompInFlight, 0, __ATOMIC_RELAXED);
+        frameMs = AMCompLogTakeElapsedMs(self);
+    }
     if (gOrigAVCompReqFinishFrame) {
         ((void (*)(id, SEL, CVPixelBufferRef))gOrigAVCompReqFinishFrame)(self, _cmd, frame);
     }
-    if (!isExport && (__atomic_add_fetch(&gAMPreviewFramesSinceCVFlush, 1, __ATOMIC_RELAXED) % 30) == 0) {
-        AMFlushCapturedCVMetalTextureCache();
+    if (!isExport) {
+        if ((__atomic_add_fetch(&gAMPreviewFramesSinceCVFlush, 1, __ATOMIC_RELAXED) % 30) == 0) {
+            AMFlushCapturedCVMetalTextureCache();
+        }
+        if (frameMs > 0.0) {
+            AMLogRecordCompositorFrame(frameMs);
+        }
     }
-    AMCompositorFinishInFlightRequest(self);
     AMNotifyCompositorRequestFinished();
 }
 
 static void AMHook_avCompReqFinishCancel(id self, SEL _cmd) {
     gAMAdaptiveFinalCB = nil;
+    BOOL wasExport = (objc_getAssociatedObject(self, kAMReqIsExportKey) != nil);
     AMFinishExportRequestTracking(self);
     AMAdaptiveResClearRequest(self);
+    if (!wasExport) {
+        int32_t rem = __atomic_sub_fetch(&gAMPreviewCompInFlight, 1, __ATOMIC_RELAXED);
+        if (rem < 0) __atomic_store_n(&gAMPreviewCompInFlight, 0, __ATOMIC_RELAXED);
+        (void)AMCompLogTakeElapsedMs(self);
+    }
     if (gOrigAVCompReqFinishCancel) {
         ((void (*)(id, SEL))gOrigAVCompReqFinishCancel)(self, _cmd);
     }
-    AMCompositorFinishInFlightRequest(self);
     // Do not clear gAMLiveRedrawInFlight on cancel: a cancelled stale request must not
-    // interrupt the newer in-flight frame (the 85ms safety watchdog handles any dropped frame).
+    // interrupt the newer in-flight frame (the 75ms safety watchdog handles any dropped frame).
 }
 
 static void AMHook_avCompReqFinishError(id self, SEL _cmd, NSError *err) {
     gAMAdaptiveFinalCB = nil;
+    BOOL wasExport = (objc_getAssociatedObject(self, kAMReqIsExportKey) != nil);
     AMFinishExportRequestTracking(self);
     AMAdaptiveResClearRequest(self);
+    if (!wasExport) {
+        int32_t rem = __atomic_sub_fetch(&gAMPreviewCompInFlight, 1, __ATOMIC_RELAXED);
+        if (rem < 0) __atomic_store_n(&gAMPreviewCompInFlight, 0, __ATOMIC_RELAXED);
+        (void)AMCompLogTakeElapsedMs(self);
+    }
+    AMLogEvent(@"PLAYBACK", @"compositor finishWithError export=%d err=%@",
+               wasExport ? 1 : 0, err ? err.localizedDescription : @"nil");
     if (gOrigAVCompReqFinishError) {
         ((void (*)(id, SEL, NSError *))gOrigAVCompReqFinishError)(self, _cmd, err);
     }
-    AMCompositorFinishInFlightRequest(self);
     AMNotifyCompositorRequestFinished();
 }
 
@@ -3410,44 +4575,6 @@ static ptrdiff_t gDynaResOffset = -1;
 static ptrdiff_t gAccumValOffset = -1;
 static Class gCompositorMetalClass = Nil;
 
-static const void *kAMCompositorQueueStateKey = &kAMCompositorQueueStateKey;
-static const void *kAMReqQueueStateKey = &kAMReqQueueStateKey;
-static os_unfair_lock gAMCompositorStateAttachLock = OS_UNFAIR_LOCK_INIT;
-
-@interface AMCompositorPreviewQueueState : NSObject {
-@public
-    os_unfair_lock _lock;
-    __weak id _compositor;
-    AVAsynchronousVideoCompositionRequest *_inFlightReq;
-    uint64_t _inFlightStartNs;
-    NSMutableArray<AVAsynchronousVideoCompositionRequest *> *_queue;
-}
-@end
-
-@implementation AMCompositorPreviewQueueState
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _lock = OS_UNFAIR_LOCK_INIT;
-        _queue = [NSMutableArray arrayWithCapacity:8];
-    }
-    return self;
-}
-@end
-
-static AMCompositorPreviewQueueState *AMGetOrCreateCompositorQueueState(id comp) {
-    if (!comp) return nil;
-    os_unfair_lock_lock(&gAMCompositorStateAttachLock);
-    AMCompositorPreviewQueueState *state = objc_getAssociatedObject(comp, kAMCompositorQueueStateKey);
-    if (!state) {
-        state = [[AMCompositorPreviewQueueState alloc] init];
-        state->_compositor = comp;
-        objc_setAssociatedObject(comp, kAMCompositorQueueStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    os_unfair_lock_unlock(&gAMCompositorStateAttachLock);
-    return state;
-}
-
 static void AMResolveCompositorOffsets(Class compClass) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -3480,66 +4607,11 @@ static void AMApplyCompositorPreviewDivisor(id comp, BOOL isExportRequest) {
     }
 }
 
-static void AMDispatchCompositorPreviewRequestNow(id comp, id req) {
-    if (!comp || !req) return;
-    if (gPreviewAdaptiveMode) {
-        AMAdaptiveResRecordStart(req);
-    }
-    AMApplyCompositorPreviewDivisor(comp, NO);
-    if (gOrigStartVideoCompReq) {
-        ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(comp, @selector(startVideoCompositionRequest:), req);
-    }
-}
-
-static void AMCompositorFinishInFlightRequest(id req) {
-    if (!req) return;
-    AMCompositorPreviewQueueState *state = objc_getAssociatedObject(req, kAMReqQueueStateKey);
-    if (!state) return;
-    objc_setAssociatedObject(req, kAMReqQueueStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    AVAsynchronousVideoCompositionRequest *nextReq = nil;
-    id comp = nil;
-    os_unfair_lock_lock(&state->_lock);
-    if (state->_inFlightReq == req) {
-        state->_inFlightReq = nil;
-        state->_inFlightStartNs = 0;
-        if (state->_queue.count > 0) {
-            nextReq = state->_queue[0];
-            [state->_queue removeObjectAtIndex:0];
-            state->_inFlightReq = nextReq;
-            state->_inFlightStartNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            comp = state->_compositor;
-        }
-    } else if (state->_queue.count > 0) {
-        [state->_queue removeObjectIdenticalTo:req];
-    }
-    os_unfair_lock_unlock(&state->_lock);
-
-    if (nextReq) {
-        if (comp) {
-            objc_setAssociatedObject(nextReq, kAMReqQueueStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            AMDispatchCompositorPreviewRequestNow(comp, nextReq);
-        } else {
-            [nextReq finishCancelledRequest];
-        }
-    }
-}
-
 static void AMHook_cancelAllPendingVideoCompositionRequests(id self, SEL _cmd) {
+    AMLogEvent(@"PLAYBACK", @"cancelAllPendingVideoCompositionRequests inFlight=%d",
+               (int)__atomic_load_n(&gAMPreviewCompInFlight, __ATOMIC_RELAXED));
     if (gOrigCancelAllPendingCompReqs) {
         ((void (*)(id, SEL))gOrigCancelAllPendingCompReqs)(self, _cmd);
-    }
-    AMCompositorPreviewQueueState *state = objc_getAssociatedObject(self, kAMCompositorQueueStateKey);
-    if (!state) return;
-    NSArray<AVAsynchronousVideoCompositionRequest *> *cancelled = nil;
-    os_unfair_lock_lock(&state->_lock);
-    if (state->_queue.count > 0) {
-        cancelled = [state->_queue copy];
-        [state->_queue removeAllObjects];
-    }
-    os_unfair_lock_unlock(&state->_lock);
-    for (AVAsynchronousVideoCompositionRequest *r in cancelled) {
-        [r finishCancelledRequest];
     }
 }
 
@@ -3556,53 +4628,25 @@ static void AMHook_startVideoCompositionRequest(id self, SEL _cmd, id request) {
             }
         } @catch (__unused NSException *ex) {}
     }
-    if (isExportRequest || !isAvReq) {
-        if (isExportRequest) {
-            objc_setAssociatedObject(request, kAMReqIsExportKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            __atomic_add_fetch(&gAMExportRequestsInFlight, 1, __ATOMIC_RELAXED);
+    if (isExportRequest) {
+        objc_setAssociatedObject(request, kAMReqIsExportKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        int32_t expCnt = __atomic_add_fetch(&gAMExportRequestsInFlight, 1, __ATOMIC_RELAXED);
+        if (expCnt == 1) {
+            AMLogEvent(@"EXPORT", @"compositor export frame rendering started");
         }
-        AMApplyCompositorPreviewDivisor(self, isExportRequest);
-        if (gOrigStartVideoCompReq) {
-            ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(self, _cmd, request);
+    } else if (isAvReq) {
+        __atomic_add_fetch(&gAMPreviewCompInFlight, 1, __ATOMIC_RELAXED);
+        AMCompLogRecordStart(request);
+        if (gPreviewAdaptiveMode) {
+            AMAdaptiveResRecordStart(request);
         }
-        return;
     }
-
-    AVAsynchronousVideoCompositionRequest *req = (AVAsynchronousVideoCompositionRequest *)request;
-    AMCompositorPreviewQueueState *state = AMGetOrCreateCompositorQueueState(self);
-    if (!state) {
-        AMDispatchCompositorPreviewRequestNow(self, req);
-        return;
-    }
-
-    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    AVAsynchronousVideoCompositionRequest *toDispatch = nil;
-    os_unfair_lock_lock(&state->_lock);
-    if (state->_inFlightReq != nil && state->_inFlightStartNs > 0 && nowNs > state->_inFlightStartNs &&
-        (nowNs - state->_inFlightStartNs) > 4000000000ULL) {
-        state->_inFlightReq = nil;
-        state->_inFlightStartNs = 0;
-    }
-    if (state->_inFlightReq == nil) {
-        if (state->_queue.count > 0) {
-            [state->_queue addObject:req];
-            toDispatch = state->_queue[0];
-            [state->_queue removeObjectAtIndex:0];
-        } else {
-            toDispatch = req;
-        }
-        state->_inFlightReq = toDispatch;
-        state->_inFlightStartNs = nowNs;
-    } else {
-        // Never call finishCancelledRequest on active playback requests: FigVideoCompositor's
-        // internal 2-4 frame lookahead window naturally backpressures without runaway cancellation.
-        [state->_queue addObject:req];
-    }
-    os_unfair_lock_unlock(&state->_lock);
-
-    if (toDispatch) {
-        objc_setAssociatedObject(toDispatch, kAMReqQueueStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        AMDispatchCompositorPreviewRequestNow(self, toDispatch);
+    // Invoke native AMCompositor directly: AMCompositor already serializes FIFO via
+    // _dispatch_sync(sceneRenderQueue), and calling finishWithComposedVideoFrame: runs
+    // synchronously inside sceneRenderQueue (custom re-entrant queueing deadlocks GCD).
+    AMApplyCompositorPreviewDivisor(self, isExportRequest);
+    if (gOrigStartVideoCompReq) {
+        ((void (*)(id, SEL, id))gOrigStartVideoCompReq)(self, _cmd, request);
     }
 }
 
@@ -7522,7 +8566,7 @@ static NSArray<NSDictionary *> *AMLoadUserProjectsFromDisk(void) {
 
     NSSet<NSString *> *skipTopDirs = [NSSet setWithArray:@[
         @"Caches", @"Preferences", @"Cookies", @"SplashBoard", @"Saved Application State",
-        @"HTTPStorages", @"WebKit", @"CustomEffects", @"ProjectFolders", @"RockMotionBackup", @"Firebase",
+        @"HTTPStorages", @"WebKit", @"CustomEffects", @"ProjectFolders", @"RockMotionBackup", @"LOGS", @"Firebase",
         @"Google", @"Amplitude", @"Logs", @"Crashlytics", @"com.apple.nsurlsessiond", @"Inbox"
     ]];
 
@@ -10076,7 +11120,7 @@ static NSArray<NSDictionary *> *AMScanProjectsInDirectory(NSString *rootDir, NSS
 
     NSSet<NSString *> *skipTopDirs = [NSSet setWithArray:@[
         @"Caches", @"Preferences", @"Cookies", @"SplashBoard", @"Saved Application State",
-        @"HTTPStorages", @"WebKit", @"CustomEffects", @"ProjectFolders", @"RockMotionBackup", @"Firebase",
+        @"HTTPStorages", @"WebKit", @"CustomEffects", @"ProjectFolders", @"RockMotionBackup", @"LOGS", @"Firebase",
         @"Google", @"Amplitude", @"Logs", @"Crashlytics", @"com.apple.nsurlsessiond", @"Inbox"
     ]];
 
@@ -10937,7 +11981,7 @@ static NSSet<NSString *> *AMBackupSkippedDocumentsTopDirs(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         s = [NSSet setWithArray:@[
-            @"RockMotionBackup", @"Inbox", @".Trash"
+            @"RockMotionBackup", @"LOGS", @"Inbox", @".Trash"
         ]];
     });
     return s;
@@ -11740,7 +12784,8 @@ static volatile double gAMLastMemoryPressureEpoch = 0.0;
                 while ((rel = [en nextObject]) != nil) {
                     if ([rel.lastPathComponent isEqualToString:@".DS_Store"]) continue;
                     NSString *firstComp = rel.pathComponents.firstObject ?: @"";
-                    if ([sub isEqualToString:@"Documents"] && [firstComp isEqualToString:@"RockMotionBackup"]) {
+                    if ([sub isEqualToString:@"Documents"] &&
+                        ([firstComp isEqualToString:@"RockMotionBackup"] || [firstComp isEqualToString:@"LOGS"])) {
                         [en skipDescendants];
                         continue;
                     }
@@ -28531,15 +29576,50 @@ static void AMHook_appAttestAttestKey(id self, SEL _cmd, NSString *keyId, NSData
     }
 }
 
+static os_unfair_lock gAMMemPurgeDebounceLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gAMLastMemPurgeNs = 0;
+static uint64_t gAMLastCriticalPurgeNs = 0;
+
 static void AMPurgeSideStoreMemoryCaches(BOOL isCritical) {
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    BOOL debounced = NO;
+    os_unfair_lock_lock(&gAMMemPurgeDebounceLock);
+    if (isCritical) {
+        if (gAMLastCriticalPurgeNs > 0 && (nowNs - gAMLastCriticalPurgeNs) < 1500000000ULL) {
+            debounced = YES;
+        } else {
+            gAMLastCriticalPurgeNs = nowNs;
+            gAMLastMemPurgeNs = nowNs;
+        }
+    } else {
+        if (gAMLastMemPurgeNs > 0 && (nowNs - gAMLastMemPurgeNs) < 5000000000ULL) {
+            debounced = YES;
+        } else {
+            gAMLastMemPurgeNs = nowNs;
+        }
+    }
+    os_unfair_lock_unlock(&gAMMemPurgeDebounceLock);
+
+    size_t availMB = os_proc_available_memory() / (1024ULL * 1024ULL);
+    BOOL playing = !gAMPreviewPlayerPaused;
+    if (debounced) {
+        AMLogEvent(@"APP", @"memPressure critical=%d playing=%d availMB=%zu debounced=1",
+                   isCritical ? 1 : 0, playing ? 1 : 0, availMB);
+        return;
+    }
+
     gAMLastMemoryPressureEpoch = [[NSDate date] timeIntervalSince1970];
+    AMLogEvent(@"APP", @"memPressure critical=%d playing=%d availMB=%zu purging=1",
+               isCritical ? 1 : 0, playing ? 1 : 0, availMB);
     AMPurgeMetalEngineCaches(isCritical, NO);
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     dispatch_async(dispatch_get_main_queue(), ^{
         [AMCategoryThumbCache() removeAllObjects];
         [[AMHomepageSearchOverlayManager shared] purgeTransientCaches];
     });
-    if (isCritical) {
+    // Never run malloc_zone_pressure_relief during active playback: global malloc zone locks
+    // can stall the Main Thread and freeze timeline UI taps while AVPlayer keeps decoding.
+    if (isCritical && !playing) {
         malloc_zone_pressure_relief(NULL, 0);
     }
 }
@@ -28599,6 +29679,7 @@ static NSSet<NSString *> *AMSkippedDocsSubdirs(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         s = [NSSet setWithArray:@[
+            @"LOGS",
             @"RockMotionBackup",
             @"CustomEffects",
             @"ProjectFolders",
@@ -44647,6 +45728,7 @@ static void AlightMotionModsInit(void) {
     if (gPreviewAdaptiveMode) {
         AMAdaptiveResReset(1);
     }
+    AMInstallDailyLoggerAndWatchdog();
 
     AMSwizzleMethod(@"FIRHTTPSCallableResult",
                     @"data",
